@@ -34,6 +34,8 @@ class Sequence:
         self.prefill_splitfuse_used = False
         self.prefill_prefix_recomputed = False
         self.spec_cold = True
+        self.draft_page_limit_reached = False
+        self.draft_graph_limit_fallback = False
         # 多模态音频请求：audio = {"mel", "valid_frames", "audio_span", "num_audio_tokens"}；
         # audio_embeds 是音频塔编码缓存（设备侧），分块 prefill 时只编码一次；
         # 带音频的序列跳过前缀缓存——占位 token 相同但音频特征不同，命中会读到别人的 KV。

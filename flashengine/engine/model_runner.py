@@ -181,12 +181,17 @@ class ModelRunner:
         self.backend = config.backend_impl
         self.dflash_paged = config.use_paged_draft
         self._df_paged_windows = {}
-        self._df_window_specs = ()
-        if self.dflash_paged and config.draft_config.block_draft_requires_mask:
+        self._df_paged_graph_buffers = {}
+        self._df_legacy_limits = {}
+        if self.dflash_paged:
             from flashengine.speculative.registry import block_draft_attention
-            self._df_window_specs = tuple(dict.fromkeys(
-                spec for spec in block_draft_attention(config.draft_config)
-                if spec[0] or spec[1] is not None))
+            for causal, window in block_draft_attention(config.draft_config):
+                limit = self.backend.dflash_legacy_page_limit(self.block_size, causal, window)
+                if limit is not None:
+                    self._df_legacy_limits[causal, window] = limit
+        self._df_legacy_graph_pages = (
+            min(config.max_model_len, 40960) + self.block_size - 1
+        ) // self.block_size
         # 上下文分桶：块草稿稠密路径的缓冲宽度、以及传给分页注意力算子的上下文上界，
         # 都按本批实际长度选桶。直接传整卡 max_model_len 会让 1.2K 的请求也按 32768 宽
         # 做 cat/repeat_interleave/softmax（实测每轮 516ms，2K 配置同样负载只要 170ms）。
@@ -450,7 +455,9 @@ class ModelRunner:
             "sampling_fallbacks": 0,
             "greedy_replays": 0,
             "greedy_capture_success": 0,
+            "ctx_fallbacks": 0,
             "context_limited_rounds": 0,
+            "draft_page_limit_rounds": 0,
             "constrained_rounds": 0,
             "bucket_hits": {},
         }
@@ -571,7 +578,8 @@ class ModelRunner:
         for stats, keys in (
             (self.decode_graph_stats, ("replay", "fallback", "bucket_hits", "greedy_replays")),
             (self.spec_graph_stats,
-             ("replay", "eager_rounds", "sampling_fallbacks", "bucket_hits", "context_limited_rounds", "greedy_replays")),
+             ("replay", "eager_rounds", "sampling_fallbacks", "bucket_hits", "ctx_fallbacks",
+              "context_limited_rounds", "draft_page_limit_rounds", "greedy_replays")),
             (self.prefill_cache_stats, tuple(self.prefill_cache_stats)),
         ):
             for key in keys:
@@ -1096,7 +1104,6 @@ class ModelRunner:
         n = len(seqs)
         if self.state_runtime:
             self.state_runtime.prepare_decode(seqs)
-        block_size = self.block_size
         blob = self._dblob
         ids_v = blob.view_i64('ids')
         pos_v = blob.view_i64('pos')
@@ -1108,7 +1115,7 @@ class ModelRunner:
             ids_v[i] = seq.last_token
             pos_v[i] = len(seq) - 1
             ctx_v[i] = len(seq)
-            slots_v[i] = seq.block_table[-1] * block_size + seq.last_block_num_tokens - 1
+            slots_v[i] = self._slot_of(seq, len(seq) - 1)
             self._fill_bt_row(bt, i, seq.block_table)
         ctx_cu_v[0] = 0
         for i in range(n):
@@ -1544,9 +1551,12 @@ class ModelRunner:
         finally:
             reset_context()
         result = [[token] for token in tokens]
-        self._record_spec_acceptance(result)
+        within_draft_limit = [tokens for seq, tokens in zip(seqs, result)
+                              if not getattr(seq, "draft_page_limit_reached", False)]
+        self._record_spec_acceptance(within_draft_limit)
         self.spec_graph_stats["eager_rounds"] += 1
-        self.spec_graph_stats["context_limited_rounds"] += 1
+        self.spec_graph_stats["context_limited_rounds"] += bool(within_draft_limit)
+        self.spec_graph_stats["draft_page_limit_rounds"] += len(result) - len(within_draft_limit)
         return result
 
     def _fill_spec_meta(self, seqs: list[Sequence]) -> int:
@@ -1872,7 +1882,7 @@ class ModelRunner:
         self.spec_graph_stats['eager_rounds'] += 1
         size = self._fill_spec_meta(seqs)
         self._fill_df_meta(seqs)
-        self._prepare_df_paged_windows(size, self._graph_pad_block())
+        self._prepare_df_paged_windows(size, self._graph_pad_block(), graph=False)
         self._df_load_ctx_aux(seqs, size)
         self._push_spec_meta()
         self._df_round_body(size, use_cuda_graph=False, seqs=seqs)
@@ -1923,19 +1933,49 @@ class ModelRunner:
                     self._slot_of(seq, pos) if self.dflash_paged else int(cs[i])
                 )
 
-    def _prepare_df_paged_windows(self, bs: int, pad_block: int):
-        if not self._df_window_specs:
+    def _df_exceeds_page_limit(self, seq, *, graph=False):
+        rows = self._df_query_rows()
+        total = len(seq) - 1 + rows
+        if graph and 'v_btables_graph' in self._sg:
+            verify_total = len(seq) + self.config.spec_num_tokens
+            if verify_total > self._df_legacy_graph_pages * self.block_size:
+                return True
+        for (_, window), limit in self._df_legacy_limits.items():
+            start = 0 if window is None else max(0, total - rows - window + 1) // self.block_size
+            needed = (total + self.block_size - 1) // self.block_size - start
+            if needed > (min(limit, self._df_legacy_graph_pages) if graph else limit):
+                return True
+        return False
+
+    def needs_target_only_spec_round(self, seq):
+        if getattr(seq, 'draft_page_limit_reached', False):
+            return True
+        # 块草稿的长上下文阈值：每轮草稿+verify 要扫全上下文，超过阈值后
+        # 改用主模型单 token 解码（本序列一经触发保持，避免长短抖动）。
+        limit = int(getattr(self.config, 'dflash_max_spec_context', 0) or 0)
+        if limit and self.config.spec_method in ('dflash', 'dspark') and len(seq) >= limit:
+            return True
+        if self._df_legacy_limits and self._df_exceeds_page_limit(seq):
+            seq.draft_page_limit_reached = True
+            return True
+        return False
+
+    def _prepare_df_paged_windows(self, bs: int, pad_block: int, *, graph: bool):
+        if not self._df_legacy_limits:
             return
         blob = self._sblob
         tables = blob.view_i64('btables', (self._pin_M, self._pin_W))[:bs]
         lengths = blob.view_i64('df_total_lens')[:bs]
-        windows = self._df_paged_windows.setdefault(bs, {})
-        for causal, window in self._df_window_specs:
+        windows = self._df_paged_graph_buffers.setdefault(bs, {}) if graph else {}
+        for (causal, window), limit in self._df_legacy_limits.items():
             key = causal, window
             windows[key] = self.backend.prepare_dflash_paged_window(
                 tables, lengths, self._df_query_rows(), self.block_size, pad_block,
                 causal, window, self.device, buffers=windows.get(key),
+                graph_pages=min(limit, self._df_legacy_graph_pages) if graph else None,
             )
+        if not graph:
+            self._df_paged_windows = windows
 
     def _df_load_ctx_aux(self, seqs: list[Sequence], bs: int):
         g = self._sg
@@ -1988,7 +2028,8 @@ class ModelRunner:
             total_lens=(g['df_total_lens'][:bs]
                         if self.dflash_paged else None),
             sample_from_anchor=self._df_sample_from_anchor(),
-            paged_windows=self._df_paged_windows.get(bs))
+            paged_windows=(self._df_paged_graph_buffers.get(bs) if use_cuda_graph
+                           else self._df_paged_windows))
         ids = self.draft_model.sample_proposals(
             logits,
             g['chain_tokens'][:bs],
@@ -2136,15 +2177,18 @@ class ModelRunner:
                     finally:
                         self._spec_capture_greedy = False
         except Exception as e:
+            self.spec_graph_stats["capture_failure"] += 1
+            reset_context()
+            try:
+                self.backend.synchronize()
+            except Exception as sync_error:
+                if self._df_legacy_limits:
+                    raise e from sync_error
+            if self._df_legacy_limits and "507015" in str(e):
+                raise
             print(f"[FlashEngine] {label} graph capture failed; falling back to "
                   f"eager speculative rounds: {type(e).__name__}: {e}", flush=True)
-            self.spec_graph_stats["capture_failure"] += 1
             traceback.print_exc()
-            try:
-                reset_context()
-                self.backend.synchronize()
-            except Exception:
-                pass
             self.spec_graphs = None
             self.spec_greedy_graphs.clear()
             self.spec_graph_pool = None
@@ -2180,7 +2224,7 @@ class ModelRunner:
                 blob.view_i64('df_ctx_phys_slots', (M, rows)).fill_(self._df_pad_ctx_slot)
             blob.view_i64('df_total_lens').fill_(self._df_query_rows())
             for bs in self.spec_graph_bs:
-                self._prepare_df_paged_windows(bs, pad_block)
+                self._prepare_df_paged_windows(bs, pad_block, graph=True)
         self._capture_spec_graphs(prepare, self._df_round_body,
                                   "Block-draft speculative")
 
@@ -2253,6 +2297,12 @@ class ModelRunner:
 
     @torch.inference_mode()
     def _df_round_graph(self, seqs: list[Sequence], bucket: int) -> list[list[int]]:
+        if self._df_legacy_limits and any(
+                self._df_exceeds_page_limit(seq, graph=True) for seq in seqs):
+            self.spec_graph_stats['ctx_fallbacks'] = self.spec_graph_stats.get('ctx_fallbacks', 0) + 1
+            for seq in seqs:
+                seq.draft_graph_limit_fallback = True
+            return self._df_round_eager(seqs)
         # 上下文分桶：按本批最长序列（含本轮 k+1 行）选最小桶，宽度与算子上界一起收窄。
         round_rows = int(self.config.spec_num_tokens) + (
             0 if self.config.spec_sample_from_anchor else 1)
@@ -2281,7 +2331,7 @@ class ModelRunner:
         n = self._fill_spec_meta(seqs)
         self._fill_df_meta(seqs)
         self._reset_spec_padding(n, bucket, True)
-        self._prepare_df_paged_windows(bucket, self._graph_pad_block())
+        self._prepare_df_paged_windows(bucket, self._graph_pad_block(), graph=True)
         if prof:
             _mark("meta")
         self._df_load_ctx_aux(seqs, bucket)
@@ -2312,7 +2362,7 @@ class ModelRunner:
         slot_dtype = self.backend.graph_slot_mapping_dtype()
         pad_block = self._graph_pad_block()
         pad_slot = self._graph_pad_slot()
-        return dict(
+        buffers = dict(
             carry_seed=torch.zeros(max_bs, tc.hidden_size, dtype=self.dtype),
             chain_tokens=torch.zeros(max_bs, dtype=torch.int64),
             drafted_ids=torch.zeros(k, max_bs, dtype=torch.int64),
@@ -2351,6 +2401,11 @@ class ModelRunner:
             cstate=torch.zeros(max_bs, dtype=torch.int64),
             row_state=torch.zeros(max_bs * rows, dtype=torch.int64),
         )
+        if (self.paged_context_attn and (False, None) in self._df_legacy_limits
+                and self._df_legacy_graph_pages < max_num_blocks):
+            buffers['v_btables_graph'] = torch.full(
+                (max_bs * rows, self._df_legacy_graph_pages), pad_block, dtype=torch.int32)
+        return buffers
 
     def _sg_sample(self, logits, temps, topps, topks, use_cuda_graph: bool):
         # 图内分支保留主项目的 greedy 图变体标记（_spec_capture_greedy）；
@@ -2439,6 +2494,17 @@ class ModelRunner:
     def _sg_verify(self, bs: int, use_cuda_graph: bool = True, seqs=None):
         g = self._sg
         rows = self.config.spec_num_tokens + 1
+        block_tables = self._verify_block_tables(g, bs, rows)
+        if use_cuda_graph and 'v_btables_graph' in g:
+            # Keep the target PA graph on a contiguous table whose width covers
+            # every replay accepted by the global legacy draft graph.
+            graph_tables = g['v_btables_graph'][:bs * rows]
+            graph_tables.copy_(block_tables[:, :graph_tables.shape[1]])
+            block_tables = graph_tables
+        elif not use_cuda_graph and seqs and 'v_btables_graph' in g:
+            verify_len = max(map(len, seqs)) + rows - 1
+            width = (verify_len + self.block_size - 1) // self.block_size
+            block_tables = block_tables[:, :width].contiguous()
         set_context(True,
                     cu_seqlens_q=g['v_cu_q'][:bs + 1],
                     cu_seqlens_k=g['v_cu_k'][:bs + 1],
@@ -2446,7 +2512,7 @@ class ModelRunner:
                     max_seqlen_k=self._ctx_bound(),
                     slot_mapping=g['v_slots'][:bs * rows],
                     context_lens=g['v_ctx_lens'][:bs * rows],
-                    block_tables=self._verify_block_tables(g, bs, rows),
+                    block_tables=block_tables,
                     block_size=self.block_size)
         if self.state_runtime:
             self.state_runtime.bind_verify(get_context(), bs)

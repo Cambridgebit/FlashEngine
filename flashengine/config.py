@@ -123,6 +123,11 @@ class Config:
     enable_path_constraints: bool = False
     spec_model: str = ""
     spec_num_tokens: int = 4
+    # 块草稿（DFlash/DSpark）的上下文阈值：序列长度到该值后本序列停用草稿，只跑
+    # 主模型单 token 解码。长上下文里草稿每轮要把整段上下文扫一遍（草稿行 + k+1 行
+    # verify），而接受长度 E 反而下降，两者交叉点随草稿宽度变化（实测 8B k=15 约
+    # 10–12K；9B k=7 在 32K 内仍是草稿占优）。0 = 不启用。
+    dflash_max_spec_context: int = 0
     spec_aux_layers: tuple[int, ...] = ()
     spec_method: str = ""
     draft_config: AutoConfig | None = None

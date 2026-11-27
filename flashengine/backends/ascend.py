@@ -261,6 +261,19 @@ class Ascend310PBackend(BackendBase):
                 flush=True,
             )
             config.kvcache_block_size = preferred
+        # Legacy attention indexes at most 4096 KV pages. Keep the requested
+        # page size when it covers the window and grow it only when necessary.
+        if self._splitfuse_v2 is None and self._splitfuse_legacy is not None:
+            size = config.kvcache_block_size
+            required = (config.max_model_len + 4096 * 16 - 1) // (4096 * 16) * 16
+            if required > max_size:
+                raise ValueError(
+                    f"Ascend 310P legacy attention cannot cover {config.max_model_len} tokens "
+                    f"with head_dim={head_dim} and at most 4096 KV pages.")
+            if size < required:
+                print(f"[FlashEngine] Ascend 310P legacy attention: KV page size "
+                      f"{size} -> {required} for {config.max_model_len} tokens.", flush=True)
+                config.kvcache_block_size = required
         # prefill 输出缓冲只保留一张「最大预算」的，避免按 token 数累积。
         self._prefill_out_rows = max(
             1, min(int(config.max_num_batched_tokens), int(config.max_model_len)))
@@ -864,40 +877,61 @@ class Ascend310PBackend(BackendBase):
                  pinned=self._dflash_mask_pinned)
         return mask
 
+    def dflash_legacy_page_limit(self, page_size, causal, window):
+        if not causal and window is None and self._splitfuse_v2 is not None:
+            return None
+        # Conservative bound for the legacy 310P kernel. The validated window
+        # is independent of the model's positional limit and the size of its KV pool.
+        return min(4096, 65536 // page_size)
+
     def prepare_dflash_paged_window(
         self, block_tables, lengths, rows, page_size, pad_block, causal, window,
-        device, buffers=None,
+        device, buffers=None, *, graph_pages=None,
     ):
         # Keep the first partial page and mask its expired keys per query row.
         # The query's RoPE positions still refer to the original logical sequence.
-        width_pages = (block_tables.size(1) if window is None else
-                       (window + rows + 2 * page_size - 3) // page_size)
+        limit = self.dflash_legacy_page_limit(page_size, causal, window)
         starts = (torch.zeros_like(lengths) if window is None else
                   (lengths - rows - window + 1).clamp_min(0) // page_size)
-        cols = torch.arange(width_pages, device="cpu") + starts[:, None]
         rel_lengths = lengths - starts * page_size
+        needed = (int(rel_lengths.max()) + page_size - 1) // page_size
+        width_pages = needed if graph_pages is None else min(graph_pages, block_tables.size(1))
+        if graph_pages is not None and window is not None:
+            width_pages = min(width_pages, (window + rows + 2 * page_size - 3) // page_size)
+        if (not 0 < needed <= width_pages <= limit
+                or bool((lengths < rows).any())
+                or bool((lengths > block_tables.size(1) * page_size).any())):
+            raise ValueError(
+                f"Invalid legacy DFlash metadata: need {needed} pages, "
+                f"table width {width_pages}, limit {limit}, query rows {rows}"
+            )
+        cols = torch.arange(width_pages, device="cpu") + starts[:, None]
         valid_pages = (cols < block_tables.size(1)) & (
             (cols - starts[:, None]) * page_size < rel_lengths[:, None])
         table = block_tables.gather(1, cols.clamp_max(block_tables.size(1) - 1))
         table = table.masked_fill(~valid_pages, pad_block).to(torch.int32)
         width = width_pages * page_size
-        query_pos = rel_lengths[:, None] - rows + torch.arange(rows, device="cpu")
-        delta = query_pos[:, :, None] - torch.arange(width, device="cpu")
-        visible = torch.ones_like(delta, dtype=torch.bool)
-        if causal:
-            visible &= delta >= 0
-        if window is not None:
-            visible &= (delta < window) if causal else (delta.abs() < window)
-        mask = torch.zeros((lengths.numel() * rows, width), dtype=torch.float16, device="cpu")
-        mask.masked_fill_(~visible.flatten(0, 1), float("-inf"))
-        mask = self._nd_to_nz_spec(mask.to(device))
+        static_mask = not causal and window is None
+        if static_mask:
+            mask = (buffers[2] if buffers is not None else
+                    self._dflash_noncausal_mask(lengths.numel() * rows, width, device))
+        else:
+            query_pos = rel_lengths[:, None] - rows + torch.arange(rows, device="cpu")
+            delta = query_pos[:, :, None] - torch.arange(width, device="cpu")
+            visible = delta >= 0 if causal else torch.ones_like(delta, dtype=torch.bool)
+            if window is not None:
+                visible &= (delta < window) if causal else (delta.abs() < window)
+            mask = torch.zeros((lengths.numel() * rows, width), dtype=torch.float16, device="cpu")
+            mask.masked_fill_(~visible.flatten(0, 1), float("-inf"))
+            mask = self._nd_to_nz_spec(mask.to(device))
         rel_lengths = rel_lengths.to(torch.int32)
         if buffers is None:
             return table.to(device), rel_lengths.to(device), mask
         tables_npu, lengths_npu, mask_npu = buffers
         tables_npu.copy_(table)
         lengths_npu.copy_(rel_lengths)
-        mask_npu.copy_(mask)
+        if not static_mask:
+            mask_npu.copy_(mask)
         return buffers
 
     def dflash_paged_attention(
@@ -1295,20 +1329,33 @@ class Ascend310PBackend(BackendBase):
         context_lens = (context.cu_seqlens_k[1:] - context.cu_seqlens_k[:-1]).to(
             device=device, dtype=torch.int32, non_blocking=True
         ).contiguous()
-        return qlens, context_lens, context.block_tables.to(dtype=torch.int32).contiguous()
+        tables = context.block_tables
+        if self._splitfuse_v2 is None:
+            # The scheduler reserves the entire prompt, but only the pages up
+            # to this prefill chunk's end are addressable by the legacy kernel.
+            width = (context.max_seqlen_k + context.block_size - 1) // context.block_size
+            tables = tables[:, :width]
+        return qlens, context_lens, tables.to(dtype=torch.int32).contiguous()
 
     def _build_splitfuse_legacy_mask(self, qlens, context_lens):
-        max_seq_len = max(int(context_lens.max().item()), 1)
         qlens_list = qlens.tolist()
         context_lens_list = context_lens.to(device="cpu").tolist()
-        positions = [
+        positions = torch.tensor([
             pos
             for qlen, context_len in zip(qlens_list, context_lens_list)
             for pos in range(context_len - qlen, context_len)
-        ]
-        position = torch.tensor(positions, dtype=torch.int32, device=context_lens.device)
-        mask_nd = self._causal_mask_nd(max_seq_len, context_lens.device).index_select(0, position)
-        return self._nd_to_nz_spec(mask_nd)
+        ], dtype=torch.int32, device="cpu")
+        width = _bucket_mask_len(max(context_lens_list))
+        rows = (positions.numel() + 15) // 16 * 16
+        keys = torch.arange(width, dtype=torch.int32, device="cpu").view(-1, 1, 16)
+        # Build only the active query rows directly in the legacy kernel layout.
+        # Tiling the comparison bounds the temporary boolean buffer on shared RAM.
+        mask = torch.zeros((1, width // 16, rows, 16), dtype=torch.float16, device="cpu")
+        for start in range(0, positions.numel(), 128):
+            stop = min(start + 128, positions.numel())
+            mask[0, :, start:stop].masked_fill_(
+                keys > positions[None, start:stop, None], float("-inf"))
+        return _torch_npu().npu_format_cast(mask.to(context_lens.device), _acl_format_nz())
 
     def _paged_expand_ids(self, n, rows, device):
         cache = getattr(self, '_pa_expand', None)

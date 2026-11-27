@@ -76,6 +76,17 @@ class BlockEvictionTest(unittest.TestCase):
         victim = bm._pick_victim()
         self.assertEqual(bm.free_block_ids[victim], 9)
 
+    def test_decode_keeps_pages_already_reserved_for_speculation(self):
+        bm = self.make_manager(num_blocks=2)
+        seq = Sequence(list(range(4)))
+        bm.allocate(seq, 0)
+        self.assertTrue(bm.ensure_capacity(seq, 8))
+        reserved = seq.block_table.copy()
+        seq.append_token(4)
+        self.assertTrue(bm.can_append(seq))
+        bm.may_append(seq)
+        self.assertEqual(seq.block_table, reserved)
+
     def test_fifo_when_lease_disabled(self):
         bm = self.make_manager(lease_ttl=0)
         self.assertEqual(bm.lease_ttl, 0)

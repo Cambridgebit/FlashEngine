@@ -21,6 +21,14 @@ from flashengine.engine.requests import EngineRequests
 _ENGINE_SLOT = Lock()
 
 
+def _spec_context_note(config) -> str:
+    """启动摘要里标出块草稿的上下文阈值（超过后只跑主模型单 token 解码）。"""
+    limit = int(getattr(config, "dflash_max_spec_context", 0) or 0)
+    if not limit or getattr(config, "spec_method", None) not in ("dflash", "dspark"):
+        return ""
+    return f", target-only above {limit} tok"
+
+
 class LLMEngine(EngineRequests):
 
     def __init__(self, model, **kwargs):
@@ -172,7 +180,8 @@ class LLMEngine(EngineRequests):
              f"{kv_capacity_tokens:,} tokens"),
             ("Prefix cache", "enabled" if config.enable_prefix_cache else "disabled"),
             ("Speculative", f"{config.spec_method or 'off'} "
-             f"(k={config.spec_num_tokens if runner.spec_enabled else 0})"),
+             f"(k={config.spec_num_tokens if runner.spec_enabled else 0}"
+             f"{_spec_context_note(config)})"),
             ("Graph", f"{runner.graph_mode()} buckets={runner.graph_buckets() or 'n/a'}"),
             ("Backend runtime", ", ".join(f"{k}={v}" for k, v in backend_info.items())),
         ]
@@ -345,8 +354,13 @@ class LLMEngine(EngineRequests):
         # 约束请求同样参加投机轮：ModelRunner.spec_round 检测到 path_constraint 时改走
         # eager 轮（verify logits 出图后按多行位图落掩码再采样/接受），无约束批继续用
         # 整轮 spec 图。两者的提交契约一致，这里不再按约束拆分。
-        limited = [seq for seq in active if self.config.max_model_len - len(seq) < num_draft + 1]
-        normal = [seq for seq in active if seq not in limited]
+        normal, limited = [], []
+        for seq in active:
+            target_only = self.model_runner.needs_target_only_spec_round(seq)
+            if target_only or self.config.max_model_len - len(seq) < num_draft + 1:
+                limited.append(seq)
+            else:
+                normal.append(seq)
         by_id = {}
         if normal:
             by_id.update(zip((seq.seq_id for seq in normal), self.model_runner.call("spec_round", normal)))

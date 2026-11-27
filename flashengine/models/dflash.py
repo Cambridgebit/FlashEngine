@@ -320,10 +320,12 @@ class DFlashDraftModel(nn.Module):
         for lid, layer in enumerate(self.layers):
             attn = layer.self_attn
             tables, lengths, paged_mask = block_tables, total_lens, None
-            if self.use_paged_kv and (attn.is_causal or attn.sliding_window is not None):
-                if paged_windows is None:
+            if self.use_paged_kv:
+                key = attn.is_causal, attn.sliding_window
+                if paged_windows and key in paged_windows:
+                    tables, lengths, paged_mask = paged_windows[key]
+                elif attn.is_causal or attn.sliding_window is not None:
                     raise ValueError("DFlash 分页窗口注意力缺少窗口元数据")
-                tables, lengths, paged_mask = paged_windows[attn.is_causal, attn.sliding_window]
             hidden, residual = layer(hidden, residual, pos_flat, n, rows,
                                      None if k_all is None else k_all[:, :, lid],
                                      None if v_all is None else v_all[:, :, lid], mask,

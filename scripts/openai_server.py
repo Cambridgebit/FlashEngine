@@ -2125,9 +2125,15 @@ class _ServerObserver(EngineObserver):
     def on_commit(self, seqs, committed, timestamp):
         with _gen_lock:
             for seq, toks in zip(seqs, committed):
-                n = len(toks)
                 st = _active.get(seq.seq_id)
+                if seq.draft_page_limit_reached:
+                    if st is not None:
+                        st.execution_path = "spec_then_target" if st.spec_rounds else "target_only"
+                    continue
+                n = len(toks)
                 if st is not None:
+                    if seq.draft_graph_limit_fallback and st.execution_path == "spec_graph":
+                        st.execution_path = "spec_graph_then_eager" if st.spec_rounds else "eager_spec"
                     st.spec_rounds += 1
                     st.spec_committed += n
                 _window["spec_rounds"] += 1
@@ -2196,6 +2202,10 @@ def _build_parser():
                              "小页(16)建议 8，否则 256 MiB 只装 5 份、前缀复用基本失效")
     parser.add_argument("--spec-model", default="")
     parser.add_argument("--spec-num-tokens", type=int, default=3)
+    parser.add_argument(
+        "--dflash-max-spec-context", type=int, default=0,
+        help="块草稿（DFlash/DSpark）的启用上限：序列长度到此值后只跑主模型单 token 解码；"
+             "0 = 不启用（默认）")
     # 多 LoRA：可重复传入；请求体的 model 字段填适配器名即可路由到对应适配器。
     parser.add_argument("--lora-module", action="append", default=[], metavar="NAME=PATH",
                         help="注册一个 LoRA 适配器（可重复）；请求 model 字段用 NAME 选择")
@@ -2293,6 +2303,7 @@ def main(argv=None):
         backend=args.backend,
         spec_model=args.spec_model,
         spec_num_tokens=args.spec_num_tokens,
+        dflash_max_spec_context=args.dflash_max_spec_context,
         gpu_memory_utilization=args.gpu_mem_util,
         enable_prefix_cache=enable_prefix_cache,
         enable_constraints=args.enable_constraints,
