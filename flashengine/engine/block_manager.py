@@ -1,6 +1,7 @@
 import os
 import time
 from collections import deque
+from itertools import islice
 import xxhash
 import numpy as np
 
@@ -24,6 +25,8 @@ class Block:
         self.demoted = False
         # 子块哈希集合：父块用它检测「同一父节点下分叉」。
         self.children = set()
+        self.parent_id = None
+        self.parent_hash = -1
 
     def update(self, hash: int, token_ids: list[int]):
         self.hash = hash
@@ -38,6 +41,8 @@ class Block:
         self.pin_until = 0.0
         self.demoted = False
         self.children = set()
+        self.parent_id = None
+        self.parent_hash = -1
 
 
 def _dbg(msg: str) -> None:
@@ -103,12 +108,14 @@ class BlockManager:
         h.update(np.array(token_ids).tobytes())
         return h.intdigest()
 
-    def _scan_victim(self, now: float, max_depth: float, ignore_pins: bool):
+    def _scan_victim(self, now: float, max_depth: float, ignore_pins: bool,
+                     start: int = 0, stop: int | None = None):
         """在空闲块窗口内挑受害者；返回 (候选下标, 被租约保护而跳过的块数)。"""
         best_idx, best_score, skipped = -1, -1.0, 0
-        limit = min(len(self.free_block_ids), self.victim_scan)
-        for idx in range(limit):
-            block = self.blocks[self.free_block_ids[idx]]
+        if stop is None:
+            stop = min(len(self.free_block_ids), self.victim_scan)
+        for idx, block_id in enumerate(islice(self.free_block_ids, start, stop), start):
+            block = self.blocks[block_id]
             if not ignore_pins and block.pin_until > now:
                 skipped += 1
                 continue
@@ -134,9 +141,32 @@ class BlockManager:
         self.evict_stats["lease_protected"] += skipped
         if idx >= 0:
             return idx
+        # The fast window may be pinned while later pages remain unprotected.
+        if len(self.free_block_ids) > self.victim_scan:
+            idx, skipped = self._scan_victim(
+                now, max_depth, ignore_pins=False,
+                start=self.victim_scan, stop=len(self.free_block_ids),
+            )
+            self.evict_stats["lease_protected"] += skipped
+            if idx >= 0:
+                return idx
         self.evict_stats["lease_broken"] += 1
         idx, _ = self._scan_victim(now, max_depth, ignore_pins=True)
         return idx if idx >= 0 else 0
+
+    def _unlink_from_parent(self, block: Block):
+        if block.parent_id is not None:
+            parent = self.blocks[block.parent_id]
+            if parent.hash == block.parent_hash:
+                parent.children.discard(block.hash)
+        block.parent_id = None
+        block.parent_hash = -1
+
+    def _forget_block_hash(self, block: Block):
+        # Only the canonical mapping owns the topology edge.
+        if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block.block_id:
+            self._unlink_from_parent(block)
+            del self.hash_to_block_id[block.hash]
 
     def _allocate_block(self) -> int:
         idx = self._pick_victim() if self.enable_prefix_cache else 0
@@ -147,8 +177,7 @@ class BlockManager:
             self.free_block_ids.popleft()
         block = self.blocks[block_id]
         assert block.ref_count == 0
-        if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
-            del self.hash_to_block_id[block.hash]
+        self._forget_block_hash(block)
         block.reset()
         self.used_block_ids.add(block_id)
         return block_id
@@ -253,9 +282,12 @@ class BlockManager:
             seq.block_table.append(self._allocate_block())
 
     def ensure_capacity(self, seq: Sequence, target_num_tokens: int) -> bool:
-        while len(seq.block_table) * self.block_size < target_num_tokens:
-            if not self.free_block_ids:
-                return False
+        required = max(0, (target_num_tokens + self.block_size - 1) // self.block_size
+                       - len(seq.block_table))
+        # Failed speculative reservations must leave the cache untouched.
+        if required > len(self.free_block_ids):
+            return False
+        for _ in range(required):
             seq.block_table.append(self._allocate_block())
         return True
 
@@ -286,8 +318,12 @@ class BlockManager:
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h, getattr(seq, "lora_id", 0))
             old = block.hash
-            if old != -1 and self.hash_to_block_id.get(old) == block.block_id:
-                del self.hash_to_block_id[old]
+            if old != h:
+                self._forget_block_hash(block)
+                block.children.clear()
+            previous_id = self.hash_to_block_id.get(h)
+            if previous_id is not None and previous_id != block.block_id:
+                self._unlink_from_parent(self.blocks[previous_id])
             block.update(h, token_ids)
             block.depth = i
             block.last_touch = time.monotonic()
@@ -299,6 +335,8 @@ class BlockManager:
                     self.lease_listener(block.block_id, h, block.pin_until)
             if i > 0:
                 parent = self.blocks[seq.block_table[i - 1]]
+                if block.parent_id is not None and block.parent_id != parent.block_id:
+                    self._unlink_from_parent(block)
                 if parent.children and h not in parent.children:
                     # 同一父节点下长出第二条分支：旧兄弟大概率是被放弃的试错路径，
                     # 直接降权，下次需要内存时先回收（只标记一层，叶子仍按深度排序）。
@@ -308,6 +346,8 @@ class BlockManager:
                             self.blocks[sibling].demoted = True
                             self.evict_stats["demoted"] += 1
                 parent.children.add(h)
+                block.parent_id = parent.block_id
+                block.parent_hash = parent.hash
             self.hash_to_block_id[h] = block.block_id
         if start == 0:
             _dbg(f"register seq={seq.seq_id} blocks={end - start} "

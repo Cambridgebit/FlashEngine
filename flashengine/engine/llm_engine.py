@@ -242,6 +242,7 @@ class LLMEngine(EngineRequests):
                 # 状态验证器是绑定方法；卸载时断开，避免间接持有整份模型与状态池。
                 scheduler.block_manager.cache_hit_validator = None
                 scheduler.block_manager.prefix_state_validator = None
+                scheduler.block_manager.lease_listener = None
                 scheduler.on_preempt = None
                 scheduler.waiting.clear()
                 scheduler.running.clear()
@@ -335,8 +336,8 @@ class LLMEngine(EngineRequests):
 
     def _step_spec(self):
         seqs, is_prefill = self.scheduler.schedule()
-        self._notify_schedule(seqs, is_prefill)
         if is_prefill:
+            self._notify_schedule(seqs, is_prefill)
             num_tokens = sum(seq.num_scheduled_tokens for seq in seqs)
             token_ids = self.model_runner.call("run_prefill_spec", seqs)
             self.model_runner.after_spec_prefill(seqs)
@@ -346,11 +347,14 @@ class LLMEngine(EngineRequests):
             self._drop_finished_spec_state(seqs)
             return self._collect_outputs(seqs), num_tokens
         num_draft = self.model_runner.config.spec_num_tokens
-        active, capped = self.scheduler.prepare_spec_round(num_draft)
+        active, capped = self.scheduler.prepare_spec_round(
+            num_draft, self.model_runner.needs_target_only_spec_round,
+        )
         if capped:
             self._drop_finished_spec_state(capped)
         if not active:
             return self._collect_outputs(capped), 0
+        self._notify_schedule(active, False)
         # 约束请求同样参加投机轮：ModelRunner.spec_round 检测到 path_constraint 时改走
         # eager 轮（verify logits 出图后按多行位图落掩码再采样/接受），无约束批继续用
         # 整轮 spec 图。两者的提交契约一致，这里不再按约束拆分。
@@ -453,7 +457,7 @@ class LLMEngine(EngineRequests):
         end = len(token_ids)
         while end > 0 and token_ids[end - 1] in stops:
             end -= 1
-        return token_ids[:end] if end else token_ids
+        return token_ids[:end]
 
     def generate(
         self,
@@ -514,7 +518,8 @@ class LLMEngine(EngineRequests):
                 for seq_id, token_ids in output:
                     outputs[seq_id] = token_ids
                     pbar.update(1)
-            return [{"text": self.tokenizer.decode(self._trim_stop_tokens(outputs[s.seq_id])),
+            return [{"text": self.tokenizer.decode(
+                         outputs[s.seq_id] if s.ignore_eos else self._trim_stop_tokens(outputs[s.seq_id])),
                      "token_ids": outputs[s.seq_id]} for s in submitted]
         except Exception:
             for seq in submitted:

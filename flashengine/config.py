@@ -11,7 +11,7 @@ ensure_npu_device_before_transformers()
 
 from transformers import AutoConfig
 
-from flashengine.backends import get_backend
+from flashengine.backends import detect_backend, get_backend, validate_backend_identity
 from flashengine.constraints import DEFAULT_BANNED_WORDS, normalize_banned_words, resolve_constraint_words
 from flashengine.models.registry import resolve_target_model
 from flashengine.precision import require_unquantized_checkpoint
@@ -179,6 +179,9 @@ class Config:
             raise ValueError("decode_linear_backend 仅支持 functional/selective")
         if self.greedy_backend not in ("npu", "cpu"):
             raise ValueError("greedy_backend 仅支持 npu/cpu")
+        # Validate the backend before mutating the process environment.
+        requested_backend = detect_backend() if self.backend == "auto" else self.backend
+        validate_backend_identity(requested_backend)
         if self.backend != "auto":
             os.environ["FLASHENGINE_BACKEND"] = self.backend
         # 显式传入的非默认值覆盖 env（保持默认值时不动 env，避免盖掉外部设置）。
@@ -186,7 +189,7 @@ class Config:
             os.environ["LITEQ_DECODE_LINEAR_BACKEND"] = self.decode_linear_backend
         if self.greedy_backend != "npu":
             os.environ["LITEQ_GREEDY_BACKEND"] = self.greedy_backend
-        self.backend_impl = get_backend()
+        self.backend_impl = get_backend(requested_backend)
         if (self.backend_impl.name != "ascend310p"
                 and (self.decode_linear_backend != "functional" or self.greedy_backend != "npu")):
             # 仅告警不失败：这两个开关只作用于 310P，其它后端保持既有行为。

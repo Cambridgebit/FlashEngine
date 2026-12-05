@@ -68,18 +68,6 @@ class Scheduler:
         self._lru_clock += 1
         seq._lru_tick = self._lru_clock
 
-    def _preempt_lru_for(self, seq: Sequence) -> bool:
-        while self.block_manager.can_allocate(seq) == -1 and self.running:
-            victim = min(self.running, key=lambda item: getattr(item, "_lru_tick", 0))
-            self.running.remove(victim)
-            self.preempt(victim)
-            try:
-                self.waiting.remove(victim)
-            except ValueError:
-                pass
-            self.waiting.append(victim)
-        return self.block_manager.can_allocate(seq) != -1
-
     def _schedule_prefill(self) -> list[Sequence]:
         scheduled: list[Sequence] = []
         num_batched_tokens = 0
@@ -99,12 +87,10 @@ class Scheduler:
             if not was_partial:
                 num_cached_blocks = self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
-                    # 已选入本步的 prefill 尚未执行，不能抢占并清空它的 KV 页表。
-                    if scheduled:
-                        break
-                    if not self._preempt_lru_for(seq):
-                        break
-                    num_cached_blocks = self.block_manager.can_allocate(seq)
+                    # Do not evict a decoding request merely to admit a waiting
+                    # request: under pressure this can cause endless re-prefill.
+                    # Decode (or finish the partial prefill) frees pages first.
+                    break
                 remaining_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_cached_blocks = 0
@@ -221,9 +207,12 @@ class Scheduler:
         self.stats["preemptions"] += 1
         if self.on_preempt is not None:
             self.on_preempt(seq)
-        self.waiting.appendleft(seq)
+        # Keep partial prefills (which already own KV) ahead of preempted requests.
+        self.waiting.insert(self._num_partial_prefills(), seq)
 
-    def prepare_spec_round(self, num_draft_tokens: int) -> tuple[list[Sequence], list[Sequence]]:
+    def prepare_spec_round(
+        self, num_draft_tokens: int, needs_target_only=None,
+    ) -> tuple[list[Sequence], list[Sequence]]:
         active: list[Sequence] = []
         capped: list[Sequence] = []
         while self.running:
@@ -233,11 +222,27 @@ class Scheduler:
                 self.block_manager.deallocate(seq)
                 capped.append(seq)
                 continue
-            target = min(len(seq) + num_draft_tokens + 1, self.max_model_len)
-            if self.block_manager.ensure_capacity(seq, target):
-                active.append(seq)
+            width = num_draft_tokens + 1
+            # Preserve the existing context/backend-limit path. KV pressure and
+            # remaining output budget must NEVER disable speculative decoding.
+            target_only = (
+                self.max_model_len - len(seq) < width
+                or (needs_target_only is not None and needs_target_only(seq))
+            )
+            # Verify writes anchor + k proposals (positions len-1 .. len+k-1).
+            # The sampled bonus token is consumed only by the next round.
+            target = len(seq) if target_only else len(seq) + num_draft_tokens
+            while not self.block_manager.ensure_capacity(seq, target):
+                if not self.running:
+                    self.preempt(seq)
+                    break
+                # No model work has started yet; free an unselected sequence
+                # instead of sacrificing the full speculative round.
+                victim = min(self.running, key=lambda item: getattr(item, "_lru_tick", 0))
+                self.running.remove(victim)
+                self.preempt(victim)
             else:
-                self.preempt(seq)
+                active.append(seq)
         self.running.extend(active)
         return active, capped
 
