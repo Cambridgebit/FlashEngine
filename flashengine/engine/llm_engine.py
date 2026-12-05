@@ -91,6 +91,9 @@ class LLMEngine(EngineRequests):
         self.scheduler.block_manager.cache_hit_validator = (
             self.model_runner.prefix_cache_validator()
         )
+        self.scheduler.block_manager.prefix_tail_validator = (
+            self.model_runner.draft_prefix_tail_validator()
+        )
         self.scheduler.block_manager.prefix_state_validator = (
             self.model_runner.state_runtime.has_prefix
             if self.model_runner.state_runtime else None
@@ -242,6 +245,7 @@ class LLMEngine(EngineRequests):
                 # 状态验证器是绑定方法；卸载时断开，避免间接持有整份模型与状态池。
                 scheduler.block_manager.cache_hit_validator = None
                 scheduler.block_manager.prefix_state_validator = None
+                scheduler.block_manager.prefix_tail_validator = None
                 scheduler.block_manager.lease_listener = None
                 scheduler.on_preempt = None
                 scheduler.waiting.clear()

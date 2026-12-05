@@ -81,6 +81,7 @@ class BlockManager:
         # beyond. The final prompt block must never become a reusable prefix.
         self.keep_last_block_unhashed = keep_last_block_unhashed
         self.cache_hit_validator = None
+        self.prefix_tail_validator = None
         # recurrent 只需恢复命中末块的状态；中间状态可被独立淘汰。
         self.prefix_state_validator = None
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
@@ -221,7 +222,13 @@ class BlockManager:
             candidates.append((block_id, h))
             if block_id in self.used_block_ids:
                 num_new_blocks -= 1
-        if self.prefix_state_validator is not None:
+        if self.prefix_tail_validator is not None:
+            keep = self.prefix_tail_validator(candidates, self.prefix_state_validator)
+            for block_id, _ in candidates[keep:]:
+                if block_id in self.used_block_ids:
+                    num_new_blocks += 1
+            num_cached_blocks = keep
+        elif self.prefix_state_validator is not None:
             while candidates and not self.prefix_state_validator(*candidates[-1]):
                 block_id, _ = candidates.pop()
                 num_cached_blocks -= 1

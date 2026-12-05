@@ -58,18 +58,20 @@ class BlockDraftRuntime(SpecRuntime):
         super().drop_state(seq_id)
         runner = self.runner
         runner.spec_ctx_pending.pop(seq_id, None)
+        runner._df_prefix_partial.pop(seq_id, None)
+        runner._df_prefix_hash_cursor.pop(seq_id, None)
         runner._df_prefix_restored.discard(seq_id)
         slot = runner.draft_ctx_slots.pop(seq_id, None)
         if slot is not None:
             runner._df_ctx_free.add(slot)
 
     def after_prefill(self, seqs):
-        if not self.runner.dflash_paged:
+        if not self.runner.dflash_paged and self.runner._df_ring is None:
             self.runner.save_dflash_prefix_snapshots(seqs)
 
     def prefix_cache_validator(self):
         runner = self.runner
-        if not runner.dflash_paged and runner.config.enable_prefix_cache:
+        if not runner.dflash_paged and runner._df_ring is None and runner.config.enable_prefix_cache:
             return runner.has_dflash_prefix_snapshot
         return None
 
@@ -82,9 +84,14 @@ class BlockDraftRuntime(SpecRuntime):
                     else "dense-KV/masked (causal or sliding window)")
         details = [
             ("Block-draft attention path", path),
-            ("Draft prefix state", "paged KV (anchor block excluded)"
-             if runner.dflash_paged else "bounded CPU snapshots (1024 MiB)"),
+            ("Draft prefix state", "bounded tail auxiliary snapshots (1024 MiB)"
+             if runner._df_ring is not None else
+             ("paged KV (anchor block excluded)" if runner.dflash_paged
+              else "bounded CPU snapshots (1024 MiB)")),
         ]
+        if runner._df_ring is not None:
+            details.append(("Draft ring", f"window={runner._df_ring.window}, "
+                            f"capacity={runner._df_ring.capacity} tokens/slot"))
         if runner.config.spec_sample_from_anchor:
             details.append(("DSpark verification", "fixed-k; adaptive confidence disabled"))
         return details

@@ -87,6 +87,7 @@ class DFlashBlockAttention(nn.Module):
         max_seq_len: int | None = None,
         dense_context_lens: torch.Tensor | None = None,
         paged_mask: torch.Tensor | None = None,
+        ring_slots: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden_states)
         q = qkv[..., :self.q_size].view(n, rows, self.num_heads, self.head_dim)
@@ -122,11 +123,13 @@ class DFlashBlockAttention(nn.Module):
             return self.o_proj(o.reshape(n * rows, self.q_size))
         if (getattr(self.backend, "supports_dflash_dense_varlen", False)
                 and dense_context_lens is not None):
+            extra = ({"ring_slots": ring_slots, "ring_width": max_seq_len}
+                     if ring_slots is not None else {})
             o = self.backend.dflash_dense_attention(
                 q.view(n, rows, self.num_heads, self.head_dim),
                 k.view(n, rows, self.num_kv_heads, self.head_dim), v,
                 k_ctx, v_ctx, dense_context_lens, self.scaling,
-                causal=self.is_causal, window=self.sliding_window)
+                causal=self.is_causal, window=self.sliding_window, **extra)
             return self.o_proj(o.reshape(n * rows, self.q_size))
         if self.is_causal or self.sliding_window is not None:
             if dense_context_lens is None:
@@ -159,7 +162,7 @@ class DFlashDecoderLayer(nn.Module):
 
     def forward(self, hidden_states, residual, positions, n, rows, k_ctx, v_ctx, mask,
                 query_slots=None, block_tables=None, context_lens=None,
-                max_seq_len=None, dense_context_lens=None, paged_mask=None):
+                max_seq_len=None, dense_context_lens=None, paged_mask=None, ring_slots=None):
         if residual is None:
             hidden_states, residual = self.input_layernorm(hidden_states), hidden_states
         else:
@@ -172,6 +175,7 @@ class DFlashDecoderLayer(nn.Module):
             max_seq_len=max_seq_len,
             dense_context_lens=dense_context_lens,
             paged_mask=paged_mask,
+            ring_slots=ring_slots,
         )
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
@@ -221,6 +225,7 @@ class DFlashDraftModel(nn.Module):
             getattr(self.backend, "supports_dflash_paged", False)
             and not any(causal or window is not None
                         for causal, window in block_draft_attention(config)))
+        self.draft_ring = None
         self.ctx_k_cache = torch.tensor([])
         self.ctx_v_cache = torch.tensor([])
 
@@ -270,6 +275,8 @@ class DFlashDraftModel(nn.Module):
         v_all = kv[:, :, 1]
         L = self._num_layers
         hd = self._head_dim
+        physical = (positions if self.draft_ring is None or self.use_paged_kv
+                    else positions % self.draft_ring.capacity)
         for lid in range(L):
             k_lid = k_all[:, lid]  # [T, kvh, hd]
             k_lid = self.layers[lid].self_attn.k_norm(k_lid)
@@ -284,8 +291,8 @@ class DFlashDraftModel(nn.Module):
                     slots,
                 )
             else:
-                self.ctx_k_cache[slots, positions, lid] = k_lid.reshape(T, self._num_kv_heads, hd)
-                self.ctx_v_cache[slots, positions, lid] = v_all[:, lid]
+                self.ctx_k_cache[slots, physical, lid] = k_lid.reshape(T, self._num_kv_heads, hd)
+                self.ctx_v_cache[slots, physical, lid] = v_all[:, lid]
 
     def forward_block(self, last_token_ids: torch.Tensor, positions: torch.Tensor,
                       ctx_slots: torch.Tensor, ctx_lens: torch.Tensor,
@@ -302,19 +309,40 @@ class DFlashDraftModel(nn.Module):
                             self._mask_embed.expand(n, rows - 1, -1)], dim=1)
         flat = embeds.reshape(n * rows, -1)
         pos_flat = positions.reshape(-1)
+        ring_slots = None
         if self.use_paged_kv:
-            assert query_slots is not None and block_tables is not None and total_lens is not None
+            if self.draft_ring is not None:
+                if query_slots is None or not paged_windows:
+                    raise RuntimeError("Independent draft ring requires its own paged metadata")
+            else:
+                assert query_slots is not None and block_tables is not None and total_lens is not None
             k_all = v_all = mask = None
         else:
-            k_all = self.ctx_k_cache[ctx_slots, :max_ctx]
-            v_all = self.ctx_v_cache[ctx_slots, :max_ctx]
-            ar = torch.arange(max_ctx, device=flat.device)
-            ctx_ok = (ar[None, None, :] < ctx_lens[:, None, None]).expand(
-                n, rows, max_ctx)
-            mask = torch.cat(
-                [ctx_ok[:, None, :, :],
-                 torch.ones(n, 1, rows, rows, dtype=torch.bool, device=flat.device)],
-                dim=-1)                                     # [n, 1, rows, max_ctx+rows]
+            varlen = getattr(self.backend, "supports_dflash_dense_varlen", False)
+            direct_ring = self.draft_ring is not None and varlen and getattr(
+                self.backend, "supports_dflash_ring_attention", False)
+            if self.draft_ring is not None:
+                max_ctx = min(max_ctx, self.draft_ring.window)
+                if direct_ring:
+                    # Pass raw strided per-layer storage plus absolute ends.
+                    # Triton consumes the ring directly; no all-layer gather.
+                    k_all, v_all = self.ctx_k_cache, self.ctx_v_cache
+                    ring_slots = ctx_slots
+                else:
+                    from flashengine.speculative.draft_ring import dense_ring_history
+                    k_all, relative = dense_ring_history(self.ctx_k_cache, ctx_slots, ctx_lens, max_ctx)
+                    v_all, _ = dense_ring_history(self.ctx_v_cache, ctx_slots, ctx_lens, max_ctx)
+                    ctx_lens = relative
+            else:
+                k_all = self.ctx_k_cache[ctx_slots, :max_ctx]
+                v_all = self.ctx_v_cache[ctx_slots, :max_ctx]
+            mask = None
+            if not varlen:
+                ar = torch.arange(max_ctx, device=flat.device)
+                ctx_ok = (ar[None, None, :] < ctx_lens[:, None, None]).expand(n, rows, max_ctx)
+                mask = torch.cat([ctx_ok[:, None, :, :],
+                                  torch.ones(n, 1, rows, rows, dtype=torch.bool, device=flat.device)],
+                                 dim=-1)
         residual = None
         hidden = flat
         for lid, layer in enumerate(self.layers):
@@ -324,7 +352,7 @@ class DFlashDraftModel(nn.Module):
                 key = attn.is_causal, attn.sliding_window
                 if paged_windows and key in paged_windows:
                     tables, lengths, paged_mask = paged_windows[key]
-                elif attn.is_causal or attn.sliding_window is not None:
+                elif self.draft_ring is not None or attn.is_causal or attn.sliding_window is not None:
                     raise ValueError("DFlash 分页窗口注意力缺少窗口元数据")
             hidden, residual = layer(hidden, residual, pos_flat, n, rows,
                                      None if k_all is None else k_all[:, :, lid],
@@ -332,7 +360,7 @@ class DFlashDraftModel(nn.Module):
                                      query_slots=query_slots,
                                      block_tables=tables, context_lens=lengths,
                                      max_seq_len=max_ctx, dense_context_lens=ctx_lens,
-                                     paged_mask=paged_mask)
+                                     paged_mask=paged_mask, ring_slots=ring_slots)
         hidden, _ = self.norm(hidden, residual)
         h = hidden.view(n, rows, -1)
         h = (h if sample_from_anchor else h[:, 1:]).reshape(-1, h.size(-1))

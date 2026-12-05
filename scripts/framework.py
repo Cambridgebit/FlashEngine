@@ -46,6 +46,7 @@ def add_settings(parser):
                         dest="fp16_only", help="启用 FP16 专用守卫（拒绝量化检查点 + 参数审计）")
     parser.add_argument("--spec-model", default=None, help="匹配的 EAGLE3/DFlash/DSpark 目录；空字符串关闭")
     parser.add_argument("--spec-num-tokens", type=int, default=None, help="草稿长度，块草稿沿用自动派生")
+    parser.add_argument("--draft-window-size", type=int, default=None, help="DFlash/DSpark draft-only window; 0 disables")
     parser.add_argument("--max-model-len", type=int, default=None, help="上下文窗口")
     parser.add_argument("--max-num-seqs", type=int, default=None, help="同时调度序列数")
     parser.add_argument("--max-num-batched-tokens", type=int, default=None, help="Prefill 每步预算")
@@ -128,6 +129,7 @@ def server_arguments(settings):
         "--block-size", str(settings.kvcache_block_size),
         "--spec-model", settings.spec_model,
         "--spec-num-tokens", str(settings.spec_num_tokens),
+        "--draft-window-size", str(settings.draft_window_size),
         "--decode-linear-backend", settings.decode_linear_backend,
         "--greedy-backend", settings.greedy_backend,
         "--temperature", str(settings.temperature),
@@ -192,6 +194,7 @@ def benchmark_arguments(settings, args):
         "--block-size", str(settings.kvcache_block_size),
         "--spec-model", settings.spec_model,
         "--spec-num-tokens", str(settings.spec_num_tokens),
+        "--draft-window-size", str(settings.draft_window_size),
         "--temperature", str(settings.temperature),
         "--top-p", str(settings.top_p),
         "--top-k", str(settings.top_k),

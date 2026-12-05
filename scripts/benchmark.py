@@ -71,6 +71,7 @@ def main(argv=None):
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--spec-model", default="")
     parser.add_argument("--spec-num-tokens", type=int, default=3)
+    parser.add_argument("--draft-window-size", type=int, default=0)
     # 多 LoRA：可重复传入 NAME=PATH；请求按轮转分配适配器（0=基座也参与的话用 base）。
     parser.add_argument("--lora-module", action="append", default=[], metavar="NAME=PATH",
                         help="注册一个 LoRA 适配器，可重复；基准按轮转方式逐请求切换")
@@ -116,6 +117,7 @@ def main(argv=None):
                   gpu_memory_utilization=args.gpu_mem_util,
                   enable_prefix_cache=not args.no_prefix_cache,
                   recurrent_prefix_cache_bytes=args.recurrent_prefix_cache_mb * 1024 * 1024)
+    kwargs["draft_window_size"] = args.draft_window_size
     if args.spec_model:
         kwargs.update(spec_model=args.spec_model, spec_num_tokens=args.spec_num_tokens)
     if args.enable_constraints:
@@ -146,6 +148,8 @@ def main(argv=None):
     pcache = "on" if cfg.enable_prefix_cache else "off"
     spec = (f"spec({cfg.spec_method},k={cfg.spec_num_tokens})"
             if args.spec_model else "decode")
+    if cfg.draft_window_size:
+        spec += f",draft_window={cfg.draft_window_size}"
     chunked = (
         f"on(budget={cfg.max_num_batched_tokens},partial={cfg.max_num_partial_prefills})"
         if cfg.enable_chunked_prefill else "off"

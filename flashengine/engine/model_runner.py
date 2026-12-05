@@ -180,15 +180,33 @@ class ModelRunner:
         self.event = event
         self.backend = config.backend_impl
         self.dflash_paged = config.use_paged_draft
+        from flashengine.speculative.draft_ring import DraftRing
+        window = getattr(config, "draft_window_size", 0)
+        self._df_ring = (DraftRing(min(window, config.max_model_len),
+                                   config.spec_num_tokens + 1, self.block_size)
+                         if window and config.spec_is_block_draft else None)
         self._df_paged_windows = {}
         self._df_paged_graph_buffers = {}
+        self._df_ring_host_buffers = {}
         self._df_legacy_limits = {}
+        self._df_target_graph_limit = False
         if self.dflash_paged:
             from flashengine.speculative.registry import block_draft_attention
+            self._df_target_graph_limit = (
+                (False, None) in block_draft_attention(config.draft_config, apply_window_cap=False)
+                and self.backend.dflash_legacy_page_limit(self.block_size, False, None) is not None
+            )
             for causal, window in block_draft_attention(config.draft_config):
                 limit = self.backend.dflash_legacy_page_limit(self.block_size, causal, window)
                 if limit is not None:
                     self._df_legacy_limits[causal, window] = limit
+                    if self._df_ring is not None:
+                        needed = (self._df_ring.window + config.spec_num_tokens
+                                  + 2 * self.block_size - 1) // self.block_size
+                        if needed > limit:
+                            raise ValueError("Draft window exceeds backend page limit")
+                elif self._df_ring is not None:
+                    raise ValueError("Paged draft ring requires window metadata support")
         self._df_legacy_graph_pages = (
             min(config.max_model_len, 40960) + self.block_size - 1
         ) // self.block_size
@@ -197,14 +215,24 @@ class ModelRunner:
         # 做 cat/repeat_interleave/softmax（实测每轮 516ms，2K 配置同样负载只要 170ms）。
         self._df_ctx_active = None
         self._df_ctx_width = 0
+        self._df_profile_enabled = (config.spec_is_block_draft and
+                                    os.environ.get("FLASHENGINE_SPEC_PROFILE", "0") == "1")
+        self._df_profile_events = None
+        self._df_graph_events = {}
+        self._df_profile_stats = {}
         self._df_ctx_pools: dict = {}
         self._df_ctx_buckets: list[int] = []
         if (config.spec_is_block_draft and not config.use_paged_draft
                 and os.environ.get("FLASHENGINE_DFLASH_CTX_BUCKETS", "1") != "0"):
             full_ctx = int(config.max_model_len)
-            ladder = os.environ.get("FLASHENGINE_DFLASH_CTX_LADDER", "2048")
-            widths = sorted({int(x) for x in ladder.split(",") if x.strip()})
-            self._df_ctx_buckets = [w for w in widths if 0 < w < full_ctx] + [full_ctx]
+            from flashengine.speculative.graph_policy import context_buckets
+            self._df_ctx_buckets = context_buckets(
+                full_ctx, self.backend.name, self._df_ring is not None,
+                os.environ.get("FLASHENGINE_DFLASH_CTX_LADDER"))
+        from flashengine.speculative.graph_policy import capture_full_context
+        self._df_capture_full = capture_full_context(
+            self._df_ctx_buckets, self.backend.name,
+            os.environ.get("FLASHENGINE_DFLASH_CTX_FULL"))
         self.paged_context_attn = self.backend.supports_paged_context_attn
         draft_rows = (
             config.spec_num_tokens
@@ -310,15 +338,36 @@ class ModelRunner:
             if config.spec_is_block_draft:
                 d = self.draft_config
                 self.draft_model.use_paged_kv = self.dflash_paged
+                self.draft_model.draft_ring = self._df_ring
                 self.draft_model._build_fused_kv_buffers()
                 hd = getattr(d, "head_dim", d.hidden_size // d.num_attention_heads)
                 if not self.dflash_paged:
-                    ctx_shape = (config.max_num_seqs + 1, config.max_model_len,
+                    capacity = (self._df_ring.capacity if self._df_ring is not None
+                                else config.max_model_len)
+                    ctx_shape = (config.max_num_seqs + 1, capacity,
                                  d.num_hidden_layers, d.num_key_value_heads, hd)
                     self.draft_model.ctx_k_cache = torch.zeros(ctx_shape, dtype=self.dtype)
                     self.draft_model.ctx_v_cache = torch.zeros(ctx_shape, dtype=self.dtype)
+                if self.dflash_paged and self._df_ring is not None:
+                    # Allocate the independent pool before target memory planning,
+                    # so its resident bytes are included in the memory budget.
+                    draft_attns = [layer.self_attn for layer in self.draft_model.layers]
+                    ring_layers = self.backend.allocate_kv_layers(
+                        num_layers=len(draft_attns),
+                        num_blocks=(config.max_num_seqs + 1) * self._df_ring.pages,
+                        block_size=self.block_size,
+                        num_kv_heads=d.num_key_value_heads // self.world_size,
+                        head_dim=hd, dtype=self.dtype, device=self.device,
+                    )
+                    if ring_layers is None or len(ring_layers) != len(draft_attns):
+                        raise RuntimeError("Backend cannot allocate independent paged draft KV")
+                    for attn, (key, value) in zip(draft_attns, ring_layers):
+                        attn.k_cache, attn.v_cache = key, value
+                if not self.dflash_paged or self._df_ring is not None:
                     self._df_prefix_snapshots = OrderedDict()
                     self._df_prefix_snapshot_limit = 1 << 30  # 1 GiB host RAM
+                self._df_prefix_partial = {}
+                self._df_prefix_hash_cursor = {}
                 self._df_pad_ctx_slot = config.max_num_seqs
                 self.draft_ctx_slots: dict[int, int] = {}
                 self._df_ctx_free = set(range(config.max_num_seqs))
@@ -409,13 +458,13 @@ class ModelRunner:
             M, W = self._pin_M, self._pin_W
             df_segments = ([('df_l1', M), ('df_c', M), ('df_ctxslot', M),
                              ('df_ctx_pos', rows * M), ('df_ctx_phys_slots', rows * M),
-                            ('df_total_lens', M)]
+                            ('df_total_lens', M), ('df_query_slots', rows * M)]
                            if self.config.spec_is_block_draft else [])
             self._sblob = MetaBlob(
                 [('chain_tokens', M), ('chain_pos', k * M), ('chain_ctxlen', k * M),
                  ('chain_slots', k * M), ('v_pos', rows * M), ('v_slots', rows * M),
                  ('v_cu_k', M + 1), ('ctopks', M), ('v_topks', rows * M), ('btables', M * W),
-                 ('v_ctx_lens', rows * M), ('v_btables_exp', rows * M * W)]
+                 ('v_ctx_lens', rows * M), ('v_btables_exp', rows * M * W if self.paged_context_attn else 0)]
                 + df_segments + [('chain_cu_k', k * (M + 1))],
                 [('ctemps', M), ('ctopps', M), ('v_temps', rows * M), ('v_topps', rows * M)], device=self.device)
             self._sg = self._alloc_spec_graph_vars(self._graph_max_bs, rows, k)
@@ -575,6 +624,7 @@ class ModelRunner:
     def reset_measurement_stats(self):
         if self.graph_runner is not None:
             self.graph_runner.reset()
+        self._df_profile_stats.clear()
         for stats, keys in (
             (self.decode_graph_stats, ("replay", "fallback", "bucket_hits", "greedy_replays")),
             (self.spec_graph_stats,
@@ -632,7 +682,18 @@ class ModelRunner:
                 "enabled": self.spec_enabled,
                 "method": self.config.spec_method,
                 "num_tokens": self.config.spec_num_tokens if self.spec_enabled else 0,
+                "draft_window_size": self._df_ring.window if self._df_ring is not None else 0,
+                "draft_ring_capacity": self._df_ring.capacity if self._df_ring is not None else 0,
                 **spec,
+            },
+            "spec_profile": {
+                "enabled": self._df_profile_enabled,
+                "backend": self.backend.name,
+                "graph_timing_supported": self.backend.name == "cuda",
+                "paths": {path: {"rounds": row["rounds"],
+                                  "mean_ms": {k: v / row["rounds"]
+                                              for k, v in row.items() if k != "rounds"}}
+                          for path, row in self._df_profile_stats.items() if row["rounds"]},
             },
             "draft_prefix": {
                 **self.df_prefix_snapshot_stats,
@@ -789,6 +850,8 @@ class ModelRunner:
             # Reclaim draft context slots held by warmup-only sequences.
             self.spec_ctx_pending.clear()
             self._df_prefix_restored.clear()
+            self._df_prefix_partial.clear()
+            self._df_prefix_hash_cursor.clear()
             self.draft_ctx_slots.clear()
             self._df_ctx_free = set(range(self.config.max_num_seqs))
 
@@ -800,7 +863,7 @@ class ModelRunner:
         head_dim = getattr(tc, "head_dim", tc.hidden_size // tc.num_attention_heads)
         block_bytes = 2 * num_attn_layers * self.block_size * num_kv_heads * head_dim * self.dtype.itemsize
         if self.spec_enabled and (
-                not self.config.spec_is_block_draft or self.dflash_paged):
+                not self.config.spec_is_block_draft or (self.dflash_paged and self._df_ring is None)):
             d = self.draft_config
             draft_kv_heads = d.num_key_value_heads // self.world_size
             draft_head_dim = getattr(d, "head_dim", d.hidden_size // d.num_attention_heads)
@@ -848,7 +911,7 @@ class ModelRunner:
                 module.k_cache = k_cache
                 module.v_cache = v_cache
             if self.spec_enabled and (
-                    not self.config.spec_is_block_draft or self.dflash_paged):
+                    not self.config.spec_is_block_draft or (self.dflash_paged and self._df_ring is None)):
                 d = self.draft_config
                 draft_attns = [m for m in self.draft_model.modules()
                                 if hasattr(m, "k_cache") and hasattr(m, "v_cache")]
@@ -1560,6 +1623,8 @@ class ModelRunner:
         return result
 
     def _fill_spec_meta(self, seqs: list[Sequence]) -> int:
+        if self.config.spec_is_block_draft:
+            return self._fill_block_spec_meta(seqs)
         k = self.config.spec_num_tokens
         rows = k + 1
         n = len(seqs)
@@ -1615,11 +1680,60 @@ class ModelRunner:
         for i, seq in enumerate(seqs):
             self._fill_bt_row(bt, i, seq.block_table)
         v_ctx = blob.view_i64('v_ctx_lens', (M, rows))
-        v_bte = blob.view_i64('v_btables_exp', (M, rows, W))
+        v_bte = blob.view_i64('v_btables_exp', (M, rows, W)) if self.paged_context_attn else None
         for i, l in enumerate(lens):
             for j in range(rows):
                 v_ctx[i, j] = max(l + j, 1)
-                v_bte[i, j, :] = bt[i]
+                if v_bte is not None:
+                    v_bte[i, j, :] = bt[i]
+        return n
+
+    def _fill_block_spec_meta(self, seqs):
+        # The host blob is CPU/pinned memory. NumPy views avoid a tiny torch
+        # dispatch per scalar while preserving the same backing addresses.
+        blob = self._sblob
+        rows, M, W = self.config.spec_num_tokens + 1, self._pin_M, self._pin_W
+        n = len(seqs)
+        def iv(name, shape=None):
+            return blob.view_i64(name, shape).numpy()
+        def fv(name, shape=None):
+            return blob.view_f32(name, shape).numpy()
+        tokens, topks = iv("chain_tokens"), iv("ctopks")
+        temps, topps = fv("ctemps"), fv("ctopps")
+        pos, slots = iv("v_pos", (M, rows)), iv("v_slots", (M, rows))
+        vtemps, vtopps = fv("v_temps", (M, rows)), fv("v_topps", (M, rows))
+        vtopks = iv("v_topks", (M, rows))
+        cu, ctx = iv("v_cu_k"), iv("v_ctx_lens", (M, rows))
+        tables = iv("btables", (M, W))
+        expanded = iv("v_btables_exp", (M, rows, W)) if self.paged_context_attn else None
+        vocab, dvocab = self.config.model_config.vocab_size, self.draft_config.draft_vocab_size
+        pad = self._graph_pad_block()
+        total = 0
+        cu[0] = 0
+        for i, seq in enumerate(seqs):
+            length = len(seq)
+            tokens[i] = seq.last_token
+            topks[i] = seq.top_k if 0 < seq.top_k < dvocab else dvocab
+            temps[i] = seq.temperature
+            topps[i] = seq.top_p
+            positions = range(length - 1, length - 1 + rows)
+            pos[i] = list(positions)
+            slots[i] = [self._slot_of(seq, p) for p in positions]
+            vtemps[i].fill(seq.temperature)
+            vtopps[i].fill(seq.top_p)
+            vtopks[i].fill(seq.top_k if seq.top_k > 0 else vocab)
+            ctx[i] = list(range(length, length + rows))
+            total += length + rows - 1
+            cu[i + 1] = total
+            table = seq.block_table
+            tables[i, :len(table)] = table
+            tables[i, len(table):].fill(pad)
+            if expanded is not None:
+                expanded[i] = tables[i]
+        if self.word_filter is not None:
+            self._sg['cstate'][:n].copy_(torch.tensor(
+                [getattr(seq, "constraint_state", 0) for seq in seqs],
+                dtype=torch.int64, device=self.device))
         return n
 
     def _load_spec_carry(self, seqs: list[Sequence], n: int):
@@ -1632,10 +1746,11 @@ class ModelRunner:
         # 链式 decode 的累计长度在 host 展开，图内仅复制固定形状元数据。
         blob = self._sblob
         k, M = self.config.spec_num_tokens, self._pin_M
-        lengths = blob.view_i64('chain_ctxlen', (k, M))
-        cumulative = blob.view_i64('chain_cu_k', (k, M + 1))
-        cumulative[:, 0] = 0
-        torch.cumsum(lengths, dim=1, out=cumulative[:, 1:])
+        if not self.config.spec_is_block_draft:
+            lengths = blob.view_i64('chain_ctxlen', (k, M))
+            cumulative = blob.view_i64('chain_cu_k', (k, M + 1))
+            cumulative[:, 0] = 0
+            torch.cumsum(lengths, dim=1, out=cumulative[:, 1:])
         self._sblob.h2d()
 
     def _readback_spec_commit(self, seqs: list[Sequence]) -> list[list[int]]:
@@ -1740,6 +1855,111 @@ class ModelRunner:
             self.draft_ctx_slots[seq.seq_id] = slot
         return slot
 
+    def draft_prefix_tail_validator(self):
+        if self._df_ring is not None and self.config.enable_prefix_cache:
+            return self._longest_draft_prefix
+        return None
+
+    def _longest_draft_prefix(self, candidates, state_validator=None):
+        return self._df_ring.longest_restorable_prefix(
+            candidates, self.has_dflash_prefix_snapshot, state_validator)
+
+    def _save_ring_prefix_block(self, block_id, block_hash, aux):
+        size = aux.numel() * aux.element_size()
+        if self.has_dflash_prefix_snapshot(block_id, block_hash):
+            return
+        old = self._df_prefix_snapshots.pop(block_id, None)
+        if old is not None:
+            self._df_prefix_snapshot_bytes -= old[3]
+        if size > self._df_prefix_snapshot_limit:
+            return
+        while self._df_prefix_snapshot_bytes + size > self._df_prefix_snapshot_limit:
+            _, evicted = self._df_prefix_snapshots.popitem(last=False)
+            self._df_prefix_snapshot_bytes -= evicted[3]
+            self.df_prefix_snapshot_stats["evicted"] += 1
+        self._df_prefix_snapshots[block_id] = (block_hash, aux, None, size)
+        self._df_prefix_snapshot_bytes += size
+        self.df_prefix_snapshot_stats["saved"] += 1
+
+    def _save_ring_prefix_aux(self, seq, aux):
+        # Store target auxiliary features only for complete tail blocks. They
+        # can recreate draft KV regardless of physical ring-slot assignment.
+        if not self.config.enable_prefix_cache or not seq.block_table or getattr(seq, "skip_prefix_cache", False):
+            return
+        start = seq.num_cached_tokens
+        end = start + aux.size(0)
+        # Keep one extra block because the last prompt block can be excluded
+        # from target prefix hits. Batch the device-to-host copy, not one DMA
+        # and synchronization per physical page.
+        first = max(0, self._df_ring.prefix_start(end) - self.block_size)
+        transfer_start = max(start, first)
+        tail = aux[transfer_start - start:].detach().to("cpu")
+        partial = self._df_prefix_partial.pop(seq.seq_id, None)
+        count, h = self._df_prefix_hash_cursor.get(seq.seq_id, (0, -1))
+        if count != start // self.block_size:
+            count, h = 0, -1
+            for i in range(start // self.block_size):
+                h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
+            count = start // self.block_size
+        for i in range(count, end // self.block_size):
+            h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
+            begin = i * self.block_size
+            stop = begin + self.block_size
+            if begin < first or stop <= start:
+                continue
+            piece = tail[max(begin - transfer_start, 0):stop - transfer_start].clone()
+            if begin < start:
+                if partial is None or partial[0] != begin or partial[1].size(0) != start - begin:
+                    continue
+                piece = torch.cat((partial[1], piece), dim=0)
+            self._save_ring_prefix_block(seq.block_table[i], h, piece)
+        self._df_prefix_hash_cursor[seq.seq_id] = (end // self.block_size, h)
+        tail_begin = end // self.block_size * self.block_size
+        if tail_begin < end:
+            piece = tail[max(tail_begin - transfer_start, 0):].clone()
+            if tail_begin < start:
+                if partial is None or partial[0] != tail_begin or partial[1].size(0) != start - tail_begin:
+                    return
+                piece = torch.cat((partial[1], piece), dim=0)
+            self._df_prefix_partial[seq.seq_id] = (tail_begin, piece)
+
+    def _project_ring_context(self, aux, positions, slot, start):
+        if not aux.size(0):
+            return
+        if self.dflash_paged:
+            slots = torch.tensor(
+                [self._df_ring.physical_slot(slot, pos)
+                 for pos in range(start, start + aux.size(0))],
+                dtype=self.backend.graph_slot_mapping_dtype(), device="cpu",
+                pin_memory=_PIN_MEMORY,
+            ).to(self.device, non_blocking=True)
+        else:
+            slots = torch.full((aux.size(0),), slot, dtype=torch.int64, device=self.device)
+        self.draft_model.project_context_kv(aux, positions, slots)
+
+    def _restore_ring_prefix(self, seq, slot):
+        end = seq.num_cached_tokens
+        if not end:
+            return
+        begin = self._df_ring.prefix_start(end)
+        h = -1
+        chunks = []
+        for i in range(end // self.block_size):
+            h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
+            if i * self.block_size < begin:
+                continue
+            block_id = seq.block_table[i]
+            if not self.has_dflash_prefix_snapshot(block_id, h):
+                raise RuntimeError("Draft ring prefix missing after cache admission")
+            chunks.append(self._df_prefix_snapshots[block_id][1])
+            self._df_prefix_snapshots.move_to_end(block_id)
+            self.df_prefix_snapshot_stats["restored"] += 1
+        self._df_prefix_hash_cursor[seq.seq_id] = (end // self.block_size, h)
+        if chunks:
+            aux = torch.cat(chunks, dim=0).to(self.device)
+            positions = torch.arange(begin, end, dtype=torch.int64, device=self.device)
+            self._project_ring_context(aux, positions, slot, begin)
+
     def has_dflash_prefix_snapshot(self, block_id: int, block_hash: int) -> bool:
         snapshot = self._df_prefix_snapshots.get(block_id)
         return snapshot is not None and snapshot[0] == block_hash
@@ -1779,6 +1999,9 @@ class ModelRunner:
                 self.df_prefix_snapshot_stats["saved"] += 1
 
     def _restore_dflash_prefix(self, seq: Sequence, slot: int) -> None:
+        if self._df_ring is not None:
+            self._restore_ring_prefix(seq, slot)
+            return
         if not seq.num_cached_tokens or self.dflash_paged:
             return
         block_hash = -1
@@ -1808,6 +2031,18 @@ class ModelRunner:
         self._record_prefill_cache_state(seqs)
         reset_context()
         offsets = list(accumulate([0] + [seq.num_scheduled_tokens for seq in seqs]))
+        if self._df_ring is not None:
+            # Restore all admitted prefixes before inserting any new snapshots.
+            # Otherwise a large prefill for the first request can evict a
+            # snapshot already promised to another request in this batch.
+            for seq in seqs:
+                if seq.seq_id in self._df_prefix_restored:
+                    continue
+                if self.dflash_paged and not seq.block_table:
+                    continue
+                slot = self._df_ctx_get_or_alloc(seq)
+                self._restore_dflash_prefix(seq, slot)
+                self._df_prefix_restored.add(seq.seq_id)
         for i, seq in enumerate(seqs):
             if (self.dflash_paged
                     and (not seq.block_table
@@ -1819,6 +2054,20 @@ class ModelRunner:
                 self._restore_dflash_prefix(seq, slot)
                 self._df_prefix_restored.add(seq.seq_id)
             p0, p1 = offsets[i], offsets[i + 1]
+            if self._df_ring is not None:
+                start = seq.num_cached_tokens
+                end = start + p1 - p0
+                self._save_ring_prefix_aux(seq, aux[p0:p1])
+                # Project only the tail that can still be observed after this
+                # chunk. No duplicate modulo destinations even for long prefill.
+                trim = max(0, self._df_ring.prefix_start(end) - start)
+                self._project_ring_context(aux[p0 + trim:p1], positions[p0 + trim:p1],
+                                           slot, start + trim)
+                if end == seq.num_tokens:
+                    self.spec_ctx_pending[seq.seq_id] = None
+                    self._df_prefix_partial.pop(seq.seq_id, None)
+                    self._df_prefix_hash_cursor.pop(seq.seq_id, None)
+                continue
             if self.dflash_paged:
                 start = seq.num_cached_tokens
                 context_slots = torch.tensor(
@@ -1869,24 +2118,82 @@ class ModelRunner:
                       f"commit={(t3 - t2) * 1000.0:.1f}", flush=True)
         return results
 
+    def _df_new_events(self, graph=False):
+        if not self._df_profile_enabled or self.backend.name != "cuda":
+            return None
+        try:
+            events = tuple(torch.cuda.Event(enable_timing=True, external=True)
+                           if graph else torch.cuda.Event(enable_timing=True)
+                           for _ in range(6))
+        except TypeError:
+            if graph:
+                return None
+            raise
+        if graph:
+            # Event handles must be materialized before entering capture.
+            for event in events:
+                event.record()
+            self.backend.synchronize()
+        return events
+
+    def _df_phase_mark(self, index):
+        if self._df_profile_events is not None:
+            self._df_profile_events[index].record()
+
+    def _df_profile_collect(self, path, events, metadata_ms, readback_ms):
+        if not self._df_profile_enabled or events is None:
+            return
+        events[-1].synchronize()
+        row = self._df_profile_stats.setdefault(path, {
+            "rounds": 0, "metadata_host": 0., "scatter": 0.,
+            "context_kv": 0., "draft": 0., "verify": 0.,
+            "accept_commit": 0., "readback_host": 0.})
+        row["rounds"] += 1
+        row["metadata_host"] += metadata_ms
+        row["readback_host"] += readback_ms
+        for i, name in enumerate(("scatter", "context_kv", "draft", "verify", "accept_commit")):
+            row[name] += events[i].elapsed_time(events[i + 1])
+
+    def _capture_spec_body(self, graph, body, bs, pool):
+        events = self._df_new_events(graph=True)
+        self._df_profile_events = events
+        try:
+            with self.backend.graph_ctx(graph, pool=pool):
+                body(bs)
+        finally:
+            self._df_profile_events = None
+        if events is not None:
+            self._df_graph_events[id(graph)] = events
+
     @torch.inference_mode()
     def _df_round_eager(self, seqs: list[Sequence]) -> list[list[int]]:
         if not seqs:
             return []
         # 图外轮同样按上下文分桶：稠密草稿缓冲只需覆盖本批最长序列 + 本轮 k+1 行。
-        round_rows = int(self.config.spec_num_tokens) + (
-            0 if self.config.spec_sample_from_anchor else 1)
-        self._df_ctx_active = self._select_ctx_width(
-            max(len(seq) for seq in seqs) + round_rows + 1)
+        need = max(len(seq) for seq in seqs) + self.config.spec_num_tokens
+        self._df_ctx_active = (need if self.backend.name == "cuda"
+                               else self._select_ctx_width(need))
         self._df_ctx_width = int(self._df_ctx_active or 0)
         self.spec_graph_stats['eager_rounds'] += 1
+        profile = self._df_profile_enabled
+        start = time.perf_counter() if profile else 0.
         size = self._fill_spec_meta(seqs)
         self._fill_df_meta(seqs)
         self._prepare_df_paged_windows(size, self._graph_pad_block(), graph=False)
         self._df_load_ctx_aux(seqs, size)
         self._push_spec_meta()
-        self._df_round_body(size, use_cuda_graph=False, seqs=seqs)
-        return self._df_readback_commit(seqs)
+        metadata_ms = (time.perf_counter() - start) * 1000 if profile else 0.
+        events = self._df_new_events()
+        self._df_profile_events = events
+        try:
+            self._df_round_body(size, use_cuda_graph=False, seqs=seqs)
+        finally:
+            self._df_profile_events = None
+        start = time.perf_counter() if profile else 0.
+        result = self._df_readback_commit(seqs)
+        self._df_profile_collect("eager", events, metadata_ms,
+                                 (time.perf_counter() - start) * 1000 if profile else 0.)
+        return result
     def _verify_block_tables(self, g, bs: int, rows: int):
         if self.paged_context_attn:
             return g['v_btables_exp'][:bs * rows]
@@ -1908,15 +2215,16 @@ class ModelRunner:
         if self.state_runtime:
             self.state_runtime.prepare_verify(seqs)
         blob = self._sblob
-        l1 = blob.view_i64('df_l1')
-        c = blob.view_i64('df_c')
-        cs = blob.view_i64('df_ctxslot')
+        l1 = blob.view_i64('df_l1').numpy()
+        c = blob.view_i64('df_c').numpy()
+        cs = blob.view_i64('df_ctxslot').numpy()
         rows = self.config.spec_num_tokens + 1
         query_rows = self._df_query_rows()
         M = self._pin_M
-        ctx_pos = blob.view_i64('df_ctx_pos', (M, rows))
-        ctx_phys = blob.view_i64('df_ctx_phys_slots', (M, rows))
-        total_lens = blob.view_i64('df_total_lens')
+        ctx_pos = blob.view_i64('df_ctx_pos', (M, rows)).numpy()
+        ctx_phys = blob.view_i64('df_ctx_phys_slots', (M, rows)).numpy()
+        total_lens = blob.view_i64('df_total_lens').numpy()
+        query_slots = blob.view_i64('df_query_slots', (M, rows)).numpy()
         for i, seq in enumerate(seqs):
             l1_value = len(seq) - 1
             l1[i] = l1_value
@@ -1929,9 +2237,13 @@ class ModelRunner:
             for j in range(rows):
                 pos = start + j
                 ctx_pos[i, j] = pos
-                ctx_phys[i, j] = (
-                    self._slot_of(seq, pos) if self.dflash_paged else int(cs[i])
-                )
+                if self.dflash_paged and self._df_ring is not None:
+                    ctx_phys[i, j] = self._df_ring.physical_slot(int(cs[i]), pos)
+                    query_slots[i, j] = self._df_ring.physical_slot(int(cs[i]), l1_value + j)
+                else:
+                    ctx_phys[i, j] = (
+                        self._slot_of(seq, pos) if self.dflash_paged else int(cs[i])
+                    )
 
     def _df_exceeds_page_limit(self, seq, *, graph=False):
         rows = self._df_query_rows()
@@ -1941,6 +2253,11 @@ class ModelRunner:
             if verify_total > self._df_legacy_graph_pages * self.block_size:
                 return True
         for (_, window), limit in self._df_legacy_limits.items():
+            if self._df_ring is not None:
+                table, _ = self._df_ring.page_table(0, len(seq) - 1, rows)
+                if len(table) > (min(limit, self._df_legacy_graph_pages) if graph else limit):
+                    return True
+                continue
             start = 0 if window is None else max(0, total - rows - window + 1) // self.block_size
             needed = (total + self.block_size - 1) // self.block_size - start
             if needed > (min(limit, self._df_legacy_graph_pages) if graph else limit):
@@ -1966,13 +2283,31 @@ class ModelRunner:
         blob = self._sblob
         tables = blob.view_i64('btables', (self._pin_M, self._pin_W))[:bs]
         lengths = blob.view_i64('df_total_lens')[:bs]
+        if self._df_ring is not None:
+            ring = self._df_ring
+            pad_block = self._df_pad_ctx_slot * ring.pages
+            buffers = self._df_ring_host_buffers.get(bs)
+            if buffers is None:
+                buffers = (torch.empty((bs, ring.pages), dtype=torch.int64, device="cpu"),
+                           torch.empty(bs, dtype=torch.int64, device="cpu"))
+                self._df_ring_host_buffers[bs] = buffers
+            tables, lengths = buffers
+            tables.fill_(pad_block)
+            ends = blob.view_i64('df_l1')[:bs]
+            slots = blob.view_i64('df_ctxslot')[:bs]
+            for i, (end, slot) in enumerate(zip(ends.tolist(), slots.tolist())):
+                table, relative = ring.page_table(slot, end, self._df_query_rows())
+                tables[i, :len(table)] = torch.tensor(table, dtype=torch.int64, device="cpu")
+                lengths[i] = relative
         windows = self._df_paged_graph_buffers.setdefault(bs, {}) if graph else {}
         for (causal, window), limit in self._df_legacy_limits.items():
             key = causal, window
             windows[key] = self.backend.prepare_dflash_paged_window(
                 tables, lengths, self._df_query_rows(), self.block_size, pad_block,
                 causal, window, self.device, buffers=windows.get(key),
-                graph_pages=min(limit, self._df_legacy_graph_pages) if graph else None,
+                graph_pages=(min(limit, self._df_legacy_graph_pages,
+                                 self._df_ring.pages if self._df_ring is not None else tables.size(1))
+                             if graph else None),
             )
         if not graph:
             self._df_paged_windows = windows
@@ -2017,16 +2352,21 @@ class ModelRunner:
         block_pos = g['v_positions'][:bs * rows].view(bs, rows)[:, :query_rows]
         query_slots = None
         if self.dflash_paged:
-            query_slots = (g['v_slots'][:bs * rows].view(bs, rows)[:, :query_rows]
-                           .contiguous().reshape(-1))
+            if self._df_ring is not None:
+                slots = blob.device_view_i64('df_query_slots', (self._pin_M, rows))[:bs]
+                query_slots = slots[:, :query_rows].contiguous().reshape(-1).to(g['v_slots'].dtype)
+            else:
+                query_slots = (g['v_slots'][:bs * rows].view(bs, rows)[:, :query_rows]
+                               .contiguous().reshape(-1))
         logits = self.draft_model.forward_block(
             g['chain_tokens'][:bs], block_pos,
             blob.device_view_i64('df_ctxslot')[:bs], l1,
-            self._ctx_bound(), query_rows,
+            self._draft_ctx_bound(), query_rows,
             query_slots=query_slots,
-            block_tables=(g['v_btables'][:bs] if self.dflash_paged else None),
+            block_tables=(g['v_btables'][:bs]
+                          if self.dflash_paged and self._df_ring is None else None),
             total_lens=(g['df_total_lens'][:bs]
-                        if self.dflash_paged else None),
+                        if self.dflash_paged and self._df_ring is None else None),
             sample_from_anchor=self._df_sample_from_anchor(),
             paged_windows=(self._df_paged_graph_buffers.get(bs) if use_cuda_graph
                            else self._df_paged_windows))
@@ -2049,18 +2389,24 @@ class ModelRunner:
         g = self._sg
         k = self.config.spec_num_tokens
         rows = k + 1
+        self._df_phase_mark(0)
         self._sg_scatter(bs)
         self._df_scatter(bs)
+        self._df_phase_mark(1)
         self._df_append_context_graph(bs)
+        self._df_phase_mark(2)
         self._df_draft_block_graph(bs, use_cuda_graph)
+        self._df_phase_mark(3)
         v = g['v_input_ids'][:bs * rows].view(bs, rows)
         v[:, 0] = g['chain_tokens'][:bs]
         v[:, 1:].copy_(g['drafted_ids'][:k, :bs].t())
         self._spec_constraint_rows(bs)
         self._sg_verify(bs, use_cuda_graph, seqs)
+        self._df_phase_mark(4)
         self._sg_acceptance(bs)
         if self.state_runtime:
             self.state_runtime.commit_verify_device(g['commit_buf'], bs)
+        self._df_phase_mark(5)
 
     def _prepare_spec_lora(self, bs: int):
         """把该桶的静态路由掩码绑定成当前 LoRA 上下文（捕获与回放共用）。"""
@@ -2110,8 +2456,7 @@ class ModelRunner:
             self._push_spec_meta()
             # 有窄桶且未显式要求整宽图时，整宽图只占显存不会更慢也更少用（实测 1.2K 上下文
             # 整宽图每轮 516ms、窄桶 385ms、eager 142ms），故默认不捕整宽图，超桶走 eager 轮。
-            capture_full = bool(not self._df_ctx_buckets[:-1]
-                                or os.environ.get("FLASHENGINE_DFLASH_CTX_FULL", "0") == "1")
+            capture_full = self._df_capture_full
             for bs in reversed(self.spec_graph_bs) if capture_full else ():
                 self._prepare_spec_lora(bs)
                 self._sg['v_cu_k'][:bs + 1] = self._sg['v_cu_q'][:bs + 1]
@@ -2120,8 +2465,7 @@ class ModelRunner:
                     reset_context()
                     self.backend.synchronize()
                 graph = self.backend.new_graph()
-                with self.backend.graph_ctx(graph, pool=self.spec_graph_pool):
-                    body(bs)
+                self._capture_spec_body(graph, body, bs, self.spec_graph_pool)
                 if self.backend.share_spec_graph_pool and self.spec_graph_pool is None:
                     self.spec_graph_pool = self.backend.graph_pool(graph)
                 self.spec_graphs[bs] = graph
@@ -2134,14 +2478,15 @@ class ModelRunner:
             for width in self._df_ctx_buckets[:-1]:
                 self._df_ctx_active = width
                 for bs in reversed(self.spec_graph_bs):
+                    self._prepare_spec_lora(bs)
+                    self._sg['v_cu_k'][:bs + 1] = self._sg['v_cu_q'][:bs + 1]
                     for _ in range(self.backend.graph_warmup_iters()):
                         body(bs)
                         reset_context()
                         self.backend.synchronize()
                     graph = self.backend.new_graph()
                     pool = self._df_ctx_pools.get((width, bs))
-                    with self.backend.graph_ctx(graph, pool=pool):
-                        body(bs)
+                    self._capture_spec_body(graph, body, bs, pool)
                     if pool is None:
                         self._df_ctx_pools[(width, bs)] = self.backend.graph_pool(graph)
                     self.spec_graphs[(bs, width)] = graph
@@ -2163,8 +2508,7 @@ class ModelRunner:
                             reset_context()
                             self.backend.synchronize()
                         graph = self.backend.new_graph()
-                        with self.backend.graph_ctx(graph, pool=self.spec_graph_pool):
-                            body(bs)
+                        self._capture_spec_body(graph, body, bs, self.spec_graph_pool)
                         reset_context()
                         graph.replay()
                         self.backend.synchronize()
@@ -2191,6 +2535,7 @@ class ModelRunner:
             traceback.print_exc()
             self.spec_graphs = None
             self.spec_greedy_graphs.clear()
+            self._df_graph_events.clear()
             self.spec_graph_pool = None
             try:
                 self.backend.empty_cache()
@@ -2216,10 +2561,18 @@ class ModelRunner:
             blob.view_i64('v_slots', (M, rows))[:] = pad_slots
             blob.view_i64('v_pos', (M, rows))[:] = pad_positions
             blob.view_i64('v_ctx_lens', (M, rows))[:] = pad_context_lens
-            blob.view_i64('v_btables_exp', (M, rows, W)).fill_(pad_block)
+            if self.paged_context_attn:
+                blob.view_i64('v_btables_exp', (M, rows, W)).fill_(pad_block)
             blob.view_i64('df_ctx_pos', (M, rows))[:] = pad_positions
+            if self._df_ring is not None:
+                blob.view_i64('df_l1').zero_()
+                blob.view_i64('df_ctxslot').fill_(self._df_pad_ctx_slot)
             if self.dflash_paged:
-                blob.view_i64('df_ctx_phys_slots', (M, rows))[:] = pad_slots
+                draft_pad_slots = pad_slots
+                if self._df_ring is not None:
+                    draft_pad_slots = pad_positions + self._df_pad_ctx_slot * self._df_ring.capacity
+                    blob.view_i64('df_query_slots', (M, rows))[:] = draft_pad_slots
+                blob.view_i64('df_ctx_phys_slots', (M, rows))[:] = draft_pad_slots
             else:
                 blob.view_i64('df_ctx_phys_slots', (M, rows)).fill_(self._df_pad_ctx_slot)
             blob.view_i64('df_total_lens').fill_(self._df_query_rows())
@@ -2250,7 +2603,11 @@ class ModelRunner:
             blob.view_i64('v_pos', (M, rows))[n:] = positions
             blob.view_i64('df_ctx_pos', (M, rows))[n:] = positions
             if self.dflash_paged:
-                blob.view_i64('df_ctx_phys_slots', (M, rows))[n:] = pad_slots
+                draft_pad_slots = pad_slots
+                if self._df_ring is not None:
+                    draft_pad_slots = positions + self._df_pad_ctx_slot * self._df_ring.capacity
+                    blob.view_i64('df_query_slots', (M, rows))[n:] = draft_pad_slots
+                blob.view_i64('df_ctx_phys_slots', (M, rows))[n:] = draft_pad_slots
             else:
                 blob.view_i64('df_ctx_phys_slots', (M, rows))[n:].fill_(self._df_pad_ctx_slot)
             blob.view_i64('df_l1')[n:].zero_()
@@ -2263,11 +2620,17 @@ class ModelRunner:
         cu_k = blob.view_i64('v_cu_k')
         cu_k[n + 1:] = cu_k[n]
         blob.view_i64('btables', (M, W))[n:].fill_(pad_block)
-        blob.view_i64('v_btables_exp', (M, rows, W))[n:].fill_(pad_block)
+        if self.paged_context_attn:
+            blob.view_i64('v_btables_exp', (M, rows, W))[n:].fill_(pad_block)
 
     def _ctx_bound(self) -> int:
         """本批生效的上下文上界：优先用上下文桶宽度，否则整卡 max_model_len。"""
         return self._df_ctx_active or int(self.config.max_model_len)
+
+    def _draft_ctx_bound(self) -> int:
+        if self._df_ring is not None:
+            return self._df_ring.capacity if self.dflash_paged else self._df_ring.window
+        return self._ctx_bound()
 
     def _select_ctx_width(self, need: int) -> int | None:
         """按本批最长上下文选最小桶；None 表示用整卡宽度（不进窄桶）。"""
@@ -2288,12 +2651,14 @@ class ModelRunner:
                   and bucket in self.spec_greedy_graphs)
         key = (bucket, width) if narrow else bucket
         graphs = self.spec_greedy_graphs if greedy else self.spec_graphs
-        graphs[key].replay()
+        graph = graphs[key]
+        graph.replay()
         if greedy:
             self.spec_graph_stats["greedy_replays"] += 1
         self.spec_graph_stats["replay"] += 1
         hits = self.spec_graph_stats["bucket_hits"]
         hits[bucket] = hits.get(bucket, 0) + 1
+        return graph
 
     @torch.inference_mode()
     def _df_round_graph(self, seqs: list[Sequence], bucket: int) -> list[list[int]]:
@@ -2304,19 +2669,19 @@ class ModelRunner:
                 seq.draft_graph_limit_fallback = True
             return self._df_round_eager(seqs)
         # 上下文分桶：按本批最长序列（含本轮 k+1 行）选最小桶，宽度与算子上界一起收窄。
-        round_rows = int(self.config.spec_num_tokens) + (
-            0 if self.config.spec_sample_from_anchor else 1)
-        need = max(len(seq) for seq in seqs) + round_rows + 1
-        self._df_ctx_active = self._select_ctx_width(need)
-        self._df_ctx_width = int(self._df_ctx_active or 0)
-        key = (bucket, self._df_ctx_width) if self._df_ctx_width else bucket
-        if key not in self.spec_graphs:
+        need = max(len(seq) for seq in seqs) + self.config.spec_num_tokens
+        from flashengine.speculative.graph_policy import select_captured_context
+        selected = select_captured_context(
+            self.spec_graphs, bucket, need, int(self.config.max_model_len))
+        if selected is None:
             # 本批上下文超出已捕获的桶：走 eager 轮（实测比整宽整轮图快 2-3 倍）。
             self._df_ctx_active = None
             self._df_ctx_width = 0
             self.spec_graph_stats["ctx_fallbacks"] = (
                 self.spec_graph_stats.get("ctx_fallbacks", 0) + 1)
             return self._df_round_eager(seqs)
+        self._df_ctx_active = selected or None
+        self._df_ctx_width = selected
         prof = _DF_PROF and not self._capturing_spec_graph
         marks = []
         clock = time.perf_counter()
@@ -2328,6 +2693,8 @@ class ModelRunner:
             marks.append((label, (now - clock) * 1000.0))
             clock = now
 
+        profile = self._df_profile_enabled
+        host_start = time.perf_counter() if profile else 0.
         n = self._fill_spec_meta(seqs)
         self._fill_df_meta(seqs)
         self._reset_spec_padding(n, bucket, True)
@@ -2340,10 +2707,14 @@ class ModelRunner:
         self._fill_spec_lora(seqs, bucket)
         if prof:
             _mark("lora")
-        self._replay_spec_graph(bucket)
+        metadata_ms = (time.perf_counter() - host_start) * 1000 if profile else 0.
+        graph = self._replay_spec_graph(bucket)
         if prof:
             _mark("replay")
+        host_start = time.perf_counter() if profile else 0.
         out = self._df_readback_commit(seqs)
+        self._df_profile_collect("graph", self._df_graph_events.get(id(graph)), metadata_ms,
+                                 (time.perf_counter() - host_start) * 1000 if profile else 0.)
         if prof:
             _mark("readback")
             total = sum(ms for _, ms in marks)
@@ -2382,7 +2753,7 @@ class ModelRunner:
             v_slots=torch.full((max_bs * rows,), pad_slot, dtype=slot_dtype),
             v_btables=torch.full((max_bs, max_num_blocks), pad_block, dtype=torch.int32),
             v_ctx_lens=torch.full((max_bs * rows,), self._graph_pad_ctx(), dtype=torch.int32),
-            v_btables_exp=torch.full((max_bs * rows, max_num_blocks), pad_block, dtype=torch.int32),
+            v_btables_exp=torch.full((max_bs * rows, max_num_blocks if self.paged_context_attn else 0), pad_block, dtype=torch.int32),
             v_temps=torch.ones(max_bs * rows, dtype=torch.float32),
             v_topps=torch.ones(max_bs * rows, dtype=torch.float32),
             v_topks=torch.full((max_bs * rows,), vocab, dtype=torch.int64),
@@ -2401,7 +2772,7 @@ class ModelRunner:
             cstate=torch.zeros(max_bs, dtype=torch.int64),
             row_state=torch.zeros(max_bs * rows, dtype=torch.int64),
         )
-        if (self.paged_context_attn and (False, None) in self._df_legacy_limits
+        if (self.paged_context_attn and self._df_target_graph_limit
                 and self._df_legacy_graph_pages < max_num_blocks):
             buffers['v_btables_graph'] = torch.full(
                 (max_bs * rows, self._df_legacy_graph_pages), pad_block, dtype=torch.int32)
@@ -2422,27 +2793,30 @@ class ModelRunner:
         blob = self._sblob
         M, W = self._pin_M, self._pin_W
         g['chain_tokens'][:bs].copy_(blob.device_view_i64('chain_tokens')[:bs])
-        cp = blob.device_view_i64('chain_pos', (k, M))
-        cc = blob.device_view_i64('chain_ctxlen', (k, M))
-        cs = blob.device_view_i64('chain_slots', (k, M))
-        for i in range(k):
-            g['chain_pos'][i][:bs].copy_(cp[i, :bs])
-            g['chain_ctxlen'][i][:bs].copy_(cc[i, :bs])
-            g['chain_slots'][i][:bs].copy_(cs[i, :bs])
-            g['chain_cu_k'][i, :bs + 1].copy_(
-                blob.device_view_i64('chain_cu_k', (k, M + 1))[i, :bs + 1])
+        if not self.config.spec_is_block_draft:
+            cp = blob.device_view_i64('chain_pos', (k, M))
+            cc = blob.device_view_i64('chain_ctxlen', (k, M))
+            cs = blob.device_view_i64('chain_slots', (k, M))
+            for i in range(k):
+                g['chain_pos'][i][:bs].copy_(cp[i, :bs])
+                g['chain_ctxlen'][i][:bs].copy_(cc[i, :bs])
+                g['chain_slots'][i][:bs].copy_(cs[i, :bs])
+                g['chain_cu_k'][i, :bs + 1].copy_(
+                    blob.device_view_i64('chain_cu_k', (k, M + 1))[i, :bs + 1])
         g['v_positions'][:bs * rows].copy_(blob.device_view_i64('v_pos')[:bs * rows])
         g['v_slots'][:bs * rows].copy_(blob.device_view_i64('v_slots')[:bs * rows])
         g['v_cu_k'][:bs + 1].copy_(blob.device_view_i64('v_cu_k')[:bs + 1])
         g['chain_topks'][:bs].copy_(blob.device_view_i64('ctopks')[:bs])
         g['v_topks'][:bs * rows].copy_(blob.device_view_i64('v_topks')[:bs * rows])
         bt = blob.device_view_i64('btables', (M, W))
-        g['chain_btables'][:bs].copy_(bt[:bs])
+        if not self.config.spec_is_block_draft:
+            g['chain_btables'][:bs].copy_(bt[:bs])
         g['v_btables'][:bs].copy_(bt[:bs])
         g['v_ctx_lens'][:bs * rows].copy_(
             blob.device_view_i64('v_ctx_lens')[:bs * rows])
-        g['v_btables_exp'][:bs * rows].copy_(
-            blob.device_view_i64('v_btables_exp', (M * rows, W))[:bs * rows])
+        if self.paged_context_attn:
+            g['v_btables_exp'][:bs * rows].copy_(
+                blob.device_view_i64('v_btables_exp', (M * rows, W))[:bs * rows])
         g['chain_temps'][:bs].copy_(blob.device_view_f32('ctemps')[:bs])
         g['chain_topps'][:bs].copy_(blob.device_view_f32('ctopps')[:bs])
         g['v_temps'][:bs * rows].copy_(blob.device_view_f32('v_temps')[:bs * rows])
@@ -2615,7 +2989,8 @@ class ModelRunner:
             blob.view_i64('btables', (M, W)).fill_(self._graph_pad_block())
             blob.view_i64('v_slots', (M, rows)).fill_(self._graph_pad_slot())
             blob.view_i64('v_ctx_lens').fill_(1)
-            blob.view_i64('v_btables_exp', (M, rows, W)).fill_(self._graph_pad_block())
+            if self.paged_context_attn:
+                blob.view_i64('v_btables_exp', (M, rows, W)).fill_(self._graph_pad_block())
         self._capture_spec_graphs(
             prepare, lambda bs: self._sg_round(bs, use_cuda_graph=True),
             "Speculative")

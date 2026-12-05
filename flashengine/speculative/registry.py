@@ -14,7 +14,7 @@ def _identity_num_tokens(draft_config: Any, requested: int) -> int:
     return requested
 
 
-def block_draft_attention(config: Any) -> tuple[tuple[bool, int | None], ...]:
+def block_draft_attention(config: Any, *, apply_window_cap: bool = True) -> tuple[tuple[bool, int | None], ...]:
     """逐层解析官方 DFlash 因果/窗口语义；窗口包含当前位置。"""
     count = int(config.num_hidden_layers)
     kinds = getattr(config, "layer_types", None) or ["full_attention"] * count
@@ -27,6 +27,9 @@ def block_draft_attention(config: Any) -> tuple[tuple[bool, int | None], ...]:
         window = getattr(config, "sliding_window", None) if sliding else None
         if sliding and (not isinstance(window, int) or isinstance(window, bool) or window < 1):
             raise ValueError("DFlash sliding_attention 需要正整数 sliding_window")
+        cap = getattr(config, "_flashengine_draft_window_size", 0)
+        if cap and apply_window_cap:
+            window = min(window, cap) if window is not None else cap
         result.append((sliding if override is None else bool(override), window))
     return tuple(result)
 

@@ -77,6 +77,12 @@ class CUDABackend(BackendBase):
         if draft_attn not in ("auto", "sdpa", "flash_attn"):
             raise ValueError("FLASHENGINE_CUDA_DFLASH_ATTENTION 必须为 auto、sdpa 或 flash_attn")
         self.supports_dflash_dense_varlen = self.flashinfer is None and draft_attn != "sdpa"
+        self.supports_dflash_ring_attention = self.supports_dflash_dense_varlen
+        self.dflash_ring_kernel = os.getenv("FLASHENGINE_CUDA_DFLASH_RING_KERNEL", "pack")
+        if self.dflash_ring_kernel not in ("pack", "direct", "gather"):
+            raise ValueError("FLASHENGINE_CUDA_DFLASH_RING_KERNEL must be pack/direct/gather")
+        if self.dflash_ring_kernel == "gather":
+            self.supports_dflash_ring_attention = False
         if draft_attn == "flash_attn" and self.flashinfer is not None:
             raise ValueError("FlashInfer 模式当前不能强制使用 FlashAttention 草稿内核")
 
@@ -108,6 +114,9 @@ class CUDABackend(BackendBase):
         return commit(*args, **kwargs)
 
     def dflash_dense_attention(self, *args, **kwargs):
+        if kwargs.get("ring_slots") is not None and self.dflash_ring_kernel == "direct":
+            from .cuda_dflash_ring import attention
+            return attention(*args, **kwargs)
         from .cuda_dflash import attention
         return attention(self._varlen, *args, **kwargs)
 

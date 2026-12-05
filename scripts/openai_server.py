@@ -2202,6 +2202,8 @@ def _build_parser():
                              "小页(16)建议 8，否则 256 MiB 只装 5 份、前缀复用基本失效")
     parser.add_argument("--spec-model", default="")
     parser.add_argument("--spec-num-tokens", type=int, default=3)
+    parser.add_argument("--draft-window-size", type=int, default=0,
+                        help="DFlash/DSpark draft-only attention window; 0 preserves checkpoint behavior")
     parser.add_argument(
         "--dflash-max-spec-context", type=int, default=0,
         help="块草稿（DFlash/DSpark）的启用上限：序列长度到此值后只跑主模型单 token 解码；"
@@ -2304,6 +2306,7 @@ def main(argv=None):
         spec_model=args.spec_model,
         spec_num_tokens=args.spec_num_tokens,
         dflash_max_spec_context=args.dflash_max_spec_context,
+        draft_window_size=args.draft_window_size,
         gpu_memory_utilization=args.gpu_mem_util,
         enable_prefix_cache=enable_prefix_cache,
         enable_constraints=args.enable_constraints,

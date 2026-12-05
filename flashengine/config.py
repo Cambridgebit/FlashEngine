@@ -128,6 +128,7 @@ class Config:
     # verify），而接受长度 E 反而下降，两者交叉点随草稿宽度变化（实测 8B k=15 约
     # 10–12K；9B k=7 在 32K 内仍是草稿占优）。0 = 不启用。
     dflash_max_spec_context: int = 0
+    draft_window_size: int = 0
     spec_aux_layers: tuple[int, ...] = ()
     spec_method: str = ""
     draft_config: AutoConfig | None = None
@@ -286,6 +287,10 @@ class Config:
                 "be at least max_model_len."
             )
 
+        if type(self.draft_window_size) is not int or self.draft_window_size < 0:
+            raise ValueError("draft_window_size must be a non-negative integer")
+        if self.draft_window_size and not self.spec_model:
+            raise ValueError("draft_window_size requires a block draft model")
         if self.spec_model:
             if self.tensor_parallel_size != 1:
                 raise NotImplementedError(
@@ -306,6 +311,11 @@ class Config:
                 self.spec_adapter.can_sample_from_anchor
                 and getattr(self.draft_config, "sample_from_anchor", True)
             )
+            if self.draft_window_size:
+                if not self.spec_is_block_draft:
+                    raise ValueError("draft_window_size supports DFlash/DSpark only")
+                self.draft_config._flashengine_draft_window_size = min(self.draft_window_size, self.max_model_len)
+                self.draft_config.block_draft_requires_mask = True
             self.use_paged_draft = bool(
                 self.spec_is_block_draft
                 and self.backend_impl.supports_dflash_paged
@@ -317,6 +327,8 @@ class Config:
             self.spec_num_tokens = self.spec_adapter.configure_num_tokens(
                 self.draft_config, self.spec_num_tokens
             )
+            if self.draft_window_size and self.draft_config._flashengine_draft_window_size < self.spec_num_tokens + 1:
+                raise ValueError("draft_window_size must cover the speculative block")
             self.spec_aux_layers = self.target_adapter.resolve_aux_layers(
                 self.spec_method,
                 self.draft_config,
