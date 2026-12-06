@@ -4,6 +4,8 @@ import math
 import os
 import pathlib
 import signal
+import select
+import socket
 import sys
 import threading
 import time
@@ -377,6 +379,8 @@ def _metrics_values():
         values["flashengine_draft_prefix_snapshot_bytes"] = draft_prefix["bytes"]
         if graph_kind and graph is not None:
             values[f"flashengine_{graph_kind}_graph_replays_total"] = graph.get("replay", 0)
+            if graph_kind == "spec":
+                values["flashengine_spec_constrained_graph_replays_total"] = graph.get("constrained_graph_replays", 0)
             values[f"flashengine_{graph_kind}_graph_fallbacks_total"] = graph.get(
                 "eager_rounds", graph.get("fallback", 0))
     return values
@@ -863,102 +867,100 @@ def _final_generated_text(st, tokens, constrained):
     return _tokenizer.decode(tokens, skip_special_tokens=True)
 
 
+def _client_closed(connection):
+    try:
+        readable, _, _ = select.select([connection], [], [], 0)
+        return bool(readable and connection.recv(1, socket.MSG_PEEK) == b"")
+    except (ConnectionResetError, BrokenPipeError, OSError):
+        return True
+
+
+def _cancel_http(st):
+    with engine_lock:
+        engine.cancel_request(st.seq)
+        _active.pop(st.seq.seq_id, None)
+        st.finished = True
+        st.event.set()
+
+
 def _run_llm(st, stop, emit):
+    from flashengine.streaming import IncrementalText, StopStream
     constrained = bool(getattr(engine.config, "enable_constraints", False))
+    def wait():
+        if not st.finished and getattr(st, "connection", None) is not None and _client_closed(st.connection):
+            _cancel_http(st)
+            raise BrokenPipeError("client disconnected")
+        if st.event.wait(timeout=0.05):
+            st.event.clear()
     if emit is None and not stop:
         while not st.finished:
-            if st.event.wait(timeout=0.05):
-                st.event.clear()
+            wait()
         gen = _drain(st.tokens)
         if st.error:
             raise RuntimeError(st.error)
-        text = _final_generated_text(st, gen, constrained)
-        return text, st.finish_reason or "stop", len(gen)
+        return _final_generated_text(st, gen, constrained), st.finish_reason or "stop", len(gen)
 
-    if emit is None:    # non-streaming with stop strings still needs incremental checks
-        emit = lambda _delta: None
+    emit = emit or (lambda _: None)
+    protocol = bool(getattr(st, "protocol_aware", False)) and not constrained
+    # DecodeStream handles token boundaries, including split UTF-8, without
+    # re-decoding the entire generated history at every speculative commit.
+    decoder = IncrementalText(_tokenizer, strip=_strip_special_texts if protocol else (),
+                              skip_special=not protocol)
+    stopper = StopStream(stop)
     gen = []
-    pending = []        # 尚不能安全解码的 token 尾部（UTF-8 多字节边界残留）
-    prev_text = ""
-    reason = "stop"
-    dead = False
+    sent = []
+    checked_tail = ""
+    words = tuple(getattr(engine.config, "banned_words", ())) if constrained else ()
+    ignore_spaces = bool(constrained and getattr(engine.config, "constraint_ignore_spaces", False))
+    spaces = {ord(c): None for c in " \t\n\r"}
+    if ignore_spaces:
+        words = tuple(w.translate(spaces) for w in words)
+    max_word = max(map(len, words), default=0)
 
-    def send(delta_text):
-        nonlocal dead
-        if delta_text and not dead:
-            try:
-                emit(delta_text)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                dead = True
+    def send(text):
+        if not text:
+            return
+        try:
+            emit(text)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            _cancel_http(st)
+            raise
+        sent.append(text)
 
-    while True:
-        if st.finished:
-            gen.extend(_drain(st.tokens))
-            if st.error:
-                raise RuntimeError(st.error)
-            text = _final_generated_text(st, gen, constrained)
-            final, _ = _apply_stop(text, stop)
-            if (constrained or getattr(st, "incremental_protocol", False)) and not final.startswith(prev_text):
-                raise RuntimeError("输出改写了已发送的文本前缀")
-            reason = st.finish_reason or "stop"
-            send(final[len(prev_text):])
-            prev_text = final
-            break
-        if st.event.wait(timeout=0.05):
-            st.event.clear()
+    def checked(text):
+        nonlocal checked_tail
+        if not constrained:
+            return text
+        value = text.translate(spaces) if ignore_spaces else text
+        probe = checked_tail + value
+        if any(w and w in probe for w in words):
+            _cancel_http(st)
+            raise RuntimeError("Banned word in constrained output")
+        checked_tail = probe[-max_word:] if max_word else ""
+        return text
+
+    while not st.finished:
+        wait()
         new = _drain(st.tokens)
         if not new:
-            continue    # 无新 token：跳过解码（上一轮文本已推送）
+            continue
         gen.extend(new)
-        if constrained:
-            full = _constraint_output(gen)
-            final, hit = _apply_stop(full, stop)
-            if not final.startswith(prev_text):
-                raise RuntimeError("约束输出改写了已发送的文本前缀")
-            if hit:
-                _abort(st.seq)
-                st.finished = True
-                reason = "stop"
-            send(final[len(prev_text):])
-            prev_text = final
-            if hit:
-                break
-            continue
-        if getattr(st, "incremental_protocol", False):
-            full = _decode_protocol_aware(gen).rstrip("\ufffd")
-            if not full.startswith(prev_text):
-                raise RuntimeError("协议输出改写了已发送的文本前缀")
-            send(full[len(prev_text):])
-            prev_text = full
-            continue
-        pending.extend(new)
-        piece = ""
-        keep = len(pending)
-        while keep > 0:
-            text = _tokenizer.decode(pending[:keep], skip_special_tokens=True)
-            if text.endswith("\ufffd"):
-                keep -= 1    # 末尾 token 疑似跨字节字符的前半，回退
-                continue
-            piece = text
-            break
-        if not piece:
-            continue    # 全部残留：本轮无可安全推送的文本
-        del pending[:keep]
-        full = prev_text + piece
-        final, hit = _apply_stop(full, stop)
+        delta, hit = stopper.feed(checked(decoder.feed(new)))
+        send(delta)
         if hit:
-            _abort(st.seq)
-            st.finished = True
-            reason = "stop"
-            send(final[len(prev_text):])
-            prev_text = final
-            break
-        send(final[len(prev_text):])
-        prev_text = final
-
+            _cancel_http(st)
+            return "".join(sent), "stop", len(gen)
+    gen.extend(_drain(st.tokens))
     if st.error:
         raise RuntimeError(st.error)
-    return prev_text, reason, len(gen)
+    final = _final_generated_text(st, gen, constrained)
+    final, hit = _apply_stop(final, stop)
+    prefix = "".join(sent)
+    if not final.startswith(prefix):
+        raise RuntimeError("Incremental decoder changed already emitted text")
+    send(final[len(prefix):])
+    return final, "stop" if hit else st.finish_reason or "stop", len(gen)
+
 
 
 # ---------------------------------------------------------------------------
@@ -1194,7 +1196,7 @@ def _truncate_last(messages, enable_thinking, prompt_cap, tools=None,
 
 
 def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
-                         template_kwargs=None):
+                         template_kwargs=None, full_ids=None):
     """把 chat 请求裁进 ``prompt_cap``：保 system + 首条提问 + 最近若干条消息。
 
     多轮 agent 会话超窗口时，两种朴素做法都会出事：只留尾部最新消息，模型看不到
@@ -1213,7 +1215,7 @@ def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
                              template_kwargs=template_kwargs,
                              enable_thinking=enable_thinking)
 
-    ids = render(convo)
+    ids = render(convo) if full_ids is None else full_ids
     if len(ids) <= prompt_cap:
         return ids, 0
 
@@ -1755,6 +1757,7 @@ class Handler(BaseHTTPRequestHandler):
             with engine_lock:
                 seq = engine.add_request(prompt_ids, sampling, audio=audio)
                 st = _Request(seq, max_tokens, rid, t_http=self._t0)
+                st.connection = self.connection
                 st.endpoint = self.path
                 st.stream = False
                 st.client = self.client_address[0]
@@ -1891,9 +1894,13 @@ class Handler(BaseHTTPRequestHandler):
                 if len(full_ids) > prompt_cap and len(full_ids) <= _max_model_len - _floor:
                     reserve = _max_model_len - len(full_ids)
                     prompt_cap = _max_model_len - reserve
-                prompt_ids, dropped = _chat_prompt_ids_fit(
-                    body["messages"], enable_thinking, prompt_cap,
-                    tools=template_tools, template_kwargs=template_kwargs)
+                if len(full_ids) <= prompt_cap:
+                    prompt_ids, dropped = full_ids, 0
+                else:
+                    prompt_ids, dropped = _chat_prompt_ids_fit(
+                        body["messages"], enable_thinking, prompt_cap,
+                        tools=template_tools, template_kwargs=template_kwargs,
+                        full_ids=full_ids)
                 if dropped:
                     _log("WARN", f"context eviction: dropped {dropped} oldest message(s) "
                                  f"(prompt<={prompt_cap}tok reserve={reserve} "
@@ -1969,6 +1976,7 @@ class Handler(BaseHTTPRequestHandler):
             if seq is not None:
                 st = _Request(seq, None if auto_continue else max_tokens, rid,
                               t_http=self._t0, auto_continue=auto_continue)
+                st.connection = self.connection
                 st.endpoint = self.path
                 st.raw_request_id = self._raw_request_id
                 st.stream = stream
@@ -2103,9 +2111,10 @@ class Handler(BaseHTTPRequestHandler):
 
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
-        except BrokenPipeError:
-            pass    # 客户端断开：请求已在 _run_llm 内跑完/中止
+        except (BrokenPipeError, ConnectionResetError):
+            _cancel_http(st)  # 客户端断开：请求已在 _run_llm 内跑完/中止
         except Exception as exc:
+            _cancel_http(st)
             _log("ERROR", f"{rid} generation failed: {exc}")
             try:
                 self._error(f"generation failed: {exc}", 500)

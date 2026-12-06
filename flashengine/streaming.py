@@ -44,3 +44,53 @@ class HermesTextStream:
         self.pending = "" if self.blocked else self.pending[consumed:]
         self.sent += safe
         return safe
+
+class IncrementalText:
+    def __init__(self, tokenizer, *, strip=(), skip_special=True):
+        self.tokenizer = tokenizer
+        self.strip = tuple(x for x in strip if x)
+        self.pending = ""
+        from tokenizers.decoders import DecodeStream
+        self.decoder = DecodeStream(skip_special_tokens=skip_special)
+        self.skip_special = skip_special
+
+    @staticmethod
+    def suffix_hold(text, markers):
+        return max((n for marker in markers for n in range(1, min(len(marker)-1, len(text))+1)
+                    if text.endswith(marker[:n])), default=0)
+
+    def feed(self, ids):
+        chunks = []
+        for token in ids:
+            piece = self.decoder.step(self.tokenizer.backend_tokenizer, int(token))
+            if piece:
+                chunks.append(piece)
+        self.pending += "".join(chunks)
+        for marker in self.strip:
+            self.pending = self.pending.replace(marker, "")
+        hold = self.suffix_hold(self.pending, self.strip)
+        delta = self.pending[:-hold] if hold else self.pending
+        self.pending = self.pending[-hold:] if hold else ""
+        return delta
+
+
+class StopStream:
+    def __init__(self, stops=()):
+        self.stops = tuple(s for s in (stops or ()) if s)
+        self.pending = ""
+        self.stopped = False
+
+    def feed(self, text, final=False):
+        if self.stopped:
+            return "", True
+        self.pending += text
+        hits = [i for s in self.stops if (i := self.pending.find(s)) >= 0]
+        if hits:
+            self.stopped = True
+            result = self.pending[:min(hits)]
+            self.pending = ""
+            return result, True
+        hold = 0 if final else IncrementalText.suffix_hold(self.pending, self.stops)
+        result = self.pending[:-hold] if hold else self.pending
+        self.pending = self.pending[-hold:] if hold else ""
+        return result, False

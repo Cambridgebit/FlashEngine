@@ -1,7 +1,7 @@
 import unittest
 
 from flashengine.protocol import parse_output
-from flashengine.streaming import HermesTextStream
+from flashengine.streaming import HermesTextStream, StopStream, IncrementalText
 
 
 class HermesStreamingTest(unittest.TestCase):
@@ -12,6 +12,15 @@ class HermesStreamingTest(unittest.TestCase):
             second = parser.feed(text[split:])
             self.assertEqual(first + second, expected_prefix, (split, text))
             self.assertEqual(parser.sent, expected_prefix)
+
+    def test_stop_split_across_speculative_commits(self):
+        stream = StopStream(["END"])
+        self.assertEqual(stream.feed("hello E"),("hello ",False))
+        self.assertEqual(stream.feed("N"),("",False))
+        self.assertEqual(stream.feed("D ignored"),("",True))
+
+    def test_protocol_suffix_hold(self):
+        self.assertEqual(IncrementalText.suffix_hold("hello <|im",["<|im_end|>"]),4)
 
     def test_plain_text_streams_across_boundaries(self):
         text = '你好，world。再见！'
