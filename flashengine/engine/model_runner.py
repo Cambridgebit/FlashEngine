@@ -379,6 +379,7 @@ class ModelRunner:
                 self._df_ctx_free = set(range(config.max_num_seqs))
                 self._df_prefix_restored: set[int] = set()
                 self.spec_ctx_pending: dict[int, torch.Tensor | None] = {}
+                self._df_pending_buffers = {}
         # decode_roles=True 让后端按模块用途给 LinearBase 打标（供 selective 线性算子），
         # 默认后端忽略该形参，行为与主项目现状一致。
         weight_nz_count = self.backend.optimize_model_weights(self.model, decode_roles=True)
@@ -894,6 +895,7 @@ class ModelRunner:
         if self.config.spec_is_block_draft:
             # Reclaim draft context slots held by warmup-only sequences.
             self.spec_ctx_pending.clear()
+            self._df_pending_buffers.clear()
             self._df_prefix_restored.clear()
             self._df_prefix_partial.clear()
             self._df_prefix_hash_cursor.clear()
@@ -1414,7 +1416,7 @@ class ModelRunner:
                     raise RuntimeError("图执行器返回了未经约束掩码处理的 token")
                 if self.rank == 0:
                     if sampled:
-                        token_ids = result.tolist()
+                        token_ids = self._readback_tokens(result)
                     else:
                         # greedy 批不必准备采样参数，采样入口内部直接走后端 argmax。
                         token_ids = self._sample_logits(result, seqs)
@@ -1445,7 +1447,7 @@ class ModelRunner:
                 self.state_runtime.finish_prefill()
             self._record_prefill_cache_state(seqs)
         if self.rank == 0:
-            token_ids = (result.tolist() if sampled
+            token_ids = (self._readback_tokens(result) if sampled
                          else self._sample_logits(result, seqs, is_prefill, sample))
         else:
             token_ids = None
@@ -1746,17 +1748,57 @@ class ModelRunner:
             torch.cumsum(lengths, dim=1, out=cumulative[:, 1:])
         self._sblob.h2d()
 
+    def _readback_tokens(self, tokens):
+        """Overlap immutable host preparation with the already enqueued round.
+
+        Never allow a new graph replay or KV mutation before this readback
+        completes. The event and pinned buffer are shared only by the runner
+        thread, and only reused after the previous event has completed.
+        """
+        if self._overlap_pending is None or not self._overlap_pending():
+            return tokens.tolist()
+        if not _PIN_MEMORY:
+            self._overlap_host()
+            return tokens.tolist()
+        key = (tuple(tokens.shape), tokens.dtype)
+        host = self._readback_host.get(key)
+        if host is None:
+            host = torch.empty(tokens.shape, dtype=tokens.dtype,
+                               device="cpu", pin_memory=True)
+            self._readback_host[key] = host
+        if self._readback_event is None:
+            self._readback_event = self.backend.new_readback_event()
+        host.copy_(tokens, non_blocking=True)
+        self._readback_event.record()
+        try:
+            self._overlap_host()
+        finally:
+            self._readback_event.synchronize()
+        return host.tolist()
+
     def _readback_spec_commit(self, seqs: list[Sequence]) -> list[list[int]]:
         g = self._sg
         rows = self.config.spec_num_tokens + 1
         block_draft = self.config.spec_is_block_draft
         results = []
-        for i, (seq, row) in enumerate(zip(seqs, g['commit_buf'][:len(seqs)].tolist())):
+        # Stable per-request staging is queued before the token readback,
+        # so host commit never launches a fresh variable-size device clone.
+        if block_draft:
+            for i, seq in enumerate(seqs):
+                source = g['v_aux'][i * rows:(i + 1) * rows]
+                buf = self._df_pending_buffers.get(seq.seq_id)
+                if buf is None:
+                    buf = torch.empty_like(source)
+                    self._df_pending_buffers[seq.seq_id] = buf
+                buf.copy_(source)
+        for i, (seq, row) in enumerate(zip(seqs, self._readback_tokens(g['commit_buf'][:len(seqs)]))):
             count = row[rows]
+            seq._verified_end = len(seq) - 1 + count
+            seq._verified_row = i
             results.append(row[:count])
             base = i * rows
             if block_draft:
-                self.spec_ctx_pending[seq.seq_id] = g['v_aux'][base:base + count].clone()
+                self.spec_ctx_pending[seq.seq_id] = self._df_pending_buffers[seq.seq_id][:count]
             else:
                 self.spec_carry[seq.seq_id] = (g['carry_seed'][i:i + 1].clone(), row[rows + 1])
                 self.spec_hidden[seq.seq_id] = g['v_aux'][base + count - 1:base + count].clone()
@@ -1873,51 +1915,95 @@ class ModelRunner:
             _, evicted = self._df_prefix_snapshots.popitem(last=False)
             self._df_prefix_snapshot_bytes -= evicted[3]
             self.df_prefix_snapshot_stats["evicted"] += 1
-        self._df_prefix_snapshots[block_id] = (block_hash, aux, None, size)
+        # Publish an event-backed host snapshot. Readers wait for this copy
+        # before touching its data. No device-wide synchronization on commit.
+        event = None
+        if (aux.is_cuda and getattr(getattr(self, "backend", None),
+                                    "supports_async_prefix_snapshots", False)):
+            host = torch.empty(aux.shape, dtype=aux.dtype, device="cpu", pin_memory=True)
+            host.copy_(aux.detach(), non_blocking=True)
+            event = self.backend.new_readback_event()
+            event.record()
+        else:
+            host = aux.detach().to("cpu", copy=True)
+        self._df_prefix_snapshots[block_id] = (block_hash, host, event, size)
         self._df_prefix_snapshot_bytes += size
         self.df_prefix_snapshot_stats["saved"] += 1
 
-    def _save_ring_prefix_aux(self, seq, aux):
-        # Store target auxiliary features only for complete tail blocks. They
-        # can recreate draft KV regardless of physical ring-slot assignment.
+    @torch.inference_mode()
+    def _save_ring_prefix_aux(self, seq, aux, start=None):
         if not self.config.enable_prefix_cache or not seq.block_table or getattr(seq, "skip_prefix_cache", False):
             return
-        start = seq.num_cached_tokens
+        start = seq.num_cached_tokens if start is None else start
         end = start + aux.size(0)
-        # Keep one extra block because the last prompt block can be excluded
-        # from target prefix hits. Batch the device-to-host copy, not one DMA
-        # and synchronization per physical page.
-        first = max(0, self._df_ring.prefix_start(end) - self.block_size)
-        transfer_start = max(start, first)
-        tail = aux[transfer_start - start:].detach().to("cpu")
+        page = self.block_size
+        first = max(0, self._df_ring.prefix_start(end) - page)
         partial = self._df_prefix_partial.pop(seq.seq_id, None)
         count, h = self._df_prefix_hash_cursor.get(seq.seq_id, (0, -1))
-        if count != start // self.block_size:
-            count, h = 0, -1
-            for i in range(start // self.block_size):
+        if end // page > start // page:
+            if count != start // page:
+                h = -1
+                for i in range(start // page):
+                    h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
+                count = start // page
+            for i in range(count, end // page):
                 h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
-            count = start // self.block_size
-        for i in range(count, end // self.block_size):
-            h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
-            begin = i * self.block_size
-            stop = begin + self.block_size
-            if begin < first or stop <= start:
-                continue
-            piece = tail[max(begin - transfer_start, 0):stop - transfer_start].clone()
-            if begin < start:
-                if partial is None or partial[0] != begin or partial[1].size(0) != start - begin:
+                begin, stop = i * page, (i + 1) * page
+                if begin < first or stop <= start:
                     continue
-                piece = torch.cat((partial[1], piece), dim=0)
-            self._save_ring_prefix_block(seq.block_table[i], h, piece)
-        self._df_prefix_hash_cursor[seq.seq_id] = (end // self.block_size, h)
-        tail_begin = end // self.block_size * self.block_size
+                if begin < start:
+                    if partial is None or partial[0] != begin or partial[1] != start - begin:
+                        continue
+                    buf = partial[2]
+                    buf[start - begin:].copy_(aux[:stop - start])
+                    piece = buf
+                else:
+                    piece = aux[begin - start:stop - start]
+                self._save_ring_prefix_block(seq.block_table[i], h, piece)
+            self._df_prefix_hash_cursor[seq.seq_id] = (end // page, h)
+        tail_begin = end // page * page
         if tail_begin < end:
-            piece = tail[max(tail_begin - transfer_start, 0):].clone()
+            lo = max(start, tail_begin)
             if tail_begin < start:
-                if partial is None or partial[0] != tail_begin or partial[1].size(0) != start - tail_begin:
+                if partial is None or partial[0] != tail_begin or partial[1] != start - tail_begin:
                     return
-                piece = torch.cat((partial[1], piece), dim=0)
-            self._df_prefix_partial[seq.seq_id] = (tail_begin, piece)
+                buf = partial[2]
+            else:
+                buf = aux.new_empty((page, *aux.shape[1:]))
+            buf[lo - tail_begin:end - tail_begin].copy_(aux[lo - start:])
+            self._df_prefix_partial[seq.seq_id] = (tail_begin, end - tail_begin, buf)
+
+    def commit_spec_prefix(self, seq, start, end):
+        if not self.config.enable_prefix_cache or seq.skip_prefix_cache:
+            return
+        if not self.config.spec_is_block_draft:
+            return
+        pending = self.spec_ctx_pending.get(seq.seq_id)
+        if pending is not None:
+            if self._df_ring is not None:
+                self._save_ring_prefix_aux(seq, pending[:end - start], start)
+            elif end // self.block_size > start // self.block_size:
+                # Accepted auxiliary rows must become draft KV before the
+                # shared physical page can be published to another request.
+                positions = torch.arange(start, end, dtype=torch.int64, device=self.device)
+                slot = self.draft_ctx_slots[seq.seq_id]
+                if self.dflash_paged:
+                    slots = torch.tensor([self._slot_of(seq, i) for i in range(start, end)],
+                                         dtype=self.backend.graph_slot_mapping_dtype(), device=self.device)
+                else:
+                    slots = torch.full((end - start,), slot, dtype=torch.int64, device=self.device)
+                self.draft_model.project_context_kv(pending[:end - start], positions, slots)
+                if not self.dflash_paged:
+                    old = seq.num_scheduled_tokens
+                    seq.num_scheduled_tokens = end - start
+                    try:
+                        self.save_dflash_prefix_snapshots([seq])
+                    finally:
+                        seq.num_scheduled_tokens = old
+        # GDN checkpoints must be taken from the exact accepted row, before
+        # another verify batch overwrites scratch. See commit_verify_prefix.
+        if self.state_runtime is not None:
+            self.state_runtime.commit_verify_prefix(seq, start, end)
 
     def _project_ring_context(self, aux, positions, slot, start):
         if not aux.size(0):
@@ -1947,7 +2033,10 @@ class ModelRunner:
             block_id = seq.block_table[i]
             if not self.has_dflash_prefix_snapshot(block_id, h):
                 raise RuntimeError("Draft ring prefix missing after cache admission")
-            chunks.append(self._df_prefix_snapshots[block_id][1])
+            _, snapshot, ready, _ = self._df_prefix_snapshots[block_id]
+            if ready is not None:
+                ready.synchronize()
+            chunks.append(snapshot)
             self._df_prefix_snapshots.move_to_end(block_id)
             self.df_prefix_snapshot_stats["restored"] += 1
         self._df_prefix_hash_cursor[seq.seq_id] = (end // self.block_size, h)
@@ -2061,8 +2150,6 @@ class ModelRunner:
                                            slot, start + trim)
                 if end == seq.num_tokens:
                     self.spec_ctx_pending[seq.seq_id] = None
-                    self._df_prefix_partial.pop(seq.seq_id, None)
-                    self._df_prefix_hash_cursor.pop(seq.seq_id, None)
                 continue
             if self.dflash_paged:
                 start = seq.num_cached_tokens

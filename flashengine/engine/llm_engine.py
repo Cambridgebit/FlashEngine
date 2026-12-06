@@ -105,6 +105,11 @@ class LLMEngine(EngineRequests):
                 self.model_runner.state_runtime.pin
             )
         self.scheduler.on_preempt = self._on_preempt_release
+        # Enqueue GPU work first, then prepare immutable hashes for the next
+        # waiting request while the graph is running. Commit remains ordered.
+        if config.tensor_parallel_size == 1:
+            self.model_runner._overlap_host = self.scheduler.prepare_waiting_prefix
+            self.model_runner._overlap_pending = self.scheduler.has_waiting_prefix_work
         runtime_warmup_t0 = perf_counter()
         self.generate(
             ["warmup"],
@@ -377,7 +382,17 @@ class LLMEngine(EngineRequests):
         committed = [by_id[seq.seq_id] for seq in active]
         if self.observer is not None:
             self.observer.on_commit(active, committed, perf_counter())
-        finished = self.scheduler.commit_spec(active, committed)
+        normal_ids = {seq.seq_id for seq in normal}
+        def publish(seq, start, end):
+            if seq.seq_id not in normal_ids:
+                return False
+            if not getattr(self.config, "spec_is_block_draft", False):
+                return False
+            hook = getattr(self.model_runner, "commit_spec_prefix", None)
+            if hook is not None:
+                hook(seq, start, end)
+            return True
+        finished = self.scheduler.commit_spec(active, committed, publish)
         self._sync_constraint_states(active)
         self._sync_path_states(active)
         self._drop_finished_spec_state(finished)

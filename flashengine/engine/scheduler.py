@@ -31,6 +31,8 @@ class Scheduler:
             "chunked_prefill_steps": 0,
             "admitted_requests": 0,
             "preemptions": 0,
+            "overlap_prefix_blocks": 0,
+            "overlap_readbacks": 0,
         }
 
         num_blocks = config.num_kvcache_blocks
@@ -57,6 +59,31 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
+    def _waiting_prefix_candidates(self):
+        if not self.block_manager.enable_prefix_cache:
+            return
+        from itertools import islice
+        for seq in islice(self.waiting, 8):
+            if seq.block_table or getattr(seq, "skip_prefix_cache", False):
+                continue
+            key, hashes = getattr(seq, "_prepared_prefix_hashes", (None, ()))
+            if seq.num_blocks > 1 and (key != (seq.num_tokens, seq.lora_id, self.block_size)
+                                      or len(hashes) < seq.num_blocks - 1):
+                yield seq
+
+    def has_waiting_prefix_work(self):
+        return next(self._waiting_prefix_candidates(), None) is not None
+
+    def prepare_waiting_prefix(self):
+        budget = 32
+        for seq in self._waiting_prefix_candidates():
+            count = self.block_manager.prepare_prefix_hashes(seq, budget=budget) or 0
+            budget -= count
+            self.stats["overlap_prefix_blocks"] += count
+            if budget <= 0:
+                break
+        self.stats["overlap_readbacks"] += budget < 32
+
     def _num_partial_prefills(self) -> int:
         return sum(bool(seq.block_table) for seq in self.waiting)
 
@@ -76,6 +103,25 @@ class Scheduler:
 
         while self.waiting and len(scheduled) < self.max_num_seqs:
             seq = self.waiting[0]
+            head_hit = None
+            if (not seq.block_table and active < self.max_num_seqs
+                    and not getattr(seq, "_prefill_bypassed", False)):
+                head_hit = self.block_manager.can_allocate(seq)
+                if head_hit == -1:
+                    from itertools import islice
+                    candidates = []
+                    for candidate in islice(self.waiting, 1, 9):
+                        if candidate.block_table:
+                            break
+                        hit = self.block_manager.can_allocate(candidate)
+                        if hit >= 0 and candidate.num_tokens - hit * self.block_size <= self.max_num_batched_tokens - num_batched_tokens:
+                            candidates.append((hit, candidate))
+                    if candidates:
+                        head_hit, chosen = max(candidates, key=lambda item: item[0])
+                        self.waiting.remove(chosen)
+                        self.waiting.appendleft(chosen)
+                        seq._prefill_bypassed = True
+                        seq = chosen
             was_partial = bool(seq.block_table)
             if not was_partial and active >= self.max_num_seqs:
                 break
@@ -85,7 +131,7 @@ class Scheduler:
                 break
 
             if not was_partial:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
+                num_cached_blocks = head_hit if head_hit is not None else self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
                     # Do not evict a decoding request merely to admit a waiting
                     # request: under pressure this can cause endless re-prefill.
@@ -253,26 +299,30 @@ class Scheduler:
             or seq.num_tokens >= self.max_model_len   # 到上下文顶：硬停，不再越界写 KV
         )
 
-    def commit_spec(
-        self, seqs: list[Sequence], tokens_list: list[list[int]]
-    ) -> list[Sequence]:
+    def commit_spec(self, seqs, tokens_list, cache_commit=None):
         finished = []
         for seq, tokens in zip(seqs, tokens_list):
+            start = len(seq) - 1
             for token_id in tokens:
                 if seq.num_tokens >= self.max_model_len:
                     seq.status = SequenceStatus.FINISHED
-                    self.block_manager.deallocate(seq)
-                    self.running.remove(seq)
-                    finished.append(seq)
                     break
                 seq.append_token(token_id)
-                seq.num_cached_tokens = seq.num_tokens
                 if self._maybe_finish(seq, token_id):
                     seq.status = SequenceStatus.FINISHED
-                    self.block_manager.deallocate(seq)
-                    self.running.remove(seq)
-                    finished.append(seq)
                     break
+            # The final emitted token is not yet computed. Publish only the
+            # verified input rows, never rejected proposals or the bonus.
+            end = len(seq) - 1
+            if end > start:
+                if cache_commit is None or cache_commit(seq, start, end) is not False:
+                    self.block_manager.hash_blocks(seq, start=start, end=end)
+            seq.num_cached_tokens = end
+            seq.num_scheduled_tokens = 0
+            if seq.is_finished:
+                self.block_manager.deallocate(seq)
+                self.running.remove(seq)
+                finished.append(seq)
         return finished
 
     def postprocess(

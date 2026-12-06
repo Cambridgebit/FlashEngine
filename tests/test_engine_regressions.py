@@ -42,6 +42,57 @@ class EngineRegressionTest(unittest.TestCase):
                        for seq in (*scheduler.running, *scheduler.waiting))
             self.assertEqual(block.ref_count, refs)
 
+    def test_engine_memory_quota_and_physical_free_are_independent(self):
+        from flashengine.engine.memory import plan_kv_memory, MemoryBudgetError
+        kw = dict(total=1000, free=400, resident=200, workspace=20,
+                  block_bytes=10, utilization=.5, reserve_bytes=10, graph_bytes=30)
+        plan = plan_kv_memory(**kw)
+        self.assertEqual(plan.engine_budget_bytes,500)
+        self.assertEqual(plan.num_blocks,25)
+        self.assertEqual(plan_kv_memory(**dict(kw,free=180)).num_blocks,12)
+        self.assertEqual(plan_kv_memory(**dict(kw,budget_bytes=400)).num_blocks,15)
+        with self.assertRaises(MemoryBudgetError):
+            plan_kv_memory(**dict(kw,requested_blocks=26))
+
+    def test_weight_storage_audit_counts_tied_tensors_once(self):
+        import torch
+        from flashengine.engine.memory import audit_weight_storage
+        m = torch.nn.Module()
+        m.a = torch.nn.Linear(8,16,bias=False)
+        m.b = torch.nn.Linear(8,16,bias=False)
+        m.b.weight = m.a.weight
+        a = audit_weight_storage(("target",m))
+        self.assertEqual(a["logical_bytes"],2*8*16*4)
+        self.assertEqual(a["unique_storage_bytes"],8*16*4)
+        self.assertEqual(a["aliases"],[("target.a.weight","target.b.weight")])
+        self.assertFalse(a["uninspectable"])
+
+    def test_graph_memory_uses_allocator_deltas_not_global_usage(self):
+        from flashengine.engine.memory import graph_memory_delta
+        before=dict(resident_bytes=100,reserved_bytes=128,peak_bytes=100,free_bytes=500)
+        after=dict(resident_bytes=120,reserved_bytes=160,peak_bytes=150,free_bytes=200)
+        self.assertEqual(graph_memory_delta(before,after),
+                         dict(allocated_bytes=20,reserved_bytes=32,
+                              peak_extra_bytes=50,device_used_delta_bytes=300))
+
+    def test_overlap_hash_preparation_never_mutates_pool(self):
+        sch=self.scheduler(blocks=12,enable_prefix_cache=True)
+        bm=sch.block_manager
+        seq=Sequence(list(range(65)))
+        sch.add(seq)
+        self.assertTrue(sch.has_waiting_prefix_work())
+        before=(list(bm.free_block_ids),dict(bm.hash_to_block_id))
+        sch.prepare_waiting_prefix()
+        self.assertFalse(sch.has_waiting_prefix_work())
+        self.assertEqual(before,(list(bm.free_block_ids),dict(bm.hash_to_block_id)))
+        expected=bm.can_allocate(seq)
+        with patch.object(bm,"compute_hash",side_effect=AssertionError("duplicate hash")):
+            self.assertEqual(bm.can_allocate(seq),expected)
+        seq.append_token(77)
+        self.assertTrue(sch.has_waiting_prefix_work())
+        sch.prepare_waiting_prefix()
+        self.assertFalse(sch.has_waiting_prefix_work())
+
     def test_partial_prefill_not_blocked_by_preempted_decode(self):
         scheduler = self.scheduler()
         seqs = [Sequence([1] * 15, SamplingParams(max_tokens=10)),
@@ -57,6 +108,51 @@ class EngineRegressionTest(unittest.TestCase):
         self.assertTrue(scheduler.is_finished())
         self.assertTrue(all(seq.num_completion_tokens == 10 for seq in seqs))
         self.assertGreater(scheduler.stats["preemptions"], 0)
+
+    def test_spec_commit_registers_verified_pages_not_bonus(self):
+        scheduler = self.scheduler(blocks=12, enable_prefix_cache=True)
+        seq = Sequence(list(range(15)), SamplingParams(max_tokens=20))
+        bm = scheduler.block_manager
+        bm.allocate(seq, 0)
+        seq.num_scheduled_tokens = 15
+        scheduler.running.append(seq)
+        seq.status = SequenceStatus.RUNNING
+        scheduler.postprocess([seq], [15], True)
+        self.assertEqual(len(seq), 16)
+        bm.ensure_capacity(seq, 20)
+        calls = []
+        scheduler.commit_spec([seq], [[16, 17, 18]], lambda q, a, b: calls.append((a,b)))
+        self.assertEqual(calls, [(15,18)])
+        self.assertEqual(seq.num_cached_tokens,18)
+        self.assertNotEqual(bm.blocks[seq.block_table[0]].hash,-1)
+        self.assertEqual(bm.blocks[seq.block_table[1]].hash,-1)
+        bm.ensure_capacity(seq, 33)
+        scheduler.commit_spec([seq], [list(range(19,32))])
+        self.assertEqual(len(seq),32)
+        self.assertEqual(bm.blocks[seq.block_table[1]].hash,-1)
+        scheduler.commit_spec([seq], [[32]])
+        self.assertNotEqual(bm.blocks[seq.block_table[1]].hash,-1)
+        fresh = Sequence(seq.token_ids + [99])
+        self.assertEqual(bm.can_allocate(fresh),2)
+
+    def test_cache_admission_bypasses_blocked_head_once(self):
+        scheduler = self.scheduler(blocks=5, max_num_seqs=3, max_num_batched_tokens=64,
+                                   enable_prefix_cache=True)
+        bm = scheduler.block_manager
+        running = Sequence([1]*17)
+        bm.allocate(running,0)
+        running.num_scheduled_tokens = 17
+        bm.hash_blocks(running)
+        running.num_cached_tokens = 17
+        running.status = SequenceStatus.RUNNING
+        scheduler.running.append(running)
+        head = Sequence([2]*64)
+        cached = Sequence([1]*16+[3])
+        scheduler.add(head)
+        scheduler.add(cached)
+        self.assertEqual(scheduler._schedule_prefill(),[cached])
+        self.assertIs(scheduler.waiting[0],head)
+        self.assertTrue(head._prefill_bypassed)
 
     def test_atomic_spec_reservation(self):
         manager = BlockManager(2, 16)

@@ -62,6 +62,25 @@ class RecurrentLoraPrefixTest(unittest.TestCase):
             self.assertTrue(self.runtime.has_prefix(block.block_id, block.hash))
         return seq
 
+    def test_spec_checkpoint_uses_boundary_not_last_accepted_row(self):
+        r = self.runtime
+        seq = self.sequence(0)
+        self.blocks.allocate(seq,0)
+        r.rows = 3
+        r.capacity = 1
+        r.conv_pool[:,1].fill_(11)
+        r.ssm_pool[:,1].fill_(22)
+        r.conv_pool[:,2].fill_(99)
+        r.ssm_pool[:,2].fill_(99)
+        seq._verified_row = 0
+        seq._verified_end = 6
+        r.commit_verify_prefix(seq,3,6)
+        h = BlockManager.compute_hash(seq.block(0))
+        self.assertTrue(r.has_prefix(seq.block_table[0],h))
+        _,conv,ssm = r.prefix_snapshots[seq.block_table[0]]
+        torch.testing.assert_close(conv,torch.full_like(conv,11))
+        torch.testing.assert_close(ssm,torch.full_like(ssm,22))
+
     def test_lora_isolation_and_restoration_across_chunks(self):
         producers = {}
         for lora in (0, 1, 2):

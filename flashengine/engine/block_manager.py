@@ -188,6 +188,29 @@ class BlockManager:
         self.used_block_ids.remove(block_id)
         self.free_block_ids.append(block_id)
 
+    def prepare_prefix_hashes(self, seq, budget=32):
+        """Only immutable token hashes; never inspect or reserve physical KV."""
+        if not self.enable_prefix_cache or seq.block_table or getattr(seq, "skip_prefix_cache", False):
+            return
+        key = (seq.num_tokens, getattr(seq, "lora_id", 0), self.block_size)
+        old_key, hashes = getattr(seq, "_prepared_prefix_hashes", (None, []))
+        if old_key != key:
+            hashes = []
+        start = len(hashes)
+        end = min(seq.num_blocks - 1, start + budget)
+        h = hashes[-1] if hashes else -1
+        for i in range(len(hashes), end):
+            h = self.compute_hash(seq.block(i), h, key[1])
+            hashes.append(h)
+        seq._prepared_prefix_hashes = (key, hashes)
+        return max(0, end-start)
+
+    def _lookup_hash(self, seq, i, token_ids, prefix):
+        key, hashes = getattr(seq, "_prepared_prefix_hashes", (None, ()))
+        if key == (seq.num_tokens, getattr(seq, "lora_id", 0), self.block_size) and i < len(hashes):
+            return hashes[i]
+        return self.compute_hash(token_ids, prefix, getattr(seq, "lora_id", 0))
+
     def can_allocate(self, seq: Sequence) -> int:
         if not self.enable_prefix_cache:
             return 0 if len(self.free_block_ids) >= seq.num_blocks else -1
@@ -200,7 +223,7 @@ class BlockManager:
         candidates = []
         for i in range(seq.num_blocks - 1):
             token_ids = seq.block(i)
-            h = self.compute_hash(token_ids, h, getattr(seq, "lora_id", 0))
+            h = self._lookup_hash(seq, i, token_ids, h)
             block_id = self.hash_to_block_id.get(h, -1)
             if i == 0:
                 _dbg(
@@ -245,7 +268,7 @@ class BlockManager:
         h = -1
         for i in range(num_cached_blocks):
             token_ids = seq.block(i)
-            h = self.compute_hash(token_ids, h, getattr(seq, "lora_id", 0))
+            h = self._lookup_hash(seq, i, token_ids, h)
             block_id = self.hash_to_block_id[h]
             block = self.blocks[block_id]
             if block_id in self.used_block_ids:
@@ -264,6 +287,7 @@ class BlockManager:
         for i in range(num_cached_blocks, seq.num_blocks):
             seq.block_table.append(self._allocate_block())
         seq.num_cached_tokens = num_cached_blocks * self.block_size
+        seq.__dict__.pop("_prepared_prefix_hashes", None)
 
         self.stats["requests"] += 1
         self.stats["prefix_hit_blocks"] += num_cached_blocks
@@ -298,17 +322,20 @@ class BlockManager:
             seq.block_table.append(self._allocate_block())
         return True
 
-    def hash_blocks(self, seq: Sequence):
+    def hash_blocks(self, seq: Sequence, *, start=None, end=None):
         if not self.enable_prefix_cache:
             return
         if getattr(seq, "skip_prefix_cache", False):
             # 多模态请求的 token 序列不足以确定隐层，登记后会污染后续纯文本请求。
             return
-        start = seq.num_cached_tokens // self.block_size
-        end = (seq.num_cached_tokens + seq.num_scheduled_tokens) // self.block_size
+        start = (seq.num_cached_tokens if start is None else start) // self.block_size
+        end = (seq.num_cached_tokens + seq.num_scheduled_tokens if end is None else end) // self.block_size
+        end = min(end, len(seq.block_table), seq.num_tokens // self.block_size)
         if self.keep_last_block_unhashed:
             end = min(end, max(seq.num_blocks - 1, 0))
         if start >= end: return
+        while start > 0 and self.blocks[seq.block_table[start - 1]].hash == -1:
+            start -= 1
         if start > 0:
             parent = self.blocks[seq.block_table[start - 1]].hash
             # 前缀链断了（父块未登记 / 被 clear_prefix_cache 清掉）时不能

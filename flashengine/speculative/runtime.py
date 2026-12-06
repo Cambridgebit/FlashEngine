@@ -49,6 +49,8 @@ class BlockDraftRuntime(SpecRuntime):
         super().drop_state(seq_id)
         runner = self.runner
         runner.spec_ctx_pending.pop(seq_id, None)
+        if hasattr(runner, "_df_pending_buffers"):
+            runner._df_pending_buffers.pop(seq_id, None)
         runner._df_prefix_partial.pop(seq_id, None)
         runner._df_prefix_hash_cursor.pop(seq_id, None)
         runner._df_prefix_restored.discard(seq_id)

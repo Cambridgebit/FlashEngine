@@ -118,6 +118,37 @@ class DraftRingTest(unittest.TestCase):
         r._df_pad_ctx_slot = 2
         return r
 
+    def test_generated_prefix_tail_is_published_before_release(self):
+        r = self.make_runner()
+        r.config.spec_is_block_draft = True
+        r.state_runtime = None
+        bm = BlockManager(16,16)
+        bm.prefix_tail_validator = r.draft_prefix_tail_validator()
+        seq = Sequence(list(range(31)))
+        bm.allocate(seq,0)
+        seq.num_scheduled_tokens = 31
+        r._save_ring_prefix_aux(seq,torch.arange(31).view(-1,1))
+        bm.hash_blocks(seq)
+        seq.num_cached_tokens = 31
+        seq.append_token(31)
+        for start,end in ((31,34),(34,39),(39,48),(48,51)):
+            bm.ensure_capacity(seq,end+1)
+            while len(seq) < end+1:
+                seq.append_token(len(seq))
+            r.spec_ctx_pending[seq.seq_id] = torch.arange(start,end).view(-1,1)
+            r.commit_spec_prefix(seq,start,end)
+            bm.hash_blocks(seq,start=start,end=end)
+            seq.num_cached_tokens = end
+        ids = seq.token_ids.copy()
+        bm.deallocate(seq)
+        fresh = Sequence(ids+[99])
+        self.assertEqual(bm.can_allocate(fresh),3)
+        bm.allocate(fresh,3)
+        captured=[]
+        r._project_ring_context=lambda aux,pos,slot,start: captured.extend(aux.flatten().tolist())
+        r._restore_ring_prefix(fresh,0)
+        self.assertEqual(captured,list(range(16,48)))
+
     def test_prefix_tail_restore_and_partial_chunk(self):
         r = self.make_runner()
         manager = BlockManager(32, 16)
@@ -166,6 +197,45 @@ class DraftRingTest(unittest.TestCase):
         self.assertEqual(manager.can_allocate(Sequence(list(range(160)))), 9)
         manager.prefix_state_validator = lambda block_id, h: block_id == ids[7]
         self.assertEqual(manager.can_allocate(Sequence(list(range(160)))), 0)
+
+    def test_partial_page_staging_is_stable_and_snapshots_own_data(self):
+        r = self.make_runner()
+        bm = BlockManager(16, 16)
+        seq = Sequence(list(range(64)))
+        bm.allocate(seq, 0)
+        r._save_ring_prefix_aux(seq, torch.arange(5).view(-1,1), 0)
+        first = r._df_prefix_partial[seq.seq_id]
+        self.assertEqual(first[:2], (0,5))
+        self.assertEqual(first[2].shape[0],16)
+        for start,end in ((5,8),(8,11),(11,15)):
+            r._save_ring_prefix_aux(seq,torch.arange(start,end).view(-1,1),start)
+            current = r._df_prefix_partial[seq.seq_id]
+            self.assertIs(current[2],first[2])
+            self.assertEqual(current[1],end)
+        r._save_ring_prefix_aux(seq,torch.arange(15,19).view(-1,1),15)
+        snap = r._df_prefix_snapshots[seq.block_table[0]][1]
+        with torch.inference_mode():
+            first[2].zero_()
+        self.assertEqual(snap.flatten().tolist(),list(range(16)))
+        self.assertEqual(r._df_prefix_partial[seq.seq_id][:2],(16,3))
+
+    def test_snapshot_read_waits_for_ready_event(self):
+        r = self.make_runner()
+        bm = BlockManager(16,16)
+        seq = Sequence(list(range(32)))
+        bm.allocate(seq,0)
+        r._save_ring_prefix_aux(seq,torch.arange(32).view(-1,1),0)
+        calls=[]
+        class Event:
+            def synchronize(self):
+                calls.append("ready")
+        key=seq.block_table[0]
+        h,a,_,size=r._df_prefix_snapshots[key]
+        r._df_prefix_snapshots[key]=(h,a,Event(),size)
+        seq.num_cached_tokens=32
+        r._project_ring_context=lambda *args: calls.append("project")
+        r._restore_ring_prefix(seq,0)
+        self.assertEqual(calls,["ready","project"])
 
     def test_snapshot_budget_and_slot_release(self):
         r = self.make_runner()
