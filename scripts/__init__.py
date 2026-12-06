@@ -44,7 +44,7 @@ def add_engine_arguments(parser, *, server=False):
     parser.add_argument("--constraint-ignore-spaces", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--device", type=int, default=0)
     for flag, default in (("memory-budget-mib", 0), ("device-reserve-mib", 0),
-                          ("memory-workspace-mib", 256), ("graph-reserve-mib", 256)):
+                          ("memory-workspace-mib", 0), ("graph-reserve-mib", 256)):
         parser.add_argument("--" + flag, type=int, default=default)
 
 

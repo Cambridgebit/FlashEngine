@@ -1085,18 +1085,34 @@ class Ascend310PBackend(BackendBase):
             print(f"[FlashEngine] Warning: NPU runtime shutdown failed: {exc}", flush=True)
 
     def mem_get_info(self):
-        # 310P uses unified (host) memory: torch.npu.mem_get_info() returns
-        # MemFree, which excludes reclaimable page cache, so KV budgeting sees
-        # a bogus "used" and fails. Use MemAvailable instead.
+        mode = os.getenv("FLASHENGINE_310P_MEMORY_SOURCE", "auto")
+        if mode not in ("auto", "device", "host"):
+            raise ValueError("FLASHENGINE_310P_MEMORY_SOURCE must be auto/device/host")
+        device_info = None
+        if mode != "host":
+            try:
+                device_info = torch.npu.mem_get_info()
+            except (RuntimeError, AttributeError, NotImplementedError):
+                if mode == "device":
+                    raise
+        if mode == "device":
+            return device_info
         try:
             info = {}
             with open("/proc/meminfo") as f:
                 for line in f:
                     k, v = line.split(":", 1)
                     info[k.strip()] = int(v.split()[0]) * 1024
-            return info["MemAvailable"], info["MemTotal"]
-        except Exception:
-            return torch.npu.mem_get_info()
+            host_total = info["MemTotal"]
+            # Unified memory reports a total comparable to MemTotal; reclaimable
+            # file cache is usable there. Discrete HBM must use the device quota.
+            if device_info is None or abs(device_info[1]-host_total) <= host_total//10:
+                total = host_total if device_info is None else device_info[1]
+                return min(info["MemAvailable"], total), total
+        except (OSError, KeyError, ValueError):
+            if device_info is None:
+                raise
+        return device_info
 
     def memory_stats(self):
         return torch.npu.memory_stats()

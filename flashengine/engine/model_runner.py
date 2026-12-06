@@ -19,7 +19,7 @@ from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
 from flashengine.config import Config
 from flashengine.engine.block_manager import BlockManager
 from flashengine.engine.sequence import Sequence
-from flashengine.engine.memory import MemoryBudgetError, plan_kv_memory
+from flashengine.engine.memory import MemoryBudgetError, plan_kv_memory, audit_weight_storage, graph_memory_delta
 from flashengine.layers.sampler import Sampler
 from flashengine.utils.context import set_context, get_context, reset_context
 # 只导入无依赖的上下文模块，避免与 layers/backends 形成循环。
@@ -317,7 +317,13 @@ class ModelRunner:
         dist.init_process_group(self.backend.dist_name, rendezvous,
                                 world_size=self.world_size, rank=rank)
         self._owns_process_group = True
-        self._memory_baseline = self.backend.memory_stats()["allocated_bytes.all.current"]
+        stats = self.backend.memory_stats()
+        self._memory_baseline = stats["allocated_bytes.all.current"]
+        self._reserved_baseline = stats.get("reserved_bytes.all.current", self._memory_baseline)
+        self._overlap_host = None
+        self._overlap_pending = None
+        self._readback_host = {}
+        self._readback_event = None
         self.memory_stages = {}
         default_dtype = torch.get_default_dtype()
         if self.backend.default_dtype is not None and self.backend.default_dtype != config.model_config.dtype:
@@ -393,6 +399,10 @@ class ModelRunner:
                 weight_nz_count += self.backend.optimize_block_draft_weights(
                     self.draft_model, self.model.lm_head
                 )
+        models = [("target", self.model)]
+        if self.spec_enabled:
+            models.append(("draft", self.draft_model))
+        self.weight_storage_audit = audit_weight_storage(*models)
         self.startup_stats["weight_layout_conversions"] = float(weight_nz_count)
         self.startup_stats["model_load_s"] = time.perf_counter() - model_load_t0
         # ---- 多 LoRA：基座权重就位后再挂适配器栈 ----
@@ -493,6 +503,9 @@ class ModelRunner:
             for name in ("chain_slots", "v_slots", "df_ctx_slots"):
                 if name in self._sg:
                     self._sg[name].fill_(self._graph_pad_slot())
+        self.backend.synchronize()
+        self.backend.empty_cache()
+        self.backend.reset_peak_memory_stats()
         self._record_memory("kv_cache")
         # 图捕获前的算子数值守卫：后端用保留的 dummy 块跑单行 decode 对比候选算子，
         # 未启用候选算子的后端返回 {"checked": False}，与主项目现状一致。
@@ -590,7 +603,9 @@ class ModelRunner:
                     self.graph_capture_attempted = True
                     self.spec_runtime.capture_graph()
         self.startup_stats["graph_capture_s"] = time.perf_counter() - graph_t0
+        self.backend.synchronize()
         self._record_memory("graphs")
+        self.graph_memory = graph_memory_delta(self.memory_stages["kv_cache"], self.memory_stages["graphs"])
         for key in self.prefill_cache_stats:
             self.prefill_cache_stats[key] = 0
         torch.set_default_device("cpu")
@@ -801,7 +816,12 @@ class ModelRunner:
         stats = self.backend.memory_stats()
         current = max(0, stats["allocated_bytes.all.current"] - self._memory_baseline)
         peak = max(0, stats["allocated_bytes.all.peak"] - self._memory_baseline)
-        self.memory_stages[stage] = {"resident_bytes": current, "peak_bytes": peak}
+        free, total = self.backend.mem_get_info()
+        reserved = max(0, stats.get("reserved_bytes.all.current",
+                                  stats["allocated_bytes.all.current"]) - self._reserved_baseline)
+        self.memory_stages[stage] = {"resident_bytes": current, "peak_bytes": peak,
+                                     "reserved_bytes": reserved, "free_bytes": free,
+                                     "total_bytes": total}
         if self.config.memory_budget_bytes and peak > self.config.memory_budget_bytes:
             raise MemoryBudgetError(
                 f"{stage} 显存峰值 {peak} 超过引擎预算 {self.config.memory_budget_bytes}")
@@ -811,6 +831,12 @@ class ModelRunner:
         return {"plan": self.memory_plan.snapshot(), "stages": dict(self.memory_stages),
                 "allocated_bytes": max(0, stats["allocated_bytes.all.current"] - self._memory_baseline),
                 "peak_bytes": max(0, stats["allocated_bytes.all.peak"] - self._memory_baseline),
+                "graph_memory": getattr(self, "graph_memory", {}),
+                "warmup_workspace_bytes": self._warmup_workspace,
+                "graph_reserve_observed_bytes": max(
+                    self.graph_memory.get("reserved_bytes",0),
+                    self.graph_memory.get("peak_extra_bytes",0)),
+                "weight_storage": self.weight_storage_audit,
                 "device": self.device}
 
     def loop(self):
@@ -887,13 +913,18 @@ class ModelRunner:
             block_bytes += (2 * draft_layers * self.block_size * draft_kv_heads
                             * draft_head_dim * self.dtype.itemsize)
         requested = config.num_kvcache_blocks
+        self.backend.synchronize()
+        self.backend.empty_cache()
         for _ in range(6):
             free, total = self.backend.mem_get_info()
             stats = self.backend.memory_stats()
             current = stats["allocated_bytes.all.current"]
+            reserved = stats.get("reserved_bytes.all.current", current)
+            resident = max(0, current - self._memory_baseline,
+                           reserved - self._reserved_baseline)
             try:
                 self.memory_plan = plan_kv_memory(
-                    total=total, free=free, resident=max(0, current - self._memory_baseline),
+                    total=total, free=free, resident=resident,
                     workspace=max(config.memory_workspace_bytes, self._warmup_workspace),
                     block_bytes=block_bytes, utilization=config.gpu_memory_utilization,
                     budget_bytes=config.memory_budget_bytes,

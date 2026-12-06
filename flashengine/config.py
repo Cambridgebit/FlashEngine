@@ -77,7 +77,7 @@ class Config:
     gpu_memory_utilization: float = 0.9
     memory_budget_bytes: int = 0
     device_memory_reserve_bytes: int = 0
-    memory_workspace_bytes: int = 256 * 1024 * 1024
+    memory_workspace_bytes: int = 0
     graph_memory_reserve_bytes: int = 256 * 1024 * 1024
     device_ids: tuple[int, ...] = ()
     max_pending_requests: int = 1024

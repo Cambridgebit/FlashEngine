@@ -90,7 +90,7 @@ class RuntimeSettings:
     shm_name: str = ""
     memory_budget_bytes: int = 0
     device_memory_reserve_bytes: int = 0
-    memory_workspace_bytes: int = 256 * 1024 * 1024
+    memory_workspace_bytes: int = 0
     graph_memory_reserve_bytes: int = 256 * 1024 * 1024
     # 310P 专属算子选择；非 ascend310p 后端由后端自身忽略。
     decode_linear_backend: str = "functional"

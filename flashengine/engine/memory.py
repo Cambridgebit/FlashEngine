@@ -46,9 +46,12 @@ def plan_kv_memory(*, total, free, resident, workspace, block_bytes, utilization
                             graph_bytes, requested_blocks)
     if total <= 0 or not 0 <= free <= total or resident < 0 or block_bytes <= 0:
         raise ValueError("显存快照或 KV 块大小无效")
-    available = min(free - reserve_bytes, int(total * utilization) - (total - free))
+    # Engine-local quota and physical free memory are independent limits.
+    # Other processes are not charged twice against this engine's quota.
+    engine_budget = int(total * utilization)
     if budget_bytes:
-        available = min(available, budget_bytes - resident)
+        engine_budget = min(engine_budget, budget_bytes)
+    available = min(free - reserve_bytes, engine_budget - resident)
     available -= workspace + graph_bytes
     capacity = max(0, available // block_bytes)
     count = capacity if requested_blocks == -1 else requested_blocks
@@ -60,4 +63,51 @@ def plan_kv_memory(*, total, free, resident, workspace, block_bytes, utilization
             f"外部预留={reserve_bytes}，引擎预算={budget_bytes}。"
             "请降低并发/上下文或调整预算。")
     return MemoryPlan(total, free, resident, workspace, graph_bytes, reserve_bytes,
-                      budget_bytes, block_bytes, count)
+                      engine_budget, block_bytes, count)
+
+def audit_weight_storage(*models):
+    """Inspect actual storage, counting tied weights once across models."""
+    seen = {}
+    logical = 0
+    tensors = 0
+    unknown = []
+    aliases = []
+    for label, model in models:
+        entries = list(model.named_parameters(remove_duplicate=False))
+        entries += list(model.named_buffers(remove_duplicate=False))
+        registered = {name for name, _ in entries}
+        # Some backends keep converted weight layouts as plain Tensor attrs.
+        for prefix, module in model.named_modules():
+            for key, value in vars(module).items():
+                name = f"{prefix}.{key}" if prefix else key
+                if "weight" in key and name not in registered:
+                    import torch
+                    if isinstance(value, torch.Tensor):
+                        entries.append((name,value))
+        for name, value in entries:
+            if not value.numel():
+                continue
+            name = f"{label}.{name}"
+            logical += value.numel() * value.element_size()
+            tensors += 1
+            try:
+                storage = value.untyped_storage()
+                key = (str(value.device), storage.data_ptr(), storage.nbytes())
+            except (RuntimeError, NotImplementedError, AttributeError):
+                unknown.append(name)
+                continue
+            if key in seen:
+                aliases.append((seen[key], name))
+            else:
+                seen[key] = name
+    return {"logical_bytes": logical, "unique_storage_bytes": sum(k[2] for k in seen),
+            "tensor_count": tensors, "storage_count": len(seen),
+            "aliases": aliases, "uninspectable": unknown}
+
+
+def graph_memory_delta(before, after):
+    """Allocated/reserved and transient peak are distinct measurements."""
+    return {"allocated_bytes": max(0, after["resident_bytes"]-before["resident_bytes"]),
+            "reserved_bytes": max(0, after["reserved_bytes"]-before["reserved_bytes"]),
+            "peak_extra_bytes": max(0, after["peak_bytes"]-before["resident_bytes"]),
+            "device_used_delta_bytes": before["free_bytes"]-after["free_bytes"]}
