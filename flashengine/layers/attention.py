@@ -46,6 +46,11 @@ class Attention(nn.Module):
                 context.slot_mapping,
             )
 
+        if context.spec_verify_rows:
+            return self.backend.verify_attention(
+                q, k_cache, v_cache, context, self.scale,
+            )
+
         if context.is_prefill:
             if (context.block_tables is not None
                     and getattr(self.backend, "supports_paged_context_attn", False)):

@@ -49,8 +49,7 @@ class PathConstraint:
     ``grammar.rollback`` 的语义。
     """
 
-    __slots__ = ("grammar", "name", "description", "_initial", "_packed",
-                 "_packed_bytes", "_packed_limit")
+    __slots__ = ("grammar", "name", "description", "_initial")
 
     def __init__(self, grammar: Grammar, name: str, description: str = ""):
         self.grammar = grammar
@@ -58,9 +57,7 @@ class PathConstraint:
         self.description = description
         self._initial = grammar.initial()
         # int32 打包位图缓存：每状态约 vocab/32*4 字节（13 万词表约 16KB）。
-        self._packed = OrderedDict()
-        self._packed_bytes = 0
-        self._packed_limit = 32 << 20
+
 
     def initial_state(self):
         return self._initial
@@ -73,17 +70,7 @@ class PathConstraint:
 
     def bitmask(self, state):
         """vLLM 口径的打包位图（int32[ceil(vocab/32)]），按状态缓存。"""
-        cached = self._packed.get(state)
-        if cached is not None:
-            self._packed.move_to_end(state)
-            return cached
-        packed = pack_mask(self.grammar.mask(state))
-        self._packed[state] = packed
-        self._packed_bytes += packed.nbytes
-        while self._packed_bytes > self._packed_limit and self._packed:
-            _, old = self._packed.popitem(last=False)
-            self._packed_bytes -= old.nbytes
-        return packed
+        return self.grammar.packed_mask(state)
 
     def spec_states(self, state, draft_tokens):
         """投机 verify 的多行状态：行 j = 已提交前缀再吃掉 d1..d{j-1}。

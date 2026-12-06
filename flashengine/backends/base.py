@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -18,6 +19,24 @@ def _apply_rotary_emb(x, cos, sin):
     y1 = x1 * cos - x2 * sin
     y2 = x2 * cos + x1 * sin
     return torch.cat((y1, y2), dim=-1).to(x.dtype)
+
+
+@dataclass(frozen=True)
+class VerifyAttentionPolicy:
+    """Host-selected, capture-time target verification contract.
+
+    Request layout: [B] final KV lengths and [B, P] page table.
+    Query layout: [B*Q] causal KV lengths and [B*Q, P] page table.
+    Neither layout may truncate target history.
+    """
+    kernel: str = "varlen"
+    per_query: bool = False
+    device_expand: bool = False
+    graph_pages: int | None = None
+    context_ladder: str | None = None
+    greedy_buckets: bool = False
+    compact_eager_tables: bool = False
+    pad_cumulative: bool = False
 
 
 class BackendBase(ABC):
@@ -70,6 +89,17 @@ class BackendBase(ABC):
             "kv_cache_layout": "BSHD",
             "fused_ops": "backend default",
         }
+
+    def verify_policy(self, config) -> VerifyAttentionPolicy:
+        return VerifyAttentionPolicy(per_query=self.supports_paged_context_attn)
+
+    def verify_attention(self, q, k_cache, v_cache, context, scale):
+        """Fixed-width causal target verify; KV rows are already stored.
+
+        Backends with a varlen kernel implement verify using that operator
+        by design, not as a runtime error recovery path.
+        """
+        return self.prefill_attention(q, k_cache, v_cache, context, scale)
 
     def create_decode_graph_executor(self, plan):
         return None
@@ -278,6 +308,9 @@ class BackendBase(ABC):
 
     def reset_peak_memory_stats(self):
         torch.cuda.reset_peak_memory_stats()
+
+    def new_readback_event(self):
+        return torch.cuda.Event()
 
     def new_graph(self):
         return torch.cuda.CUDAGraph()

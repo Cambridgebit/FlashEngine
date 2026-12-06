@@ -455,6 +455,24 @@ class Grammar:
         self._store_mask(gstate, out)
         return out
 
+    def packed_mask(self, gstate):
+        from flashengine.structured.bitmask import pack_mask
+        cache = getattr(self, "_packed_masks", None)
+        if cache is None:
+            self._packed_masks = cache = OrderedDict()
+            self._packed_mask_bytes = 0
+        packed = cache.get(gstate)
+        if packed is not None:
+            cache.move_to_end(gstate)
+            return packed
+        packed = pack_mask(self.mask(gstate))
+        cache[gstate] = packed
+        self._packed_mask_bytes += packed.nbytes
+        while self._packed_mask_bytes > (32 << 20) and cache:
+            _, old = cache.popitem(last=False)
+            self._packed_mask_bytes -= old.nbytes
+        return packed
+
     def _first_bytes(self, gstate):
         cached = self._first_cache.get(gstate)
         if cached is not None:

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 import torch
 import torch.nn.functional as F
 
-from .base import BackendBase
+from .base import BackendBase, VerifyAttentionPolicy
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
 
 _npu = None
@@ -357,11 +357,14 @@ class Ascend310PBackend(BackendBase):
             self._splitfuse_v2 is not None or self._splitfuse_legacy is not None
         )
         verify_mode = os.getenv("FLASHENGINE_310P_VERIFY_ATTENTION", "auto").lower()
-        if verify_mode not in ("auto", "splitfuse", "pa"):
-            raise ValueError("FLASHENGINE_310P_VERIFY_ATTENTION must be auto/splitfuse/pa")
+        if verify_mode not in ("auto", "splitfuse", "pa", "splitkv"):
+            raise ValueError("FLASHENGINE_310P_VERIFY_ATTENTION must be auto/splitfuse/pa/splitkv")
         if verify_mode == "splitfuse" and self._splitfuse_v2 is None:
             raise RuntimeError("Multi-query verify requires SplitFuse v2")
-        self.supports_spec_multiquery_verify = verify_mode != "pa" and self._splitfuse_v2 is not None
+        self.spec_verify_attention = verify_mode
+        self.supports_spec_multiquery_verify = (
+            verify_mode == "splitkv" or
+            (verify_mode != "pa" and self._splitfuse_v2 is not None))
         dflash_paged_flag = os.getenv(
             "FLASHENGINE_310P_DFLASH_PAGED", "auto").strip().lower()
         if dflash_paged_flag not in {"auto", "1", "true", "on", "0", "false", "off"}:
@@ -1120,6 +1123,9 @@ class Ascend310PBackend(BackendBase):
     def reset_peak_memory_stats(self):
         torch.npu.reset_peak_memory_stats()
 
+    def new_readback_event(self):
+        return torch.npu.Event()
+
     def new_graph(self):
         return torch.npu.NPUGraph()
 
@@ -1264,6 +1270,37 @@ class Ascend310PBackend(BackendBase):
             item = scratch[kind] = build()
         return item
 
+    def verify_policy(self, config):
+        from flashengine.speculative.graph_policy import ascend_graph_page_budget
+        block = config.spec_is_block_draft
+        splitkv = getattr(self, "spec_verify_attention", "auto") == "splitkv"
+        if splitkv and getattr(config, "spec_model", None) and not block:
+            raise ValueError("310P Split-KV currently requires DFlash/DSpark")
+        splitkv = splitkv and block
+        multi = block and self.supports_spec_multiquery_verify
+        pages = (ascend_graph_page_budget(
+            config.max_model_len, config.kvcache_block_size, legacy=not multi,
+            override=os.getenv("FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT"))
+            if block else None)
+        return VerifyAttentionPolicy(
+            kernel="splitkv" if splitkv else ("splitfuse" if multi else "pa"),
+            per_query=not multi, device_expand=block and not multi,
+            graph_pages=pages, compact_eager_tables=True,
+            pad_cumulative=block,
+        )
+
+    def verify_attention(self, q, k_cache, v_cache, context, scale):
+        if context.spec_verify_kernel == "splitkv":
+            from .ascend310p.splitkv import attention
+            return attention(q, k_cache, v_cache, context, scale)
+        if context.spec_verify_kernel == "splitfuse":
+            return self._spec_verify_splitfuse(q, k_cache, v_cache, context, scale)
+        # Legacy PA consumes one full-history causal length and page table
+        # per query. Expansion is prepared once per round by the runner.
+        return self._run_paged_attention(
+            q, k_cache, v_cache, context.block_tables,
+            context.context_lens.contiguous(), scale)
+
     def _spec_verify_splitfuse(self, q, k_cache, v_cache, context, scale):
         # Target Verify is causal and uses full history, never the draft ring.
         # CPU qlengths are fixed per graph bucket; dynamic KV lengths and
@@ -1287,8 +1324,6 @@ class Ascend310PBackend(BackendBase):
             self._compressed_splitfuse_mask(q.device), True)
 
     def paged_context_attention(self, q, k_cache, v_cache, context, scale):
-        if getattr(context, "spec_verify_rows", 0):
-            return self._spec_verify_splitfuse(q, k_cache, v_cache, context, scale)
         cl = context.context_lens
         bt = context.block_tables
         if (cl is not None and bt is not None

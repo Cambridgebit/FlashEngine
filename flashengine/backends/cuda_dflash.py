@@ -12,8 +12,8 @@ def _pack_kernel(KC, VC, K, V, Lengths, Cu, KO, VO, Slots, Ends,
                  VS0: tl.constexpr, VS1: tl.constexpr, VS2: tl.constexpr,
                  H: tl.constexpr, D: tl.constexpr, ROWS: tl.constexpr,
                  RING_CAP: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
-    seq = tl.program_id(0)
-    offset = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    seq = tl.program_id(1)
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     time = offset // (H * D)
     head = (offset // D) % H
     dim = offset % D
@@ -56,7 +56,7 @@ def attention(varlen, query, key, value, ctx_key, ctx_value, lengths, scale,
     assert ctx_key.stride() == ctx_value.stride()
     k = key.reshape(batch * rows, kv_heads, dim)
     v = value.reshape(batch * rows, kv_heads, dim)
-    _pack_kernel[(batch, triton.cdiv((max_ctx + rows) * kv_heads * dim, 256))](
+    _pack_kernel[(triton.cdiv((max_ctx + rows) * kv_heads * dim, 256), batch)](
         ctx_key, ctx_value, k, v, lengths, cu_k, packed_k, packed_v,
         ring_slots if ring_cap else lengths, ends,
         *ctx_key.stride()[:3], *k.stride(), *v.stride(), kv_heads, dim, rows,

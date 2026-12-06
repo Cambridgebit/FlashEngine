@@ -93,6 +93,132 @@ class SpecGraphPolicyTest(unittest.TestCase):
                 torch.testing.assert_close(r._sblob.f32, expected_f)
                 self.assertEqual(r._sblob.view_i64("chain_pos").count_nonzero().item(), 0)
 
+    def test_narrow_context_uses_matching_greedy_graph(self):
+        r = object.__new__(ModelRunner)
+        r._df_ctx_width = 2048
+        r._spec_batch_greedy = True
+        r._push_spec_meta = lambda: None
+        calls = []
+        key = (1,2048)
+        r.spec_graphs = {key: SimpleNamespace(replay=lambda: calls.append("sampling"))}
+        r.spec_greedy_graphs = {key: SimpleNamespace(replay=lambda: calls.append("greedy"))}
+        r.spec_graph_stats = {"replay":0,"greedy_replays":0,"bucket_hits":{}}
+        r._replay_spec_graph(1)
+        self.assertEqual(calls,["greedy"])
+        self.assertEqual(r.spec_graph_stats["greedy_replays"],1)
+        self.assertEqual(r.spec_graph_stats["bucket_hits"],{1:1})
+
+    def test_attention_dispatch_keeps_verify_distinct_from_prefill_and_decode(self):
+        from flashengine.layers.attention import Attention
+        from flashengine.utils.context import set_context, reset_context
+        from unittest.mock import patch
+        calls = []
+        backend = SimpleNamespace(
+            supports_paged_context_attn=False, supports_prefix_cache_attn=True,
+            store_kvcache=lambda *a: calls.append("store"),
+            verify_attention=lambda *a: calls.append("verify") or a[0],
+            prefill_attention=lambda *a: calls.append("prefill") or a[0],
+            decode_attention=lambda *a: calls.append("decode") or a[0])
+        with patch("flashengine.layers.attention.get_backend", return_value=backend):
+            layer = Attention(2, 4, .5, 1)
+        layer.k_cache = layer.v_cache = torch.zeros(1, 16, 1, 4)
+        q = torch.zeros(5, 2, 4)
+        k = v = torch.zeros(5, 1, 4)
+        try:
+            for is_prefill, rows, kernel, expected in (
+                (True, 5, "varlen", "verify"), (True, 5, "pa", "verify"),
+                (True, 0, "", "prefill"), (False, 0, "", "decode"),
+            ):
+                calls.clear()
+                set_context(is_prefill, spec_verify_rows=rows, spec_verify_kernel=kernel)
+                self.assertIs(layer(q,k,v),q)
+                self.assertEqual(calls,["store",expected])
+        finally:
+            reset_context()
+
+    def test_backend_owned_verify_policy_and_corex_adapter(self):
+        import importlib.util
+        import sys
+        from types import ModuleType
+        from unittest.mock import patch
+        from pathlib import Path
+        from flashengine.backends.cuda import CUDABackend
+        from flashengine.backends.ascend import Ascend310PBackend
+        from flashengine.utils.context import Context
+        config = SimpleNamespace(spec_is_block_draft=True, max_model_len=8192,
+                                 kvcache_block_size=16)
+        cuda = object.__new__(CUDABackend)
+        cuda.flashinfer = None
+        cuda.supports_spec_multiquery_verify = True
+        cuda.spec_verify_split_threshold = 2048
+        policy = cuda.verify_policy(config)
+        self.assertEqual((policy.kernel,policy.context_ladder,policy.greedy_buckets),
+                         ("splitkv","2048",True))
+        self.assertFalse(policy.per_query)
+        config.spec_is_block_draft = False
+        self.assertEqual(cuda.verify_policy(config).kernel,"varlen")
+        config.spec_is_block_draft = True
+        ascend = object.__new__(Ascend310PBackend)
+        for multi in (False, True):
+            ascend.supports_spec_multiquery_verify = multi
+            policy = ascend.verify_policy(config)
+            self.assertEqual(policy.kernel,"splitfuse" if multi else "pa")
+            self.assertEqual(policy.per_query,not multi)
+            self.assertEqual(policy.device_expand,not multi)
+            self.assertEqual(policy.graph_pages,512)
+            self.assertTrue(policy.pad_cumulative)
+        calls = []
+        fake = ModuleType("ixformer.contrib.vllm_flash_attn")
+        fake.flash_attn_varlen_func = lambda q,*a,**kw: q
+        def paged(q,k,v,**kw):
+            calls.append((q.shape,kw))
+            return q
+        fake.flash_attn_with_kvcache = paged
+        stubs = {name:ModuleType(name) for name in
+                 ("ixformer","ixformer.inference","ixformer.inference.functions","ixformer.contrib")}
+        stubs[fake.__name__] = fake
+        source = Path(__file__).resolve().parents[1] / "flashengine/backends/corex.py"
+        spec = importlib.util.spec_from_file_location("flashengine.backends._corex_contract_test",source)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules,stubs):
+            spec.loader.exec_module(module)
+        with patch.dict(os.environ,{"FLASHENGINE_COREX_VERIFY_ATTENTION":"paged"}):
+            corex = module.CoreXBackend()
+        self.assertEqual(corex.verify_policy(config).kernel,"ixformer_paged")
+        q = torch.zeros(10,4,128)
+        kv = torch.zeros(3,2,16,128)
+        lengths = torch.tensor([19,37],dtype=torch.int32)
+        table = torch.tensor([[1,0,0],[2,0,1]],dtype=torch.int32)
+        lengths = (lengths[:,None]-4+torch.arange(5,dtype=torch.int32)).flatten()
+        table = table.repeat_interleave(5,dim=0)
+        ctx = Context(is_prefill=True,spec_verify_rows=5,
+                      spec_verify_kernel="ixformer_paged",spec_verify_graph=True,
+                      context_lens=lengths,block_tables=table,max_seqlen_k=8192)
+        torch.testing.assert_close(corex.verify_attention(q,kv,kv,ctx,.125),q)
+        shape,kw = calls[0]
+        self.assertEqual(shape,(10,1,4,128))
+        self.assertIs(kw["cache_seqlens"],lengths)
+        self.assertIs(kw["block_table"],table)
+        self.assertTrue(kw["causal"] and kw["use_cuda_graph"])
+        self.assertNotIn("num_splits",kw)
+
+    def test_verify_native_sampler_preserves_greedy_and_filter_order(self):
+        from flashengine.layers.sampler import Sampler
+        s = Sampler()
+        captured = {}
+        def native(logits,k,p,**kw):
+            captured.update(logits=logits,k=k,p=p,**kw)
+            return torch.tensor([0,2],dtype=torch.int32)
+        s.verify_native_op=native
+        logits=torch.tensor([[1.,3.,2.],[1.,2.,3.]])
+        t=torch.tensor([0.,.5])
+        ks=torch.tensor([99,2])
+        ps=torch.tensor([1.,.8])
+        self.assertEqual(s.forward_verify_native(logits,t,ps,ks).tolist(),[1,2])
+        self.assertEqual(captured["filter_apply_order"],"top_k_first")
+        self.assertEqual(captured["k"].tolist(),[3,2])
+        torch.testing.assert_close(captured["logits"],torch.tensor([[1.,3.,2.],[2.,4.,6.]]))
+
     def test_phase_stats_aggregate_by_execution_path(self):
         r = object.__new__(ModelRunner)
         r._df_profile_enabled = True
@@ -117,6 +243,47 @@ class SpecGraphPolicyTest(unittest.TestCase):
 @unittest.skipUnless(os.getenv("FLASHENGINE_TEST_CUDA_RING") == "1" and torch.cuda.is_available(),
                      "set FLASHENGINE_TEST_CUDA_RING=1 on a CUDA device")
 class CudaRingKernelTest(unittest.TestCase):
+    def test_target_splitkv_matches_varlen_with_dynamic_paged_metadata(self):
+        from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+        from flashengine.backends.cuda import CUDABackend
+        from flashengine.utils.context import Context
+        torch.manual_seed(2026)
+        backend = object.__new__(CUDABackend)
+        backend.flashinfer = None
+        backend.supports_spec_multiquery_verify = True
+        backend.spec_verify_split_threshold = 2048
+        backend._varlen = flash_attn_varlen_func
+        backend._with_kvcache = flash_attn_with_kvcache
+        b, rows, heads, kv, d = 2, 5, 16, 8, 128
+        for dtype in (torch.float16, torch.bfloat16):
+            q = torch.randn(b * rows, heads, d, device="cuda", dtype=dtype)
+            k = torch.randn(64, 256, kv, d, device="cuda", dtype=dtype)
+            v = torch.randn_like(k)
+            tables = torch.randperm(64, device="cuda").int().view(b, 32)
+            lengths = torch.tensor([6000, 197], device="cuda", dtype=torch.int32)
+            cuq = torch.arange(b + 1, device="cuda", dtype=torch.int32) * rows
+            cuk = torch.cat((torch.zeros(1, device="cuda", dtype=torch.int32),
+                             lengths.cumsum(0, dtype=torch.int32)))
+            ctx = Context(is_prefill=True, spec_verify_rows=rows, spec_verify_kernel="splitkv", context_lens=lengths,
+                          max_seqlen_q=rows, max_seqlen_k=8192, block_tables=tables,
+                          cu_seqlens_q=cuq, cu_seqlens_k=cuk)
+            def ref():
+                return flash_attn_varlen_func(q, k, v, cuq, cuk, rows, 8192,
+                                              softmax_scale=d**-.5, causal=True, block_table=tables)
+            def actual():
+                return backend.verify_attention(q, k, v, ctx, d**-.5)
+            torch.testing.assert_close(actual(), ref(), atol=.004, rtol=.03)
+            graph = torch.cuda.CUDAGraph()
+            torch.cuda.synchronize()
+            with torch.cuda.graph(graph):
+                result = actual()
+            for new_lens in ([2049, 8192], [8191, 5], [257, 6001]):
+                lengths.copy_(torch.tensor(new_lens, device="cuda", dtype=torch.int32))
+                cuk[1:].copy_(lengths.cumsum(0, dtype=torch.int32))
+                tables.copy_(torch.randperm(64, device="cuda").int().view(b,32))
+                graph.replay()
+                torch.testing.assert_close(result, ref(), atol=.004, rtol=.03)
+
     def test_ring_attention_wrap_gqa_window_and_graph_replay(self):
         from flash_attn import flash_attn_varlen_func
         from flashengine.backends.cuda_dflash import attention as pack

@@ -5,6 +5,7 @@ import unittest
 import torch
 
 from flashengine.backends.ascend import Ascend310PBackend
+from flashengine.backends.base import VerifyAttentionPolicy
 from flashengine.engine.model_runner import ModelRunner
 from flashengine.speculative.draft_ring import (
     DraftRing, legacy_window_mask_nz, window_page_count,
@@ -65,20 +66,20 @@ class AscendLongContextTest(unittest.TestCase):
         kv = torch.zeros(1,16,1,16,dtype=torch.float16)
         table = torch.arange(3200,dtype=torch.int32).reshape(batch,1600)
         lengths = torch.tensor([102400,8],dtype=torch.int32)
-        ctx = Context(is_prefill=True, spec_verify_rows=rows,
+        ctx = Context(is_prefill=True, spec_verify_rows=rows, spec_verify_kernel="splitfuse",
                       block_tables=table, context_lens=lengths)
-        out = backend.paged_context_attention(q,kv,kv,ctx,0.125)
+        out = backend.verify_attention(q,kv,kv,ctx,0.125)
         self.assertEqual(out.shape,q.shape)
         self.assertIs(calls[0]["block_table"],table)
         self.assertIs(calls[0]["context_lens"],lengths)
         self.assertEqual(calls[0]["seq_len"].tolist(),[8,8])
         lengths[0] = 65536
-        backend.paged_context_attention(q,kv,kv,ctx,0.125)
+        backend.verify_attention(q,kv,kv,ctx,0.125)
         self.assertIs(calls[0]["seq_len"],calls[1]["seq_len"])
         self.assertIs(calls[0]["context_lens"],calls[1]["context_lens"])
         self.assertEqual(calls[1]["context_lens"].tolist(),[65536,8])
         with self.assertRaises(ValueError):
-            backend.paged_context_attention(q[:7],kv,kv,ctx,0.125)
+            backend.verify_attention(q[:7],kv,kv,ctx,0.125)
 
     def test_legacy_device_expansion_keeps_full_target_and_fixed_graph_address(self):
         r = object.__new__(ModelRunner)
@@ -87,6 +88,7 @@ class AscendLongContextTest(unittest.TestCase):
         r._spec_device_expand_verify = True
         r.block_size = 64
         r.backend = SimpleNamespace(name="ascend310p")
+        r._verify_policy = VerifyAttentionPolicy(per_query=True, device_expand=True, compact_eager_tables=True)
         bs, rows, width = 2, 8, 1600
         source = torch.arange(bs*(width+1),dtype=torch.int32).view(bs,width+1)
         graph_table = torch.empty(bs*rows,width,dtype=torch.int32)

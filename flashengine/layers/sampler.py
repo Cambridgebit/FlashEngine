@@ -51,6 +51,17 @@ class Sampler(nn.Module):
         greedy_ids = logits.argmax(dim=-1)
         return torch.where(greedy, greedy_ids, sample_ids)
 
+    def forward_verify_native(self, logits, temperatures, top_ps, top_ks):
+        # Same top-k-then-top-p order as the torch sampler. Native sampling
+        # has its own RNG stream/rounding; seeded token identity is not promised.
+        greedy = temperatures <= 1e-10
+        t = torch.where(greedy, torch.ones_like(temperatures), temperatures)
+        scaled = logits.float() / t[:, None]
+        ks = top_ks.clamp(1, logits.shape[-1]).to(torch.int32)
+        ids = self.verify_native_op(scaled, ks, top_ps,
+                                    filter_apply_order="top_k_first", check_nan=False)
+        return torch.where(greedy, logits.argmax(dim=-1), ids.to(torch.int64))
+
     def forward_native(
         self,
         logits: torch.Tensor,

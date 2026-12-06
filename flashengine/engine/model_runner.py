@@ -187,14 +187,9 @@ class ModelRunner:
         self._df_paged_graph_buffers = {}
         self._df_ring_host_buffers = {}
         self._df_legacy_limits = {}
-        self._spec_multiquery_verify = bool(config.spec_is_block_draft and getattr(
-            self.backend, "supports_spec_multiquery_verify", False))
-        # Legacy PA consumes one row per query. Keep only the original
-        # request table in the host blob; broadcast into the final device
-        # buffer once per round, not once per layer or across H2D.
-        self._spec_device_expand_verify = bool(
-            config.spec_is_block_draft and self.backend.name == "ascend310p"
-            and not self._spec_multiquery_verify)
+        self._verify_policy = self.backend.verify_policy(config)
+        self._spec_multiquery_verify = not self._verify_policy.per_query
+        self._spec_device_expand_verify = self._verify_policy.device_expand
         if self.dflash_paged:
             from flashengine.speculative.registry import block_draft_attention
             for causal, window in block_draft_attention(config.draft_config):
@@ -211,13 +206,8 @@ class ModelRunner:
         self._df_legacy_graph_pages = (
             config.max_model_len + self.block_size - 1
         ) // self.block_size
-        self._df_target_graph_pages = self._df_legacy_graph_pages
-        if config.spec_is_block_draft and self.backend.name == "ascend310p":
-            from flashengine.speculative.graph_policy import ascend_graph_page_budget
-            self._df_target_graph_pages = ascend_graph_page_budget(
-                config.max_model_len, self.block_size,
-                legacy=not self._spec_multiquery_verify,
-                override=os.getenv("FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT"))
+        self._df_target_graph_pages = (self._verify_policy.graph_pages
+                                       or self._df_legacy_graph_pages)
         # 上下文分桶：块草稿稠密路径的缓冲宽度、以及传给分页注意力算子的上下文上界，
         # 都按本批实际长度选桶。直接传整卡 max_model_len 会让 1.2K 的请求也按 32768 宽
         # 做 cat/repeat_interleave/softmax（实测每轮 516ms，2K 配置同样负载只要 170ms）。
@@ -234,9 +224,11 @@ class ModelRunner:
                 and os.environ.get("FLASHENGINE_DFLASH_CTX_BUCKETS", "1") != "0"):
             full_ctx = int(config.max_model_len)
             from flashengine.speculative.graph_policy import context_buckets
+            ladder = os.environ.get("FLASHENGINE_DFLASH_CTX_LADDER")
+            if ladder is None:
+                ladder = self._verify_policy.context_ladder
             self._df_ctx_buckets = context_buckets(
-                full_ctx, self.backend.name, self._df_ring is not None,
-                os.environ.get("FLASHENGINE_DFLASH_CTX_LADDER"))
+                full_ctx, self.backend.name, self._df_ring is not None, ladder)
         from flashengine.speculative.graph_policy import capture_full_context
         self._df_capture_full = capture_full_context(
             self._df_ctx_buckets, self.backend.name,
@@ -439,6 +431,14 @@ class ModelRunner:
                 )
         self.precision_audit = self._audit_precision(config)
         self.sampler = Sampler(device_rng=self.backend.supports_device_sampling_rng)
+        self._verify_sampler = os.getenv("FLASHENGINE_CUDA_VERIFY_SAMPLER", "torch")
+        if self._verify_sampler not in ("torch", "flashinfer"):
+            raise ValueError("FLASHENGINE_CUDA_VERIFY_SAMPLER must be torch/flashinfer")
+        if self.backend.name == "cuda" and self._verify_sampler == "flashinfer":
+            from flashinfer.sampling import top_k_top_p_sampling_from_logits
+            self.sampler.verify_native_op = top_k_top_p_sampling_from_logits
+        else:
+            self._verify_sampler = "torch"
         self.path_constraints_enabled = bool(config.enable_path_constraints)
         self._path_bitmask = None
         self._path_bitmask_rows = 0
@@ -515,6 +515,7 @@ class ModelRunner:
         self._spec_lora_mask: dict[int, torch.Tensor] = {}
         self._spec_lora_host_buf: dict[int, torch.Tensor] = {}
         self.spec_greedy_graphs = {}
+        self.spec_path_graphs = {}
         self._spec_capture_greedy = False
         self._spec_batch_greedy = False
         self.spec_graph_pool = None
@@ -531,6 +532,7 @@ class ModelRunner:
             "context_limited_rounds": 0,
             "draft_page_limit_rounds": 0,
             "constrained_rounds": 0,
+            "constrained_graph_replays": 0,
             "bucket_hits": {},
         }
         self.spec_accept_stats = {
@@ -654,7 +656,8 @@ class ModelRunner:
             (self.decode_graph_stats, ("replay", "fallback", "bucket_hits", "greedy_replays")),
             (self.spec_graph_stats,
              ("replay", "eager_rounds", "sampling_fallbacks", "bucket_hits", "ctx_fallbacks",
-              "context_limited_rounds", "draft_page_limit_rounds", "greedy_replays")),
+              "context_limited_rounds", "draft_page_limit_rounds", "greedy_replays",
+              "constrained_rounds", "constrained_graph_replays")),
             (self.prefill_cache_stats, tuple(self.prefill_cache_stats)),
         ):
             for key in keys:
@@ -710,6 +713,8 @@ class ModelRunner:
                 "draft_window_size": self._df_ring.window if self._df_ring is not None else 0,
                 "draft_ring_capacity": self._df_ring.capacity if self._df_ring is not None else 0,
                 "target_verify_multiquery": self._spec_multiquery_verify,
+                "target_verify_kernel": self._verify_policy.kernel,
+                "target_verify_metadata": "query" if self._verify_policy.per_query else "request",
                 "target_verify_device_expand": self._spec_device_expand_verify,
                 "target_graph_max_tokens": min(self.config.max_model_len,
                     self._df_target_graph_pages * self.block_size),
@@ -1612,20 +1617,18 @@ class ModelRunner:
         constrained = any(
             getattr(seq, "path_constraint", None) is not None for seq in seqs)
         try:
+            sampling_compatible = self.graph_sample or self._spec_batch_greedy
             if constrained:
-                # 整轮 spec 图把采样也捕获了，动态语法掩码塞不进去；约束请求走 eager 轮：
-                # verify logits 出图后按「已提交前缀 + 草稿」的多行位图落掩码，再采样/接受，
-                # 等价 vLLM 的「图只包前向、采样与 bitmask 都在图外」。
-                if self.spec_runtime.block_draft:
-                    result = self._df_round_eager(seqs)
-                else:
-                    result = self._spec_round_eager(seqs)
                 self.spec_graph_stats["constrained_rounds"] += 1
+                bucket = self._bucket_for_spec(len(seqs)) if self.spec_path_graphs else None
+                if (sampling_compatible and bucket is not None
+                        and (self.spec_runtime.block_draft or not any(seq.spec_cold for seq in seqs))):
+                    execute = self._df_round_graph if self.spec_runtime.block_draft else self._spec_round_graph
+                    result = execute(seqs, bucket, constrained=True)
+                else:
+                    execute = self._df_round_eager if self.spec_runtime.block_draft else self._spec_round_eager
+                    result = execute(seqs)
             else:
-                sampling_compatible = (
-                    self.graph_sample
-                    or self._spec_batch_greedy
-                )
                 result = self.spec_runtime.round(seqs, sampling_compatible)
         finally:
             clear_active_mask()
@@ -2092,7 +2095,7 @@ class ModelRunner:
         try:
             events = tuple(torch.cuda.Event(enable_timing=True, external=True)
                            if graph else torch.cuda.Event(enable_timing=True)
-                           for _ in range(6))
+                           for _ in range(9))
         except TypeError:
             if graph:
                 return None
@@ -2111,7 +2114,7 @@ class ModelRunner:
     def _df_profile_collect(self, path, events, metadata_ms, readback_ms):
         if not self._df_profile_enabled or events is None:
             return
-        events[-1].synchronize()
+        events[5].synchronize()
         row = self._df_profile_stats.setdefault(path, {
             "rounds": 0, "metadata_host": 0., "scatter": 0.,
             "context_kv": 0., "draft": 0., "verify": 0.,
@@ -2121,6 +2124,10 @@ class ModelRunner:
         row["readback_host"] += readback_ms
         for i, name in enumerate(("scatter", "context_kv", "draft", "verify", "accept_commit")):
             row[name] += events[i].elapsed_time(events[i + 1])
+        if len(events) == 9:
+            for name, a, b in (("verify_model", 6, 7), ("verify_lm_head", 7, 8),
+                               ("verify_sampling", 8, 4)):
+                row[name] = row.get(name, 0.) + events[a].elapsed_time(events[b])
 
     def _capture_spec_body(self, graph, body, bs, pool):
         events = self._df_new_events(graph=True)
@@ -2163,7 +2170,7 @@ class ModelRunner:
                                  (time.perf_counter() - start) * 1000 if profile else 0.)
         return result
     def _expanded_verify_tables(self):
-        return self.paged_context_attn and not getattr(self, "_spec_multiquery_verify", False)
+        return not getattr(self, "_spec_multiquery_verify", not self.paged_context_attn)
 
     def _host_expanded_verify_tables(self):
         return self._expanded_verify_tables() and not getattr(self, "_spec_device_expand_verify", False)
@@ -2189,7 +2196,7 @@ class ModelRunner:
             result = g['v_btables_graph'][:tables.shape[0]]
             result.copy_(tables[:, :result.shape[1]])
             return result
-        if not use_graph and seqs and self.backend.name == "ascend310p":
+        if not use_graph and seqs and self._verify_policy.compact_eager_tables:
             width = (max(map(len, seqs)) + rows - 1 + self.block_size - 1) // self.block_size
             return tables[:, :width].contiguous()
         return tables
@@ -2419,6 +2426,7 @@ class ModelRunner:
         self.spec_graph_bs = _graph_buckets(self._graph_max_bs)
         self.spec_graphs = {}
         self.spec_greedy_graphs = {}
+        self.spec_path_graphs = {}
         if self.lora is not None:
             # 图内不能出现 torch.nonzero / 动态形状：LoRA 增量必须走掩码定长路径。
             self.lora.set_static(True)
@@ -2468,29 +2476,66 @@ class ModelRunner:
                     self.spec_graph_stats['capture_success'] += 1
             self._df_ctx_active = None
             # 保留原随机采样图；另捕获纯 argmax 图，不在 replay 中读取设备标量。
-            if (capture_full and self.graph_sample
-                    and self.backend.supports_greedy_graph_variants
+            if (self.graph_sample and self.backend.supports_greedy_graph_variants
                     and os.getenv("FLASHENGINE_SPEC_GREEDY_GRAPH", "1") != "0"):
-                for bs in reversed(self.spec_graph_bs):
+                # Match the sampling graph's context bound and batch bucket.
+                # Greedy short-context requests must not pay sampling overhead.
+                for key in self.spec_graphs:
+                    bs, width = key if isinstance(key, tuple) else (key, 0)
+                    if width and not self._verify_policy.greedy_buckets:
+                        continue
+                    self._df_ctx_active = width or None
+                    pool = (self._df_ctx_pools.get((width, bs)) if width
+                            else self.spec_graph_pool)
                     try:
                         self._spec_capture_greedy = True
+                        self._prepare_spec_lora(bs)
                         for _ in range(self.backend.graph_warmup_iters()):
                             body(bs)
                             reset_context()
                             self.backend.synchronize()
                         graph = self.backend.new_graph()
-                        self._capture_spec_body(graph, body, bs, self.spec_graph_pool)
+                        self._capture_spec_body(graph, body, bs, pool)
                         reset_context()
                         graph.replay()
                         self.backend.synchronize()
-                        self.spec_greedy_graphs[bs] = graph
+                        self.spec_greedy_graphs[key] = graph
                         self.spec_graph_stats["greedy_capture_success"] += 1
                     except Exception as exc:
-                        print(f"[FlashEngine] Greedy spec graph bucket {bs} unavailable; "
+                        print(f"[FlashEngine] Greedy spec graph bucket {key} unavailable; "
                               f"using sampling graph: {type(exc).__name__}: {exc}", flush=True)
                         reset_context()
                     finally:
                         self._spec_capture_greedy = False
+                        self._df_ctx_active = None
+            if self.path_constraints_enabled:
+                try:
+                    for key in self.spec_graphs:
+                        bs, width = key if isinstance(key, tuple) else (key, 0)
+                        self._df_ctx_active = width or None
+                        self._prepare_spec_lora(bs)
+                        forward = lambda n: self._sg_round(n, forward_only=True)
+                        for _ in range(self.backend.graph_warmup_iters()):
+                            forward(bs)
+                            reset_context()
+                            self.backend.synchronize()
+                        graph = self.backend.new_graph()
+                        # A separate pool is required because the mask and sampler
+                        # execute between replay and acceptance.
+                        with self.backend.graph_ctx(graph, pool=None):
+                            forward(bs)
+                        reset_context()
+                        graph.replay()
+                        self.backend.synchronize()
+                        self.spec_path_graphs[key] = graph
+                    self._df_ctx_active = None
+                except Exception as exc:
+                    reset_context()
+                    self.backend.synchronize()
+                    self.spec_path_graphs.clear()
+                    print(f"[FlashEngine] Structured forward graph unavailable: {exc}", flush=True)
+                finally:
+                    self._df_ctx_active = None
         except Exception as e:
             self.spec_graph_stats["capture_failure"] += 1
             reset_context()
@@ -2506,6 +2551,7 @@ class ModelRunner:
             traceback.print_exc()
             self.spec_graphs = None
             self.spec_greedy_graphs.clear()
+            self.spec_path_graphs.clear()
             self._df_graph_events.clear()
             self.spec_graph_pool = None
             self._df_ctx_active = None
@@ -2592,7 +2638,7 @@ class ModelRunner:
             slots[n:].fill_(pad_slot)
             contexts[n:].fill_(self._graph_pad_ctx())
         cu_k = blob.view_i64('v_cu_k')
-        if block_draft and self.backend.name == "ascend310p":
+        if block_draft and self._verify_policy.pad_cumulative:
             cu_k[n + 1:] = cu_k[n] + torch.arange(
                 1, M - n + 1, dtype=torch.int64, device="cpu") * rows
         else:
@@ -2620,14 +2666,33 @@ class ModelRunner:
                 return None if width >= full_ctx else width
         return None
 
+    def _replay_path_graph(self, seqs, bucket, key):
+        self._push_spec_meta()
+        graph = self.spec_path_graphs[key]
+        graph.replay()
+        g = self._sg
+        n = len(seqs)
+        k = self.config.spec_num_tokens
+        rows = k + 1
+        drafts = g['drafted_ids'][:k, :n].t().contiguous().tolist()
+        logits = self._apply_spec_path_masks(g['path_logits'][:n * rows], seqs, drafts)
+        g['v_token_ids'][:n * rows] = self._sg_sample(
+            logits, g['v_temps'][:n * rows], g['v_topps'][:n * rows],
+            g['v_topks'][:n * rows], False)
+        self._sg_finish_round(n, False)
+        stats = self.spec_graph_stats
+        stats["replay"] += 1
+        stats["constrained_graph_replays"] += 1
+        stats["bucket_hits"][bucket] = stats["bucket_hits"].get(bucket, 0) + 1
+        return self._readback_spec_commit(seqs)
+
     def _replay_spec_graph(self, bucket: int):
         self._spec_graph_active = bucket
         self._push_spec_meta()
         width = int(self._df_ctx_width or 0)
         narrow = width > 0 and (bucket, width) in self.spec_graphs
-        greedy = (self._spec_batch_greedy and not narrow
-                  and bucket in self.spec_greedy_graphs)
         key = (bucket, width) if narrow else bucket
+        greedy = self._spec_batch_greedy and key in self.spec_greedy_graphs
         graphs = self.spec_greedy_graphs if greedy else self.spec_graphs
         graph = graphs[key]
         graph.replay()
@@ -2639,7 +2704,7 @@ class ModelRunner:
         return graph
 
     @torch.inference_mode()
-    def _df_round_graph(self, seqs: list[Sequence], bucket: int) -> list[list[int]]:
+    def _df_round_graph(self, seqs: list[Sequence], bucket: int, constrained=False) -> list[list[int]]:
         if (self._df_legacy_limits or 'v_btables_graph' in self._sg) and any(
                 self._df_exceeds_page_limit(seq, graph=True) for seq in seqs):
             self.spec_graph_stats['ctx_fallbacks'] = self.spec_graph_stats.get('ctx_fallbacks', 0) + 1
@@ -2650,7 +2715,8 @@ class ModelRunner:
         need = max(len(seq) for seq in seqs) + self.config.spec_num_tokens
         from flashengine.speculative.graph_policy import select_captured_context
         selected = select_captured_context(
-            self.spec_graphs, bucket, need, int(self.config.max_model_len))
+            self.spec_path_graphs if constrained else self.spec_graphs,
+            bucket, need, int(self.config.max_model_len))
         if selected is None:
             # 本批上下文超出已捕获的桶：走 eager 轮（实测比整宽整轮图快 2-3 倍）。
             self._df_ctx_active = None
@@ -2671,6 +2737,9 @@ class ModelRunner:
         self._df_load_ctx_aux(seqs, bucket)
         self._fill_spec_lora(seqs, bucket)
         metadata_ms = (time.perf_counter() - host_start) * 1000 if profile else 0.
+        if constrained:
+            key = (bucket, selected) if selected else bucket
+            return self._replay_path_graph(seqs, bucket, key)
         graph = self._replay_spec_graph(bucket)
         host_start = time.perf_counter() if profile else 0.
         out = self._readback_spec_commit(seqs)
@@ -2716,6 +2785,8 @@ class ModelRunner:
             cstate=torch.zeros(max_bs, dtype=torch.int64),
             row_state=torch.zeros(max_bs * rows, dtype=torch.int64),
         )
+        if self.path_constraints_enabled and not self.config.enforce_eager:
+            buffers['path_logits'] = torch.empty((max_bs * rows, vocab), dtype=self.dtype)
         if not self.config.spec_is_block_draft:
             buffers.update(
                 carry_seed=torch.zeros(max_bs, tc.hidden_size, dtype=self.dtype),
@@ -2728,7 +2799,7 @@ class ModelRunner:
                     torch.arange(1, k + 1, dtype=torch.int64),
                     torch.tensor([k], dtype=torch.int64)]),
             )
-        if (self.config.spec_is_block_draft and self.backend.name == "ascend310p"
+        if (self._verify_policy.graph_pages is not None
                 and (self._df_target_graph_pages < max_num_blocks
                      or self._spec_device_expand_verify)):
             table_rows = max_bs * rows if self._expanded_verify_tables() else max_bs
@@ -2821,7 +2892,7 @@ class ModelRunner:
             current = torch.where(advanced >= 0, advanced.to(torch.int64), current)
             view[:, step + 1] = current
 
-    def _sg_verify(self, bs: int, use_cuda_graph: bool = True, seqs=None):
+    def _sg_verify(self, bs: int, use_cuda_graph: bool = True, seqs=None, forward_only=False):
         g = self._sg
         rows = self.config.spec_num_tokens + 1
         block_tables = self._prepare_spec_verify_tables(g, bs, rows, use_cuda_graph, seqs)
@@ -2838,16 +2909,27 @@ class ModelRunner:
                     context_lens=verify_lens,
                     block_tables=block_tables,
                     block_size=self.block_size,
-                    spec_verify_rows=rows if multiquery else 0)
+                    spec_verify_rows=rows,
+                    spec_verify_kernel=self._verify_policy.kernel,
+                    spec_verify_graph=use_cuda_graph)
         if self.state_runtime:
             self.state_runtime.bind_verify(get_context(), bs)
+        self._df_phase_mark(6)
         hidden, aux = self.model(g['v_input_ids'][:bs * rows], g['v_positions'][:bs * rows])
+        self._df_phase_mark(7)
         logits = self.backend.linear(
             hidden, getattr(self.model.lm_head, "weight_nz", self.model.lm_head.weight))
         if self.word_filter is not None:
             # 采样前加偏置：gather 一次 [bs*rows, 词表]，图内完成，不经主机。
             logits = logits + self._constraint_bias.index_select(
                 0, g['row_state'][:bs * rows])
+        g['v_aux'][:bs * rows].copy_(aux)
+        self._df_phase_mark(8)
+        if forward_only:
+            if g['path_logits'].dtype != logits.dtype:
+                raise RuntimeError('Structured graph logits dtype mismatch')
+            g['path_logits'][:bs * rows].copy_(logits)
+            return
         if (not use_cuda_graph and self.path_constraints_enabled
                 and seqs is not None):
             # 多行语法掩码：每行状态 = 已提交前缀 + 前面已"乐观接受"的草稿 token。
@@ -2857,10 +2939,14 @@ class ModelRunner:
             drafts_per_seq = [[draft_rows[step][i] for step in range(ck)]
                               for i in range(bs)]
             logits = self._apply_spec_path_masks(logits, seqs[:bs], drafts_per_seq)
-        g['v_token_ids'][:bs * rows] = self._sg_sample(
+        greedy = ((use_cuda_graph and (self._spec_capture_greedy or not self.graph_sample))
+                  or (not use_cuda_graph and self._spec_batch_greedy))
+        sample = self._sg_sample
+        if not greedy and self._verify_sampler == "flashinfer":
+            sample = lambda logits, t, p, k, graph: self.sampler.forward_verify_native(logits,t,p,k)
+        g['v_token_ids'][:bs * rows] = sample(
             logits, g['v_temps'][:bs * rows], g['v_topps'][:bs * rows], g['v_topks'][:bs * rows],
             use_cuda_graph)
-        g['v_aux'][:bs * rows].copy_(aux)
 
     def _sg_acceptance(self, bs: int):
         g = self._sg
@@ -2914,7 +3000,7 @@ class ModelRunner:
         g['carry_seed'][:bs] = h_m
         g['commit_buf'][:bs, rows + 1] = g['drafted_ids'][0][:bs]
 
-    def _sg_round(self, bs: int, use_cuda_graph: bool = True, seqs=None):
+    def _sg_round(self, bs: int, use_cuda_graph: bool = True, seqs=None, forward_only=False):
         g = self._sg
         k = self.config.spec_num_tokens
         rows = k + 1
@@ -2934,8 +3020,15 @@ class ModelRunner:
         v[:, 0] = g['chain_tokens'][:bs]
         v[:, 1:].copy_(g['drafted_ids'][:k, :bs].t())
         self._spec_constraint_rows(bs)
-        self._sg_verify(bs, use_cuda_graph, seqs)
+        self._sg_verify(bs, use_cuda_graph, seqs, forward_only)
         self._df_phase_mark(4)
+        if forward_only:
+            return
+        self._sg_finish_round(bs, use_cuda_graph)
+
+    def _sg_finish_round(self, bs, use_cuda_graph):
+        g = self._sg
+        block_draft = self.config.spec_is_block_draft
         self._sg_acceptance(bs)
         if block_draft:
             if self.state_runtime:
@@ -2963,7 +3056,9 @@ class ModelRunner:
             "Speculative")
 
     @torch.inference_mode()
-    def _spec_round_graph(self, seqs: list[Sequence], bucket: int) -> list[list[int]]:
+    def _spec_round_graph(self, seqs: list[Sequence], bucket: int, constrained=False) -> list[list[int]]:
+        if constrained and bucket not in self.spec_path_graphs:
+            return self._spec_round_eager(seqs)
         n = self._fill_spec_meta(seqs)
         self._reset_spec_padding(n, bucket, False)
         if n < bucket:
@@ -2974,6 +3069,8 @@ class ModelRunner:
             blob.view_i64('chain_ctxlen', (k, M))[:, n:].fill_(self._graph_pad_ctx())
             blob.view_i64('chain_slots', (k, M))[:, n:].fill_(self._graph_pad_slot())
         self._load_spec_carry(seqs, n)
+        if constrained:
+            return self._replay_path_graph(seqs, bucket, bucket)
         self._replay_spec_graph(bucket)
         return self._readback_spec_commit(seqs)
 
