@@ -57,3 +57,153 @@ CoreX uses the same full-target graph coverage policy as CUDA. With a configured
 - Graph padding has coherent target cumulative lengths on 310P; the padded request uses reserved dummy storage, not a live request's KV.
 
 The new CPU tests cover logical contexts through 131072 tokens, physical ring slots, legacy NZ mask equivalence, fixed target page table addresses and SplitFuse v2 argument routing with a mock operator. CoreX / 310P graph capture, graph tiling, attention numerical parity and TPS require device-specific acceptance testing. The expanded graph budget beyond the previous 40960-token policy is not a hardware validation claim. Existing hard draft/backend page limits and explicit context-limit policy remain unchanged.
+
+## CUDA target verify Split-KV
+
+For CUDA block-draft verification with FlashAttention, the default
+\`FLASHENGINE_CUDA_VERIFY_ATTENTION=splitkv\` uses the original varlen
+attention for target graph bounds <=2048 and paged multi-query
+\`flash_attn_with_kvcache\` with 8 KV splits for larger bounds. Default
+capture includes a 2048 bucket and the full target context; CUDA greedy
+variants cover both buckets. Target KV and bottom-right causal masking
+retain the full verified context. Draft ring capacity is unchanged.
+The explicit \`varlen\` setting restores the original verify operator for
+reference comparisons; neither option changes speculative verification
+to ordinary decoding. CoreX and 310P operator selection is unchanged.
+
+Local RTX 4070 Laptop, Qwen3-0.6B + DSpark-fullvocab, BF16, BS=1,
+k=4, draft window=512, page=256, context limit=8192, output=128,
+prefix cache off, three repeats, unprofiled (median TPS):
+200: 111.09 -> 111.82; 2000: 96.11 -> 100.30;
+4000: 79.52 -> 85.17; 6000: 75.38 -> 86.11.
+All 24 timed requests used speculative graphs with zero target-only
+rounds or preemptions. The new operator passed FP16/BF16 reference
+attention tolerance tests with random noncontiguous page tables, mixed
+sequence lengths, and graph replay. Different floating-point reduction
+orders can change greedy tokens: complete token hashes matched at 200
+but differed at 2000, 4000, and 6000 in this test. This is not a
+bit-exact replacement. Full-context attention still costs more as
+context grows. Other devices/models and long-context structured
+requests need further validation.
+
+## Shared target verify interface
+
+All target verification rounds now set explicit verify metadata in Context
+and call BackendBase.verify_attention after storing the current Q rows in
+KV. Prefill and ordinary decode retain their separate attention paths.
+VerifyAttentionPolicy is selected at engine initialization, with the
+kernel, metadata layout, graph page budget, optional context ladder and
+greedy graph support supplied by the backend rather than CUDA-specific
+decisions in ModelRunner.
+
+- CUDA: request page tables and lengths; block drafts use varlen up to
+  a 2048 graph bound, then the existing 8-way Split-KV kernel. EAGLE3
+  retains its varlen target kernel. No changes to draft refill.
+- CoreX: request page tables and lengths; IXFormer varlen remains the
+  default. Explicit FLASHENGINE_COREX_VERIFY_ATTENTION=paged selects an
+  experimental multi-query IXFormer cache adapter, using the existing
+  HND layout and graph API. No assumed CUDA num_splits argument.
+  Its host contract is tested with stubs, not a real vendor kernel.
+- Ascend 310P: existing SplitFuse v2 request layout or legacy PA
+  per-query layout, with backend-owned graph page budget and compact
+  eager tables. This does not implement a new native AscendC Split-KV
+  operator. The old per-query page expansion remains for legacy PA.
+
+All verify kernels preserve full target history and causal alignment.
+The separate spec_verify_graph flag describes capture of the verify
+operation; it does not change unrelated prefill/rope/GDN semantics.
+Runtime snapshots include target_verify_kernel (configured policy,
+not a per-bucket kernel counter) and target_verify_metadata.
+
+After this refactor, CUDA DSpark 0.6B BF16 BS=1, k=4, window=512,
+output=128, max context=8192, prefix cache disabled, 1 warmup and 2 timed
+requests per input: median decode TPS 113.23 / 100.61 / 86.64 / 87.41
+at 200 / 2000 / 4000 / 6000 tokens respectively. All 8 timed requests
+used speculative graphs, with zero eager/target-only rounds and
+preemptions. All 65 regressions passed including both CUDA kernel tests.
+This is a repeat measurement, not an isolated architectural A/B.
+CoreX and 310P hardware performance and accuracy remain unverified.
+
+## CoreX and 310P Split-KV candidates (not hardware-tested)
+
+The mirrored IXFormer SDK implementation at
+https://dev.modelhub.org.cn/dylanyunlong/project_6/src/commit/5862708b328f4e6dd8107fca3281984e1bca38ca/ixformer_sdk/contrib/vllm_flash_attn/flash_attn_interface.py
+flattens query rows before calling vllm_paged_attention, requires
+16-token HND pages, and requires num_splits=0. The previous paged
+adapter's request-level lengths were therefore insufficient. The
+explicit paged mode now expands page tables once per round, with the
+actual causal length for each query, not the final request length.
+It uses the vendor's own partition dispatch.
+
+CoreX modes (FLASHENGINE_COREX_VERIFY_ATTENTION):
+- varlen: existing default.
+- paged: native IXFormer per-query PA; requires block size 16.
+- splitkv: new grouped paged Triton kernel, directly reading HND KV,
+  grouping all verify rows and GQA heads, partitioning KV and merging
+  FP32 online-softmax state. This is a candidate, not a measured speedup.
+  Requires a CoreX Triton compiler supporting the used dot/loop primitives.
+  No use of the unsupported IXFormer num_splits argument.
+
+310P modes (FLASHENGINE_310P_VERIFY_ATTENTION):
+- auto/splitfuse/pa: existing native operator selection.
+- splitkv: explicit experimental DFlash/DSpark path, reads NZ pages
+  by bounded tile, groups query rows and GQA heads, batches four
+  independent KV partitions, combines FP32 online-softmax statistics.
+  Uses torch_npu tensor operations and matmul, not a fused AscendC binary.
+  NZ gather/reshape support, Cube precision, graph capture, workspace
+  and performance are unverified. Do not assume it is faster than
+  native SplitFuse; no duplicated persistent full-history KV pool.
+
+Research: https://github.com/vllm-project/vllm-ascend/issues/21562
+reports a 310P3 continuous-KV prototype, not an integrated paged
+speculative verifier. The generic A2/A3 FIA operator cannot simply
+be assumed to support 310P. The present implementation does not copy
+the prototype's persistent per-layer contiguous KV.
+
+Neither candidate limits Target history or introduces a target-only
+decoding path. Operator modes are explicit startup choices. This change
+was checked for Python syntax and Git whitespace only; no unit tests,
+Triton compilation, or CoreX/310P hardware tests were run for this change.
+
+## Verify execution and host overlap (2026-12-06)
+
+The existing FA2 Split-KV verify operator and full target context are
+unchanged. The shared block-draft runtime now stages auxiliary rows in
+a stable request-owned buffer before token readback, retaining only the
+accepted slice. A partial draft-prefix page has fixed storage and is
+updated incrementally, rather than cloned/concatenated every round.
+CUDA full-page prefix snapshots use pinned host copies with readiness
+events checked on restore; the device copy is ordered on the existing
+stream. Other backends retain their supported copy semantics. No next
+verify starts before its dependencies are committed. Up to eight queued
+requests can prepare immutable prefix hashes under a shared 32-block
+budget. GDN verify snapshot hashing uses a request-lifetime cursor.
+
+FLASHENGINE_CUDA_VERIFY_SAMPLER=flashinfer is an explicit target-sampling
+option using top-k-first nucleus sampling; torch remains default. The
+native RNG and tie/rounding behavior may differ. CoreX and 310P retain
+existing sampling; no verified equivalent native API was established.
+CUDA profiling separates verify_model, verify_lm_head, verify_sampling.
+LM-head timing includes auxiliary row copy and optional constraint bias;
+sampling timing includes associated filtering. No layer-wise attention
+versus MLP breakdown yet.
+
+Local DSpark BF16 BS1, W512, page256, context16384, prefix cache on,
+output64, 75% engine budget, profiling enabled, two timed runs per
+condition after warmup. Greedy TPS at 200/6000/16000: before
+109.57/86.55/59.51, after 107.66/93.24/66.39. Temperature .7,
+top-k20/top-p.95: before 93.69/73.25/52.74, after
+100.04/83.84/57.38, native 107.93/77.28/58.81.
+Native sampling reduced per-round stochastic sampling from
+0.596/0.557/0.598 ms to 0.147/0.143/0.146 ms. Native throughput
+is not consistently better; random outputs and acceptance vary.
+Sequential runs and GPU clocks/temperature confound causal attribution.
+
+All 72 regressions including CUDA kernel tests passed. Real DFlash and
+DSpark four-request queue tests each prepared 19 prefix blocks during
+one readback and replayed graphs (181 and 136 respectively), zero eager
+or target-only rounds in these tests. A 1543-token follow-up reused six
+256-token blocks, prefilled seven tokens, and generated the same 32
+greedy tokens as the uncached request for each model. CoreX/310P
+hardware not tested. No full multi-step scheduler or KV quantization.
+Logs: ~/vllm-lab/flashengine-agent-test/verify-overlap-20261206/
