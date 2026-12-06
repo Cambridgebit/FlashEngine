@@ -48,6 +48,37 @@ class DraftRing:
                 best = i
         return best
 
+def window_page_count(history_end, query_rows, page_size, window):
+    first = 0 if window is None else max(0, history_end - window + 1) // page_size
+    last = (history_end + query_rows + page_size - 1) // page_size
+    return last - first
+
+
+def legacy_window_mask_nz(lengths, rows, width, causal, window):
+    """Build legacy SplitFuse [1, key_tiles, aligned_queries, 16] on CPU."""
+    import torch
+    query_positions = (lengths.to(device="cpu", dtype=torch.int32)[:, None] - rows
+                       + torch.arange(rows, dtype=torch.int32, device="cpu")).flatten()
+    return legacy_mask_nz(query_positions, width, causal, window)
+
+
+def legacy_mask_nz(query_positions, width, causal=True, window=None):
+    import torch
+    if width % 16:
+        raise ValueError("Legacy SplitFuse mask width must be aligned to 16")
+    aligned = (query_positions.numel() + 15) // 16 * 16
+    keys = torch.arange(width, dtype=torch.int32, device="cpu").view(-1, 1, 16)
+    mask = torch.zeros((1, width // 16, aligned, 16), dtype=torch.float16, device="cpu")
+    for start in range(0, query_positions.numel(), 128):
+        end = min(start + 128, query_positions.numel())
+        delta = query_positions[None, start:end, None] - keys
+        visible = delta >= 0 if causal else torch.ones_like(delta, dtype=torch.bool)
+        if window is not None:
+            visible &= (delta < window) if causal else (delta.abs() < window)
+        mask[0, :, start:end].masked_fill_(~visible, float("-inf"))
+    return mask
+
+
 def dense_ring_history(cache, slots, ends, width):
     """Gather a bounded chronological tail using graph-safe tensor indexing."""
     import torch

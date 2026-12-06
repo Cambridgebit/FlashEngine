@@ -22,7 +22,11 @@ class SpecGraphPolicyTest(unittest.TestCase):
         self.assertFalse(capture_full_context([2048, 8192], "cuda", "0"))
         self.assertEqual(context_buckets(8192, "cuda", True, "2048,4096"),
                          [2048, 4096, 8192])
-        self.assertFalse(capture_full_context([2048, 8192], "ascend310p"))
+        self.assertTrue(capture_full_context([2048, 8192], "ascend310p"))
+        for backend in ("corex", "ascend310p"):
+            self.assertEqual(context_buckets(131072, backend, True), [131072])
+            self.assertTrue(capture_full_context([2048, 131072], backend))
+            self.assertFalse(capture_full_context([2048, 131072], backend, "0"))
 
     def test_select_only_captured_safe_context(self):
         graphs = {(1, 2048): object(), (1, 4096): object(), 1: object(),

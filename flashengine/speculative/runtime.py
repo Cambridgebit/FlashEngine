@@ -11,15 +11,16 @@ class SpecRuntime:
 
     def round(self, seqs, sampling_compatible):
         runner = self.runner
-        if (runner.spec_graphs is not None and seqs
-                and sampling_compatible
-                and not any(seq.spec_cold for seq in seqs)):
-            bucket = runner._bucket_for_spec(len(seqs))
-            if bucket is not None:
-                return runner._spec_round_graph(seqs, bucket)
-        if runner.spec_graphs is not None and seqs and not sampling_compatible:
-            runner.spec_graph_stats["sampling_fallbacks"] += 1
-        return runner._spec_round_eager(seqs)
+        if runner.spec_graphs is not None and seqs:
+            if sampling_compatible and (self.block_draft or not any(seq.spec_cold for seq in seqs)):
+                bucket = runner._bucket_for_spec(len(seqs))
+                if bucket is not None:
+                    execute = runner._df_round_graph if self.block_draft else runner._spec_round_graph
+                    return execute(seqs, bucket)
+            if not sampling_compatible:
+                runner.spec_graph_stats["sampling_fallbacks"] += 1
+        execute = runner._df_round_eager if self.block_draft else runner._spec_round_eager
+        return execute(seqs)
 
     def drop_state(self, seq_id):
         self.runner.spec_hidden.pop(seq_id, None)
@@ -43,16 +44,6 @@ class BlockDraftRuntime(SpecRuntime):
 
     def prefill(self, seqs):
         return self.runner._run_prefill_spec_block_draft(seqs)
-
-    def round(self, seqs, sampling_compatible):
-        runner = self.runner
-        if runner.spec_graphs is not None and seqs and sampling_compatible:
-            bucket = runner._bucket_for_spec(len(seqs))
-            if bucket is not None:
-                return runner._df_round_graph(seqs, bucket)
-        if runner.spec_graphs is not None and seqs and not sampling_compatible:
-            runner.spec_graph_stats["sampling_fallbacks"] += 1
-        return runner._df_round_eager(seqs)
 
     def drop_state(self, seq_id):
         super().drop_state(seq_id)

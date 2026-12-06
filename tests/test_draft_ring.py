@@ -201,7 +201,7 @@ class DraftRingTest(unittest.TestCase):
         r._sg = {}
         r.backend = object.__new__(Ascend310PBackend)
         r.backend._splitfuse_v2 = None
-        r.backend._nd_to_nz_spec = lambda mask: mask
+        r.backend._cast_legacy_mask = lambda mask, device: mask
         class Blob:
             def __init__(self):
                 self.data = {"btables": torch.arange(400).view(2, 200),
@@ -235,6 +235,7 @@ class DraftRingTest(unittest.TestCase):
                 self.assertLessEqual(table.shape[1], ring.pages)
                 rel = int(lengths[0])
                 first = end + 4 - rel
+                mask = mask.permute(0, 2, 1, 3).reshape(-1, table.shape[1] * 16)
                 for q in range(4):
                     visible = []
                     for j in range(rel):

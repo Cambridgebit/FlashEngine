@@ -1,5 +1,7 @@
 # Draft-only Sliding Window and Ring KV
 
+> 精简后的当前入口以 [README](../README.md) 为准：`python -m scripts.openai_server` 和 `python -m scripts.benchmark`（长上下文使用 `--lengths`）。归档工具与历史测试命令见 `backup/pre-simplify-20261206`；本文历史数据保留，不作本次重构验收证据。
+
 ## Usage
 
 `draft_window_size=0` (default) preserves checkpoint attention and the existing cache layout. A positive value enables an independent bounded draft KV cache for DFlash and DSpark; EAGLE3 is rejected explicitly. The effective window is capped by `max_model_len` and must cover the speculative block. Native per-layer sliding windows are never widened, and native causality is preserved.
@@ -31,7 +33,7 @@ Design references: vLLM Ascend draft sliding-window design (https://vllm-ascend.
 
 ## CUDA long-context graph coverage and kernel selection
 
-CUDA block-draft graphs capture the full target context by default. Without a ring, the default includes a 2048-token narrow graph and a full graph. With an independent ring, one full target graph per batch bucket suffices by default; the draft bound remains `draft_window_size`, independent of the target bound. An explicit `FLASHENGINE_DFLASH_CTX_LADDER` can still choose narrow target buckets, and `FLASHENGINE_DFLASH_CTX_FULL=0` retains the legacy narrow-only behavior when a narrow bucket exists. Graph dispatch chooses the smallest *captured* target bound that covers every verify position, then a full graph if available. Existing backend-specific page limits and constraints remain in force; no new target-only decode path is introduced. Non-CUDA defaults are unchanged.
+CUDA block-draft graphs capture the full target context by default. Without a ring, the default includes a 2048-token narrow graph and a full graph. With an independent ring, one full target graph per batch bucket suffices by default; the draft bound remains `draft_window_size`, independent of the target bound. An explicit `FLASHENGINE_DFLASH_CTX_LADDER` can still choose narrow target buckets, and `FLASHENGINE_DFLASH_CTX_FULL=0` retains the legacy narrow-only behavior when a narrow bucket exists. Graph dispatch chooses the smallest *captured* target bound that covers every verify position, then a full graph if available. Existing backend-specific page limits and constraints remain in force; no new target-only decode path is introduced. CoreX and Ascend 310P now also request full target graph coverage by default (see below).
 
 `FLASHENGINE_CUDA_DFLASH_RING_KERNEL=pack` (default): Triton directly loads modulo-addressed per-layer KV into FlashAttention's packed buffer, avoiding the all-layer chronological gather and dense masks. `gather` restores the earlier windowed gather for A/B. `direct` is an opt-in experimental split-KV Triton attention with FP32 partial maxima/sums and exact causal/noncausal window masks; it reads ring KV directly, without materializing a packed K/V buffer. It requires the CUDA FlashAttention draft path, GQA-compatible heads and head dimension <=256. Benchmark before enabling it in production.
 
@@ -42,3 +44,16 @@ Host-side block-draft metadata uses CPU buffer views and skips EAGLE-only chain 
 ### Local CUDA measurement (2026-12-05)
 
 Qwen3-0.6B + Qwen3-0.6B-Dspark-fullvocab, RTX 4070 Laptop 8 GiB, BF16, BS=1, k=4, page=256, model length=8192, output=64, prefix cache off. Three repeats per length (direct: two). See `bench_results/long_context/dspark_graph_20261205-234956/` for raw local CSV/JSONL. Decode TPS, inputs 200 / 2000 / 4000 / 6000: baseline pre-graph-fix 92.02 / 37.78 / 20.43 / 22.21; full graph 91.16 / 83.16 / 68.23 / 60.95; window 512 pack 95.42 / 83.95 / 83.12 / 77.53; window 2048 pack 100.78 / 91.01 / 86.57 / 76.37; window 512 direct 110.64 / not measured / not measured / 85.39. New graph runs had 100% replay. This is a small sequential benchmark, not a production throughput guarantee. Ascend and CoreX hardware validation remains outstanding.
+
+## CoreX and Ascend 310P long-context execution
+
+CoreX uses the same full-target graph coverage policy as CUDA. With a configured draft ring, the default is one full-context graph per batch bucket; otherwise the default ladder captures 2048 and the configured full context. The existing environment controls still apply. CoreX uses IXFormer and the backend-independent dense ring gather; CUDA-specific Triton kernels are not used.
+
+310P target and draft graph page limits are independent:
+- The target graph page budget defaults to the configured maximum model length rounded to pages, retaining a 4096-page cap for legacy target PA. SplitFuse v2 uses the configured target page budget. \`FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT=40960\` restores a narrower target graph bound for A/B or hardware compatibility; the bound is rounded up to a page.
+- The legacy draft kernel retains its existing per-layer hard page limit. With an independent draft ring, its graph table is sized by the physical ring and each layer's window rather than the target context. Sliding-window mask construction uses host NZ layout directly and skips copying an unchanged mask to a live fixed graph buffer.
+- The ring still uses the existing paged/masked SplitFuse capability check. On a runtime without the legacy arbitrary-mask operator, the bounded dense draft path is used. No new target-only decoding fallback is added.
+- Fixed-width target verification uses \`FLASHENGINE_310P_VERIFY_ATTENTION=auto\` by default: when SplitFuse v2 is available, it sends one complete page table and full KV length per request, with fixed CPU query lengths and a compressed causal mask. This removes per-query duplicated tables and requests multi-query attention. \`splitfuse\` requires v2; \`pa\` selects the legacy per-query PA path. The latter now expands the request page table once on device, uses a fixed destination for graph replay, and trims the eager table to the actual target context. The target history is never truncated to the draft window.
+- Graph padding has coherent target cumulative lengths on 310P; the padded request uses reserved dummy storage, not a live request's KV.
+
+The new CPU tests cover logical contexts through 131072 tokens, physical ring slots, legacy NZ mask equivalence, fixed target page table addresses and SplitFuse v2 argument routing with a mock operator. CoreX / 310P graph capture, graph tiling, attention numerical parity and TPS require device-specific acceptance testing. The expanded graph budget beyond the previous 40960-token policy is not a hardware validation claim. Existing hard draft/backend page limits and explicit context-limit policy remain unchanged.

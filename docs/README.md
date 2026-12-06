@@ -1,5 +1,7 @@
 # 文档地图
 
+> 精简后的当前入口以 [README](../README.md) 为准：`python -m scripts.openai_server` 和 `python -m scripts.benchmark`（长上下文使用 `--lengths`）。归档工具与历史测试命令见 `backup/pre-simplify-20261206`；本文历史数据保留，不作本次重构验收证据。
+
 > **状态**（2026-11-24）：本文件只负责「哪份文档讲什么」与维护规则；能力结论一律以
 > [能力状态](STATUS.md) 为准，声明矩阵以 [支持矩阵](SUPPORT_MATRIX.md) 为准。
 

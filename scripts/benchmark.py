@@ -5,9 +5,35 @@ import time
 
 from tqdm import tqdm
 
-from scripts.bench_utils import load_prompts, percentile
+from scripts import add_engine_arguments, engine_kwargs
+import random
 
-TEMPERATURE = 0.0
+def load_prompts(path, category, num, seed):
+    prompts = []
+    with open(path, encoding="utf-8") as source:
+        for line in source:
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            item_category = item.get("category")
+            if category == "all" or item_category is None or item_category == category:
+                prompts.append(item["turns"][0])
+    if not prompts:
+        raise SystemExit(f"No prompts found in {path} (category={category}).")
+    if seed >= 0:
+        random.Random(seed).shuffle(prompts)
+    return prompts[:num] if num > 0 else prompts
+
+
+def percentile(values, percent):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percent / 100.0
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = position - lower
+    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
 
 
 def run_seqs(llm, seqs):
@@ -51,52 +77,131 @@ def print_graph_stats(label, stats, fallback_key):
     print(f"{label} = " + ", ".join(f"{key}={value}" for key, value in fields.items()))
 
 
+CORPUS = ("A distributed inference service stores key and value states for each request. "
+          "It schedules work in batches and measures latency, throughput, and memory usage. "
+          "Explain the design tradeoffs using concrete examples and careful reasoning. ")
+
+
+def positive_list(text):
+    try:
+        values = [int(x.strip()) for x in text.split(",")]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected comma-separated positive integers") from exc
+    if not values or any(x <= 0 for x in values) or len(set(values)) != len(values):
+        raise argparse.ArgumentTypeError("values must be positive and unique")
+    return values
+
+
+def build_prompt(tokenizer, length):
+    """保持 chat 模板与生成提示，填充后精确达到指定 token 数。"""
+    marker = "BENCHMARK_CONTENT_MARKER_98127631"
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": marker}], tokenize=False,
+        add_generation_prompt=True, enable_thinking=False)
+    if rendered.count(marker) != 1:
+        raise ValueError("chat template must contain the marker exactly once")
+    before, after = rendered.split(marker)
+    prefix = tokenizer.encode(before, add_special_tokens=False)
+    suffix = tokenizer.encode(after, add_special_tokens=False)
+    question = tokenizer.encode("\nSummarize the passage in detail with examples.\n",
+                                add_special_tokens=False)
+    data = tokenizer.encode(CORPUS, add_special_tokens=False)
+    remaining = length - len(prefix) - len(suffix) - len(question)
+    if remaining < 0 or not data:
+        raise ValueError(f"prompt length {length} too short for chat template")
+    middle = (data * ((remaining + len(data) - 1) // len(data)))[:remaining]
+    return prefix + middle + question + suffix
+
+
+def measure(llm, prompt, output_tokens):
+    from flashengine import SamplingParams
+    params = SamplingParams(temperature=0.0, max_tokens=output_tokens, ignore_eos=True)
+    llm.reset_measurement_stats()
+    preempt0 = llm.scheduler.stats["preemptions"]
+    llm.synchronize()
+    t0 = time.perf_counter()
+    seq = llm.add_request(prompt, params)
+    first = None
+    while not llm.is_finished():
+        llm.step()
+        if first is None and seq.num_completion_tokens:
+            first = time.perf_counter()
+    llm.synchronize()
+    end = time.perf_counter()
+    n = seq.num_completion_tokens
+    snapshot = llm.runtime_snapshot()
+    spec = snapshot["spec"]
+    graph = snapshot["graph"]
+    rounds = spec.get("rounds", 0)
+    ttft = (first - t0) if first is not None else None
+    decode = end - first if first is not None else None
+    tpot = decode / (n - 1) if decode is not None and n > 1 else None
+    replay = graph.get("replay", 0)
+    eager = graph.get("eager_rounds", graph.get("fallback", 0))
+    return {
+        "input_tokens": len(prompt), "output_tokens": n,
+        "ttft_ms": ttft * 1000 if ttft is not None else None,
+        "tpot_ms": tpot * 1000 if tpot is not None else None,
+        "decode_tps": 1 / tpot if tpot and tpot > 0 else None,
+        "request_tps": n / (end - t0) if end > t0 else None,
+        "elapsed_ms": (end - t0) * 1000,
+        "E": spec.get("committed", 0) / rounds if rounds else None,
+        "spec_rounds": rounds, "spec_committed": spec.get("committed", 0),
+        "graph_mode": snapshot["mode"], "graph_replays": replay,
+        "eager_rounds": eager, "graph_fallbacks": graph.get("fallback", 0),
+        "context_fallbacks": graph.get("ctx_fallbacks", 0),
+        "context_limited_rounds": graph.get("context_limited_rounds", 0),
+        "draft_page_limit_rounds": graph.get("draft_page_limit_rounds", 0),
+        "graph_replay_rate": replay / (replay + eager) if replay + eager else None,
+        "preemptions": llm.scheduler.stats["preemptions"] - preempt0,
+        "cached_prompt_tokens": seq.num_cached_tokens,
+        "prefill_hit_blocks": seq.prefix_cache_hit_blocks,
+        "prefill_query_tokens": seq.prefill_query_tokens,
+        "draft_page_limit_reached": seq.draft_page_limit_reached,
+        "draft_graph_limit_fallback": seq.draft_graph_limit_fallback,
+    }
+
+def run_long_context(llm, args):
+    if max(args.lengths) + args.max_tokens > llm.config.max_model_len:
+        raise ValueError("The longest prompt and output exceed max_model_len")
+    if args.max_tokens < 1 or args.num_repeats < 1 or args.warmup < 0:
+        raise ValueError("Invalid output length or benchmark repeats")
+    for length in args.lengths:
+        prompt = build_prompt(llm.tokenizer, length)
+        for _ in range(args.warmup):
+            measure(llm, prompt, args.max_tokens)
+        results = [measure(llm, prompt, args.max_tokens) for _ in range(args.num_repeats)]
+        for repeat, result in enumerate(results):
+            result.update(model=args.model, backend=args.backend, spec_model=args.spec_model,
+                          draft_window_size=args.draft_window_size, block_size=llm.config.kvcache_block_size,
+                          repeat=repeat)
+            line = json.dumps(result, ensure_ascii=False)
+            print(line, flush=True)
+            if args.output:
+                with open(args.output, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+        rates = [r["decode_tps"] for r in results if r["decode_tps"] is not None]
+        print(f"input={length} median_decode_tps={percentile(rates, 50):.2f}", flush=True)
+
+
 def main(argv=None):
     global Sequence
     parser = argparse.ArgumentParser(
         description="Serial TPS/TTFT benchmark compatible with vllm bench serve.")
-    parser.add_argument("model")
-    parser.add_argument("--questions", default=os.path.join("..", "question.jsonl"))
+    parser.add_argument("model", nargs="?")
+    parser.add_argument("--questions", default="bench_data/question.jsonl")
     parser.add_argument("--category", default="coding")
     parser.add_argument("--num-prompts", type=int, default=10)
     parser.add_argument("--num-repeats", type=int, default=1)
-    parser.add_argument("--no-prefix-cache", action="store_true")
-    parser.add_argument("--recurrent-prefix-cache-mb", type=int, default=256,
-                        help="recurrent 前缀状态的主机内存上限，默认 256 MiB；0 关闭")
     parser.add_argument("--max-tokens", type=int, default=256)
-    parser.add_argument("--temperature", type=float, default=TEMPERATURE)
-    parser.add_argument("--top-p", type=float, default=1.0)
-    parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--spec-model", default="")
-    parser.add_argument("--spec-num-tokens", type=int, default=3)
-    parser.add_argument("--draft-window-size", type=int, default=0)
     # 多 LoRA：可重复传入 NAME=PATH；请求按轮转分配适配器（0=基座也参与的话用 base）。
-    parser.add_argument("--lora-module", action="append", default=[], metavar="NAME=PATH",
-                        help="注册一个 LoRA 适配器，可重复；基准按轮转方式逐请求切换")
-    parser.add_argument("--max-loras", type=int, default=8)
-    parser.add_argument("--max-lora-rank", type=int, default=16)
-    parser.add_argument("--no-think", action="store_true")
-    parser.add_argument("--enable-constraints", action=argparse.BooleanOptionalAction,
-                        default=False, help="启用禁词约束（词表掩码，可与投机解码并存）")
-    parser.add_argument("--banned-words", default=None, metavar="JSON",
-                        help='禁词 JSON 数组，例如 ["航空", "秘密"]')
-    parser.add_argument("--constraint-ignore-spaces", action="store_true",
-                        help="禁词匹配忽略空白（堵住插空格绕过，输出质量会下降）")
-    parser.add_argument("--backend", default="auto", choices=["auto", "cuda", "corex", "ascend310p"])
-    parser.add_argument("--eager", action="store_true")
-    parser.add_argument("--dtype", choices=("float16", "bfloat16"), help="固定实际计算类型，默认跟随模型/后端")
-    parser.add_argument("--max-model-len", type=int, default=4096)
-    parser.add_argument("--max-num-seqs", type=int, default=8)
-    parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
-    parser.add_argument("--disable-chunked-prefill", action="store_true")
-    parser.add_argument("--max-num-partial-prefills", type=int, default=1)
-    parser.add_argument("--block-size", type=int, default=256)
-    parser.add_argument("--gpu-mem-util", type=float, default=0.9)
-    from scripts.memory_options import add_memory_arguments, memory_kwargs
-    add_memory_arguments(parser)
-    args = parser.parse_args(argv)
+    add_engine_arguments(parser)
+    parser.add_argument("--output", help="Append long-context measurements to a JSONL file")
+    parser.add_argument("--lengths", type=positive_list, help="Fixed prompt token lengths, e.g. 200,2000,4000,6000")
+    from scripts import parse_args
+    args = parse_args(parser, argv)
 
     # 先给一行反馈：torch/torch_npu 导入在板卡上需 ~20s，期间没有任何输出。
     print("[FlashEngine] Importing runtime (torch / torch_npu / transformers, "
@@ -105,41 +210,17 @@ def main(argv=None):
     from flashengine import LLM, SamplingParams
     from flashengine.engine.sequence import Sequence
 
-    qs = load_prompts(args.questions, args.category, args.num_prompts, args.seed)
+    qs = None if args.lengths else load_prompts(args.questions, args.category, args.num_prompts, args.seed)
     thinking = "off" if args.no_think else "on(default)"
 
-    kwargs = dict(enforce_eager=args.eager, tensor_parallel_size=1, backend=args.backend,
-                  max_model_len=args.max_model_len, max_num_seqs=args.max_num_seqs,
-                  max_num_batched_tokens=args.max_num_batched_tokens,
-                  enable_chunked_prefill=not args.disable_chunked_prefill,
-                  max_num_partial_prefills=args.max_num_partial_prefills,
-                  kvcache_block_size=args.block_size,
-                  gpu_memory_utilization=args.gpu_mem_util,
-                  enable_prefix_cache=not args.no_prefix_cache,
-                  recurrent_prefix_cache_bytes=args.recurrent_prefix_cache_mb * 1024 * 1024)
-    kwargs["draft_window_size"] = args.draft_window_size
-    if args.spec_model:
-        kwargs.update(spec_model=args.spec_model, spec_num_tokens=args.spec_num_tokens)
-    if args.enable_constraints:
-        from flashengine.constraints import DEFAULT_BANNED_WORDS, normalize_banned_words
-        words = (normalize_banned_words(json.loads(args.banned_words))
-                 if args.banned_words else DEFAULT_BANNED_WORDS)
-        kwargs.update(enable_constraints=True, banned_words=words,
-                      constraint_ignore_spaces=args.constraint_ignore_spaces)
-    if args.dtype:
-        kwargs["dtype"] = args.dtype
-    lora_modules = []
-    for item in args.lora_module or []:
-        name, sep, path = item.partition("=")
-        if not sep or not name or not path:
-            raise SystemExit(f"--lora-module 需要 NAME=PATH，收到 {item!r}")
-        lora_modules.append((name, path))
-    if lora_modules:
-        kwargs.update(enable_lora=True, max_loras=args.max_loras,
-                      max_lora_rank=args.max_lora_rank,
-                      lora_modules=tuple(lora_modules))
-    kwargs.update(memory_kwargs(args))
+    kwargs, lora_modules = engine_kwargs(args)
     llm = LLM(args.model, **kwargs)
+    if args.lengths:
+        try:
+            run_long_context(llm, args)
+        finally:
+            llm.close()
+        return
     cfg = llm.config
     lora_slots = []
     if lora_modules:

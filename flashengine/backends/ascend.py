@@ -356,6 +356,12 @@ class Ascend310PBackend(BackendBase):
         self.supports_splitfuse = (
             self._splitfuse_v2 is not None or self._splitfuse_legacy is not None
         )
+        verify_mode = os.getenv("FLASHENGINE_310P_VERIFY_ATTENTION", "auto").lower()
+        if verify_mode not in ("auto", "splitfuse", "pa"):
+            raise ValueError("FLASHENGINE_310P_VERIFY_ATTENTION must be auto/splitfuse/pa")
+        if verify_mode == "splitfuse" and self._splitfuse_v2 is None:
+            raise RuntimeError("Multi-query verify requires SplitFuse v2")
+        self.supports_spec_multiquery_verify = verify_mode != "pa" and self._splitfuse_v2 is not None
         dflash_paged_flag = os.getenv(
             "FLASHENGINE_310P_DFLASH_PAGED", "auto").strip().lower()
         if dflash_paged_flag not in {"auto", "1", "true", "on", "0", "false", "off"}:
@@ -912,26 +918,36 @@ class Ascend310PBackend(BackendBase):
         table = table.masked_fill(~valid_pages, pad_block).to(torch.int32)
         width = width_pages * page_size
         static_mask = not causal and window is None
-        if static_mask:
+        mask_key = (causal, window, width, rows, tuple(rel_lengths.tolist()))
+        mask_cache = getattr(self, "_draft_window_mask_keys", None)
+        if mask_cache is None:
+            mask_cache = self._draft_window_mask_keys = {}
+        cached = mask_cache.get(id(buffers[2])) if buffers is not None else None
+        same_mask = cached is not None and cached[0]() is buffers[2] and cached[1] == mask_key
+        if same_mask:
+            mask = buffers[2]
+        elif static_mask:
             mask = (buffers[2] if buffers is not None else
                     self._dflash_noncausal_mask(lengths.numel() * rows, width, device))
         else:
-            query_pos = rel_lengths[:, None] - rows + torch.arange(rows, device="cpu")
-            delta = query_pos[:, :, None] - torch.arange(width, device="cpu")
-            visible = delta >= 0 if causal else torch.ones_like(delta, dtype=torch.bool)
-            if window is not None:
-                visible &= (delta < window) if causal else (delta.abs() < window)
-            mask = torch.zeros((lengths.numel() * rows, width), dtype=torch.float16, device="cpu")
-            mask.masked_fill_(~visible.flatten(0, 1), float("-inf"))
-            mask = self._nd_to_nz_spec(mask.to(device))
+            from flashengine.speculative.draft_ring import legacy_window_mask_nz
+            mask = self._cast_legacy_mask(
+                legacy_window_mask_nz(rel_lengths, rows, width, causal, window), device)
         rel_lengths = rel_lengths.to(torch.int32)
         if buffers is None:
             return table.to(device), rel_lengths.to(device), mask
         tables_npu, lengths_npu, mask_npu = buffers
         tables_npu.copy_(table)
         lengths_npu.copy_(rel_lengths)
-        if not static_mask:
+        if not static_mask and not same_mask:
             mask_npu.copy_(mask)
+        # One entry per live fixed graph buffer; eager calls do not retain masks.
+        if not static_mask:
+            import weakref
+            # Drop dead graph buffers rather than retaining a growing id map.
+            for key in [key for key, (ref, _) in mask_cache.items() if ref() is None]:
+                mask_cache.pop(key, None)
+            mask_cache[id(mask_npu)] = (weakref.ref(mask_npu), mask_key)
         return buffers
 
     def dflash_paged_attention(
@@ -948,12 +964,7 @@ class Ascend310PBackend(BackendBase):
     ):
         if not self.supports_dflash_paged:
             raise RuntimeError("310P DFlash paged attention requires SplitFuse")
-        tn = _torch_npu()
         num_reqs = context_lens.numel()
-        query_tokens, num_heads, head_dim = q.shape
-        hidden = k_cache.shape[1] * 16
-        num_kv_heads = hidden // head_dim
-        out = self._get_decode_out(query_tokens, num_heads, head_dim, q.dtype, q.device)
         qlens = getattr(self, "_dflash_qlens", None)
         if qlens is None:
             self._dflash_qlens = {}
@@ -974,36 +985,22 @@ class Ascend310PBackend(BackendBase):
             raise ValueError("310P DFlash graph metadata must be contiguous")
         use_v2 = mask is None and self._splitfuse_v2 is not None
         if mask is None:
-            mask = self._dflash_noncausal_mask(query_tokens, max_seq_len, q.device)
-        if use_v2:
-            self._splitfuse_v2(
-                query=q,
-                key_cache=k_cache,
-                value_cache=v_cache,
-                mask=mask,
-                block_table=block_tables,
-                seq_len=qlens_cpu,
-                context_lens=context_lens,
-                num_kv_heads=num_kv_heads,
-                num_heads=num_heads,
-                scale_value=scale,
-                mask_type=_MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION,
-                out=out,
-            )
+            mask = self._dflash_noncausal_mask(q.shape[0], max_seq_len, q.device)
+        return self._splitfuse_attention(q, k_cache, v_cache, block_tables,
+                                         context_lens, qlens_cpu, scale, mask, use_v2)
+
+    def _splitfuse_attention(self, q, k_cache, v_cache, tables, lengths, qlens,
+                             scale, mask, compressed):
+        tokens, heads, dim = q.shape
+        out = self._get_decode_out(tokens, heads, dim, q.dtype, q.device)
+        args = dict(query=q, key_cache=k_cache, value_cache=v_cache, mask=mask,
+                    block_table=tables, seq_len=qlens, context_lens=lengths,
+                    num_kv_heads=k_cache.shape[1] * 16 // dim, num_heads=heads,
+                    scale_value=scale, out=out)
+        if compressed:
+            self._splitfuse_v2(**args, mask_type=_MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION)
         else:
-            self._splitfuse_legacy(
-                query=q,
-                key_cache=k_cache,
-                value_cache=v_cache,
-                mask=mask,
-                block_table=block_tables,
-                seq_len=qlens_cpu,
-                context_lens=context_lens,
-                num_kv_heads=num_kv_heads,
-                num_heads=num_heads,
-                scale_value=scale,
-                out=out,
-            )
+            self._splitfuse_legacy(**args)
         return out
 
     def _setup_runtime(self):
@@ -1059,6 +1056,10 @@ class Ascend310PBackend(BackendBase):
                       self._rope_apply_cache, self._rope_full_tables):
             cache.clear()
         self._prefill_out_retired.clear()
+        for name in ("_draft_window_mask_keys", "_spec_verify_qlens"):
+            cache = getattr(self, name, None)
+            if cache is not None:
+                cache.clear()
         for pinned in (self._nz_mask_pinned, self._nd_mask_pinned,
                        self._dflash_mask_pinned, self._rope_apply_pinned):
             pinned.clear()
@@ -1247,7 +1248,31 @@ class Ascend310PBackend(BackendBase):
             item = scratch[kind] = build()
         return item
 
+    def _spec_verify_splitfuse(self, q, k_cache, v_cache, context, scale):
+        # Target Verify is causal and uses full history, never the draft ring.
+        # CPU qlengths are fixed per graph bucket; dynamic KV lengths and
+        # block tables are device tensors with stable graph addresses.
+        rows = context.spec_verify_rows
+        lengths = context.context_lens
+        tables = context.block_tables
+        batch = lengths.numel()
+        if (rows <= 0 or batch * rows != q.shape[0] or tables.shape[0] != batch
+                or lengths.dtype != torch.int32 or tables.dtype != torch.int32
+                or not lengths.is_contiguous() or not tables.is_contiguous()):
+            raise ValueError("Invalid fixed-width 310P target verify metadata")
+        cache = getattr(self, "_spec_verify_qlens", None)
+        if cache is None:
+            cache = self._spec_verify_qlens = {}
+        key = (batch, rows)
+        if key not in cache:
+            cache[key] = torch.full((batch,), rows, dtype=torch.int32, device="cpu")
+        return self._splitfuse_attention(
+            q, k_cache, v_cache, tables, lengths, cache[key], scale,
+            self._compressed_splitfuse_mask(q.device), True)
+
     def paged_context_attention(self, q, k_cache, v_cache, context, scale):
+        if getattr(context, "spec_verify_rows", 0):
+            return self._spec_verify_splitfuse(q, k_cache, v_cache, context, scale)
         cl = context.context_lens
         bt = context.block_tables
         if (cl is not None and bt is not None
@@ -1279,48 +1304,15 @@ class Ascend310PBackend(BackendBase):
         return bt.index_select(0, seq_ids).contiguous(), context_lens
 
     def _run_splitfuse(self, q, k_cache, v_cache, context, scale):
-        qlens, context_lens, block_table = self._forward_meta(
+        qlens, lengths, tables = self._forward_meta(
             context, "splitfuse_meta",
             lambda: self._build_splitfuse_meta(context, q.device))
-        _, num_heads, head_dim = q.shape
-        hidden = k_cache.shape[1] * 16
-        num_kv_heads = hidden // head_dim
-        out = self._get_decode_out(q.shape[0], num_heads, head_dim, q.dtype, q.device)
-
-        if self._splitfuse_v2 is not None:
-            self._splitfuse_v2(
-                query=q,
-                key_cache=k_cache,
-                value_cache=v_cache,
-                mask=self._compressed_splitfuse_mask(q.device),
-                block_table=block_table,
-                seq_len=qlens,
-                context_lens=context_lens,
-                num_kv_heads=num_kv_heads,
-                num_heads=num_heads,
-                scale_value=scale,
-                mask_type=_MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION,
-                out=out,
-            )
-            return out
-
-        mask = self._forward_meta(
-            context, "splitfuse_legacy_mask",
-            lambda: self._build_splitfuse_legacy_mask(qlens, context_lens))
-        self._splitfuse_legacy(
-            query=q,
-            key_cache=k_cache,
-            value_cache=v_cache,
-            mask=mask,
-            block_table=block_table,
-            seq_len=qlens,
-            context_lens=context_lens,
-            num_kv_heads=num_kv_heads,
-            num_heads=num_heads,
-            scale_value=scale,
-            out=out,
-        )
-        return out
+        compressed = self._splitfuse_v2 is not None
+        mask = (self._compressed_splitfuse_mask(q.device) if compressed else
+                self._forward_meta(context, "splitfuse_legacy_mask",
+                    lambda: self._build_splitfuse_legacy_mask(qlens, lengths)))
+        return self._splitfuse_attention(q, k_cache, v_cache, tables, lengths,
+                                         qlens, scale, mask, compressed)
 
     def _build_splitfuse_meta(self, context, device):
         qlens = (context.cu_seqlens_q[1:] - context.cu_seqlens_q[:-1]).to(
@@ -1346,16 +1338,11 @@ class Ascend310PBackend(BackendBase):
             for pos in range(context_len - qlen, context_len)
         ], dtype=torch.int32, device="cpu")
         width = _bucket_mask_len(max(context_lens_list))
-        rows = (positions.numel() + 15) // 16 * 16
-        keys = torch.arange(width, dtype=torch.int32, device="cpu").view(-1, 1, 16)
-        # Build only the active query rows directly in the legacy kernel layout.
-        # Tiling the comparison bounds the temporary boolean buffer on shared RAM.
-        mask = torch.zeros((1, width // 16, rows, 16), dtype=torch.float16, device="cpu")
-        for start in range(0, positions.numel(), 128):
-            stop = min(start + 128, positions.numel())
-            mask[0, :, start:stop].masked_fill_(
-                keys > positions[None, start:stop, None], float("-inf"))
-        return _torch_npu().npu_format_cast(mask.to(context_lens.device), _acl_format_nz())
+        from flashengine.speculative.draft_ring import legacy_mask_nz
+        return self._cast_legacy_mask(legacy_mask_nz(positions, width), context_lens.device)
+
+    def _cast_legacy_mask(self, mask, device):
+        return _torch_npu().npu_format_cast(mask.to(device), _acl_format_nz())
 
     def _paged_expand_ids(self, n, rows, device):
         cache = getattr(self, '_pa_expand', None)

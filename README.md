@@ -38,7 +38,7 @@ FlashEngine 是一个从零实现的大模型推理引擎，面向研究与学�
 | 执行加速 | CUDA Graph / NPUGraph（解码一步、投机整轮）、按 batch 分桶、算子融合 |
 | 精度守卫 | `--fp16-only` 拒绝加载量化检查点；运行期参数 dtype 审计 |
 | 服务 | OpenAI 兼容接口、SSE 流式、上下文淘汰、内置 Web 控制台 |
-| 运维 | 七个子命令统一入口、服务 start/status/stop 托管、`/ready` `/v1/runtime` `/metrics` |
+| 运维 | 服务与基准两个入口、`/ready` `/v1/runtime` `/metrics` |
 
 已知边界：投机要求 TP=1；Qwen3.5 仅 fp16/bf16；310P 的 KV block 仅 64/128 且 TP=1；DSpark 使用固定草稿长度。完整声明见 [支持矩阵](docs/SUPPORT_MATRIX.md)（代码侧 `flashengine/support_matrix.py`，启动即校验）。
 
@@ -52,29 +52,15 @@ python3 -m pip install -e ".[cuda]"    # CUDA：triton + flash-attn
 # corex：厂商环境 + ixformer；ascend：CANN + torch-npu（310P 不依赖 vLLM）
 ```
 
-七个子命令：
+仅保留两个命令入口：服务与基准。
 
 ```bash
-python -m flashengine config    --config configs/default.json --model /data/Qwen3-8B
+python -m flashengine serve --config configs/default.json --model /data/Qwen3-8B
 python -m flashengine benchmark --config configs/default.json --model /data/Qwen3-8B --num-prompts 3 --max-tokens 64
-python -m flashengine generate  --config configs/eager.json   --model /data/Qwen3-8B --prompt "你好"
-python -m flashengine serve     --config configs/default.json --model /data/Qwen3-8B
-python -m flashengine start     --config configs/default.json --model /data/Qwen3-8B
-python -m flashengine status
-python -m flashengine stop
+python -m scripts.benchmark /data/Qwen3-8B --spec-model /data/Qwen3-8B-Dflash --max-model-len 8192 --lengths 200,2000,4000,6000 --max-tokens 128 --warmup 1 --num-repeats 3 --output result.jsonl
 ```
 
-| 子命令 | 用途 | 加载模型 |
-|---|---|:---:|
-| `config` | 打印合并后的最终配置，不上设备（可在无 torch 的机器上运行） | 否 |
-| `benchmark` | 跑串行基准（封装 `scripts.benchmark`），输出 TPS / TTFT / 接受长度 E | 是 |
-| `generate` | 离线生成一次，可选 `--output` 存文本、token 与运行快照 | 是 |
-| `serve` | 前台运行 HTTP 服务与 Web 控制台 | 是 |
-| `start` | 后台启动服务并等待 `/ready`，状态写入 `runtime/service.json` | 是 |
-| `status` | 查看运行状态、就绪情况、PID 与日志路径 | 否 |
-| `stop` | 校验进程身份后优雅停止（只管理 `start` 起的进程） | 否 |
-
-`start`/`status`/`stop` 依赖 `/proc` 与 pidfd，**只能在 Linux 开发板或容器内执行**。`python -m scripts.framework` 与 `python -m flashengine` 等价。
+原有辅助工具（离线 LoRA 合并、专项测试、服务托管等）已归档到 Git 分支 `backup/pre-simplify-20261206`。历史文档中的这些命令仅侜记录，不再是当前代码入口。Python API `LLM.generate` 与服务端能力保留。
 
 ### 用不同 JSON 测试不同设置
 

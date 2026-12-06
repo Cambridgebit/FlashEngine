@@ -1722,7 +1722,7 @@ class Handler(BaseHTTPRequestHandler):
         language = fields.get("language") or None
         requested_model = fields.get("model") or ""
 
-        from scripts.asr_benchmark import audio_kwargs, decode_audio_bytes
+        from flashengine.asr_processor import audio_kwargs, decode_audio_bytes
 
         try:
             waveform = decode_audio_bytes(audio_bytes)
@@ -2158,26 +2158,14 @@ def _build_parser():
     （``RuntimeSettings.server_arguments`` 生成的参数必须始终被这个 parser 接受）。
     """
     parser = argparse.ArgumentParser(description="FlashEngine OpenAI-compatible server (TP=1)")
-    parser.add_argument("model")
+    parser.add_argument("model", nargs="?")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--api-key", default=None)
     parser.add_argument("--api-key-env", default="FLASHENGINE_API_KEY",
                         help="从该环境变量读取 API key（优先于 --api-key 之外的空值），"
                              "避免密钥出现在命令行与进程表里")
-    parser.add_argument("--eager", action="store_true")
-    parser.add_argument("--dtype", choices=("float16", "bfloat16"), help="固定实际模型及 Graph planner 类型")
-    parser.add_argument("--backend", default="auto", choices=["auto", "cuda", "corex", "ascend310p"])
-    parser.add_argument("--max-model-len", type=int, default=4096)
-    parser.add_argument("--max-num-seqs", type=int, default=None)
-    parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
-    parser.add_argument("--disable-chunked-prefill", action="store_true")
-    parser.add_argument("--max-num-partial-prefills", type=int, default=1)
-    parser.add_argument("--block-size", type=int, default=None)
     parser.add_argument("--kv-blocks", type=int, default=None, help="固定可分配 KV 页数，默认按显存预算计算")
-    parser.add_argument("--no-prefix-cache", action="store_true", help="关闭前缀 KV 与状态复用")
-    parser.add_argument("--prefix-cache", action="store_true", default=None,
-                        help="显式开启前缀复用（默认开启；与 --no-prefix-cache 互斥）")
     parser.add_argument("--decode-linear-backend", choices=("selective", "functional"),
                         default=None,
                         help="单 token FP16 Linear 的候选与对照开关（仅 ascend310p 生效；"
@@ -2185,38 +2173,16 @@ def _build_parser():
     parser.add_argument("--greedy-backend", choices=("npu", "cpu"), default=None,
                         help="greedy 归约位置（仅 ascend310p 生效；不指定则沿用 "
                              "LITEQ_GREEDY_BACKEND 或后端默认 npu）")
-    from scripts.framework import parse_banned_words
-    parser.add_argument("--enable-constraints", action=argparse.BooleanOptionalAction,
-                        default=False, help="启用禁词约束；默认关闭")
-    parser.add_argument("--banned-words", type=parse_banned_words, default=None, metavar="JSON",
-                        help='禁词 JSON 数组，例如 ["航空", "秘密"]')
-    parser.add_argument("--constraint-ignore-spaces", action=argparse.BooleanOptionalAction,
-                        default=False,
-                        help="禁词匹配忽略空白，可堵住“航 空”式绕过；代价是输出质量下降")
     parser.add_argument("--fp16-only", action="store_true",
                         help="FP16 专用守卫：拒绝量化检查点并把计算参数固定为 FP16")
-    parser.add_argument("--recurrent-prefix-cache-mb", type=int, default=256,
-                        help="recurrent 前缀状态的缓存上限，默认 256 MiB；0 关闭")
     parser.add_argument("--recurrent-snapshot-stride", type=int, default=1,
                         help="每 stride 个 KV 块存一份 GDN 状态快照（默认 1=每个块边界）；"
                              "小页(16)建议 8，否则 256 MiB 只装 5 份、前缀复用基本失效")
-    parser.add_argument("--spec-model", default="")
-    parser.add_argument("--spec-num-tokens", type=int, default=3)
-    parser.add_argument("--draft-window-size", type=int, default=0,
-                        help="DFlash/DSpark draft-only attention window; 0 preserves checkpoint behavior")
     parser.add_argument(
         "--dflash-max-spec-context", type=int, default=0,
         help="块草稿（DFlash/DSpark）的启用上限：序列长度到此值后只跑主模型单 token 解码；"
              "0 = 不启用（默认）")
     # 多 LoRA：可重复传入；请求体的 model 字段填适配器名即可路由到对应适配器。
-    parser.add_argument("--lora-module", action="append", default=[], metavar="NAME=PATH",
-                        help="注册一个 LoRA 适配器（可重复）；请求 model 字段用 NAME 选择")
-    parser.add_argument("--max-loras", type=int, default=8)
-    parser.add_argument("--max-lora-rank", type=int, default=16)
-    parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--top-p", type=float, default=1.0, help="默认 top-p，请求体可覆盖")
-    parser.add_argument("--top-k", type=int, default=0, help="默认 top-k，请求体可覆盖；0 关闭")
-    parser.add_argument("--no-think", action="store_true")
     parser.add_argument("--reserve-output", type=int, default=512)
     parser.add_argument("--tool-protocol", default="auto", choices=("auto",) + PROTOCOLS,
                         help="模型原生工具调用协议；auto = 按 chat template 探测（默认）")
@@ -2228,7 +2194,6 @@ def _build_parser():
                         help="音频转写默认输出上限，默认 256（Qwen3-ASR 官方推荐；长音频可调大）")
     parser.add_argument("--asr-max-upload-mb", type=int, default=32,
                         help="POST /v1/audio/transcriptions 的请求体上限（MB），默认 32")
-    parser.add_argument("--gpu-mem-util", type=float, default=0.9)
     parser.add_argument("--stats-interval", type=float, default=10.0)
     parser.add_argument("--no-ui", action="store_true")
     parser.add_argument(
@@ -2239,8 +2204,8 @@ def _build_parser():
         "--webui", default=None, metavar="HTML",
         help="Web 控制台 HTML 文件路径（默认 scripts/webui.html；"
              "内置可选 scripts/webui-aero.html）")
-    from scripts.memory_options import add_memory_arguments
-    add_memory_arguments(parser)
+    from scripts import add_engine_arguments
+    add_engine_arguments(parser, server=True)
     return parser
 
 
@@ -2254,13 +2219,12 @@ def main(argv=None):
     global _tool_protocol, _resolved_protocol, _enable_path_constraints, _max_tools
 
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    from scripts import parse_args
+    args = parse_args(parser, argv)
 
-    if args.prefix_cache and args.no_prefix_cache:
-        parser.error("--prefix-cache 与 --no-prefix-cache 不能同时使用")
     if args.max_tools < 1:
         parser.error("--max-tools 必须为正整数")
-    enable_prefix_cache = True if args.prefix_cache else not args.no_prefix_cache
+    enable_prefix_cache = not args.no_prefix_cache
     # 310P 算子选择开关必须在后端导入/初始化之前进环境变量。只有显式传参才写：
     # 未传时保留用户导出的 LITEQ_* （后端据此决定，默认 functional/npu）。
     if args.decode_linear_backend is not None:
@@ -2293,54 +2257,15 @@ def main(argv=None):
     _ui_html_path = args.webui or None
     _open_raw_log(args.raw_log)
 
-    kwargs = dict(
-        model=args.model,
-        enforce_eager=args.eager,
-        dtype=args.dtype,
-        tensor_parallel_size=1,       # server 只支持 TP=1（引擎同进程驱动）
-        max_model_len=args.max_model_len,
-        max_num_batched_tokens=args.max_num_batched_tokens,
-        enable_chunked_prefill=not args.disable_chunked_prefill,
-        max_num_partial_prefills=args.max_num_partial_prefills,
-        backend=args.backend,
-        spec_model=args.spec_model,
-        spec_num_tokens=args.spec_num_tokens,
-        dflash_max_spec_context=args.dflash_max_spec_context,
-        draft_window_size=args.draft_window_size,
-        gpu_memory_utilization=args.gpu_mem_util,
-        enable_prefix_cache=enable_prefix_cache,
-        enable_constraints=args.enable_constraints,
-        constraint_ignore_spaces=args.constraint_ignore_spaces,
-        # 结构化约束（工具调用 / JSON Schema）默认开启；掩码在主机侧落，图内采样会关掉。
-        enable_path_constraints=_enable_path_constraints,
-        recurrent_prefix_cache_bytes=args.recurrent_prefix_cache_mb * 1024 * 1024,
-        recurrent_snapshot_stride=args.recurrent_snapshot_stride,
-        fp16_only=args.fp16_only,
-    )
-    if args.banned_words is not None:
-        kwargs["banned_words"] = args.banned_words
-    if args.max_num_seqs is not None:
-        kwargs["max_num_seqs"] = args.max_num_seqs
-    else:
-        kwargs["max_num_seqs"] = 8
-    if args.block_size is not None:
-        kwargs["kvcache_block_size"] = args.block_size
+    from scripts import engine_kwargs
+    kwargs, lora_modules = engine_kwargs(args)
+    kwargs.update(model=args.model, enable_prefix_cache=enable_prefix_cache,
+                  dflash_max_spec_context=args.dflash_max_spec_context,
+                  enable_path_constraints=_enable_path_constraints,
+                  recurrent_snapshot_stride=args.recurrent_snapshot_stride,
+                  fp16_only=args.fp16_only)
     if args.kv_blocks is not None:
         kwargs["num_kvcache_blocks"] = args.kv_blocks
-
-    from scripts.memory_options import memory_kwargs
-
-    kwargs.update(memory_kwargs(args))
-    lora_modules = []
-    for item in args.lora_module or []:
-        name, sep, path = item.partition("=")
-        if not sep or not name or not path:
-            raise SystemExit(f"--lora-module 需要 NAME=PATH，收到 {item!r}")
-        lora_modules.append((name, path))
-    if lora_modules:
-        kwargs.update(enable_lora=True, max_loras=args.max_loras,
-                      max_lora_rank=args.max_lora_rank,
-                      lora_modules=tuple(lora_modules))
     engine = LLM(**kwargs)
     _tokenizer = engine.tokenizer
     _eos = engine.scheduler.eos

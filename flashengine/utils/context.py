@@ -15,6 +15,7 @@ class Context:
     max_context_len: int | None = None
     use_cuda_graph: bool = False
     block_size: int = 0
+    spec_verify_rows: int = 0
     rope_cache_key: object | None = None
     rope_cos: torch.Tensor | None = None
     rope_sin: torch.Tensor | None = None
@@ -60,6 +61,7 @@ def set_context(
     max_context_len=None,
     use_cuda_graph=False,
     block_size=0,
+    spec_verify_rows=0,
     host_seq_lens_q=None,
     host_positions=None,
     prefill_cache_hit=False,
@@ -81,6 +83,7 @@ def set_context(
         max_context_len=max_context_len,
         use_cuda_graph=use_cuda_graph,
         block_size=block_size,
+        spec_verify_rows=spec_verify_rows,
         host_seq_lens_q=host_seq_lens_q,
         host_positions=host_positions,
         prefill_cache_hit=prefill_cache_hit,

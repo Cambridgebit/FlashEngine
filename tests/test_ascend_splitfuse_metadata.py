@@ -13,7 +13,7 @@ class LegacySplitFuseMetadataTests(unittest.TestCase):
         self.backend._splitfuse_v2 = None
         self.backend._dflash_noncausal_mask = lambda rows, width, device: torch.zeros(
             rows, width, dtype=torch.float16, device=device)
-        self.backend._nd_to_nz_spec = lambda mask: mask
+        self.backend._cast_legacy_mask = lambda mask, device: mask
 
     def test_legacy_window_selects_smallest_supported_page_size(self):
         self.backend._splitfuse_legacy = object()
@@ -55,6 +55,7 @@ class LegacySplitFuseMetadataTests(unittest.TestCase):
             blocks, torch.tensor([65555]), 8, 16, 9999, True, 16, 'cpu')
         self.assertEqual(table.tolist(), [[4095, 4096, 4097]])
         self.assertEqual(lengths.tolist(), [35])
+        mask = mask.permute(0, 2, 1, 3).reshape(-1, 48)[:8]
         self.assertEqual(torch.where(mask[0] == 0)[0].tolist(), list(range(12, 28)))
         self.assertEqual(torch.where(mask[-1] == 0)[0].tolist(), list(range(19, 35)))
 
