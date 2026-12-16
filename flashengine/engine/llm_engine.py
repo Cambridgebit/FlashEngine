@@ -1,4 +1,5 @@
 import atexit
+import os
 import socket
 from uuid import uuid4
 from threading import Lock
@@ -19,6 +20,15 @@ from flashengine.engine.requests import EngineRequests
 
 
 _ENGINE_SLOT = Lock()
+
+
+def _tp_worker(model, config_kwargs, shm_name, hccl_port, rank, event):
+    # Reconstruct process-local backend instead of pickling runtime operator handles.
+    config = Config(model, **config_kwargs)
+    config.shm_name = shm_name
+    config.hccl_port = hccl_port
+    Sequence.block_size = config.kvcache_block_size
+    ModelRunner(config, rank, event)
 
 
 def _spec_context_note(config) -> str:
@@ -67,13 +77,8 @@ class LLMEngine(EngineRequests):
         Sequence.block_size = config.kvcache_block_size
         self.ps = []
         self.events = []
-        ctx = mp.get_context("spawn")
-        for i in range(1, config.tensor_parallel_size):
-            event = ctx.Event()
-            process = ctx.Process(target=ModelRunner, args=(config, i, event))
-            process.start()
-            self.ps.append(process)
-            self.events.append(event)
+        from flashengine.parallel.worker import start_workers
+        start_workers(config, model, config_kwargs, ModelRunner, self.ps, self.events)
         self.model_runner = ModelRunner(config, 0, self.events)
         self.observer: EngineObserver | None = None
         self._step_impl = (
@@ -104,6 +109,19 @@ class LLMEngine(EngineRequests):
             self.scheduler.block_manager.lease_listener = (
                 self.model_runner.state_runtime.pin
             )
+        if config.tensor_parallel_size > 1 and config.backend_impl.parallel_policy.transport == "socket":
+            # Scheduler is rank zero; query rank-local draft/recurrent snapshots via
+            # the control channel. Do not run device collectives from the scheduler.
+            manager = self.scheduler.block_manager
+            runner = self.model_runner
+            if manager.cache_hit_validator is not None:
+                manager.cache_hit_validator = lambda block_id, h: runner.call("tp_prefix_block_valid", block_id, h)
+            if manager.prefix_state_validator is not None:
+                manager.prefix_state_validator = lambda block_id, h: runner.call("tp_prefix_state_valid", block_id, h)
+            if manager.prefix_tail_validator is not None:
+                manager.prefix_tail_validator = lambda candidates, _validator: runner.call("tp_prefix_tail_mask", candidates)
+            if manager.lease_listener is not None:
+                manager.lease_listener = lambda block_id, h, expiry: runner.call("tp_pin_prefix", block_id, h, expiry)
         self.scheduler.on_preempt = self._on_preempt_release
         # Enqueue GPU work first, then prepare immutable hashes for the next
         # waiting request while the graph is running. Commit remains ordered.
@@ -263,6 +281,8 @@ class LLMEngine(EngineRequests):
                 del self.model_runner
 
         for process in getattr(self, "ps", []):
+            if runner is None and process.is_alive():
+                process.terminate()
             process.join(timeout=30)
             if process.is_alive():
                 print(
@@ -349,7 +369,7 @@ class LLMEngine(EngineRequests):
             self._notify_schedule(seqs, is_prefill)
             num_tokens = sum(seq.num_scheduled_tokens for seq in seqs)
             token_ids = self.model_runner.call("run_prefill_spec", seqs)
-            self.model_runner.after_spec_prefill(seqs)
+            self.model_runner.call("after_spec_prefill", seqs)
             self.scheduler.postprocess(seqs, token_ids, True)
             self._sync_constraint_states(seqs)
             self._sync_path_states(seqs)
@@ -390,7 +410,14 @@ class LLMEngine(EngineRequests):
                 return False
             hook = getattr(self.model_runner, "commit_spec_prefix", None)
             if hook is not None:
-                hook(seq, start, end)
+                if self.config.tensor_parallel_size > 1:
+                    # The shared scheduler must not publish a page until every
+                    # rank has materialized accepted draft KV on that page.
+                    if (self.config.enable_prefix_cache and not seq.skip_prefix_cache
+                            and end // self.config.kvcache_block_size > start // self.config.kvcache_block_size):
+                        self.model_runner.call("tp_commit_spec_prefix", seq, start, end)
+                else:
+                    hook(seq, start, end)
             return True
         finished = self.scheduler.commit_spec(active, committed, publish)
         self._sync_constraint_states(active)

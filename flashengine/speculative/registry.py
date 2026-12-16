@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from flashengine.parallel.sharding import BLOCK_DRAFT_PLAN, EAGLE_DRAFT_PLAN
 from importlib import import_module
 from typing import Any
 
@@ -170,6 +171,8 @@ class SpecMethodAdapter:
     normalizer: Any
     num_tokens_resolver: Any
     can_sample_from_anchor: bool = False
+    tp_shard_plan: Any = None
+    tp_candidate_plan: Any = None
 
     def build_runtime(self, runner):
         runtime = import_module("flashengine.speculative.runtime")
@@ -260,6 +263,7 @@ def registered_spec_methods() -> tuple[str, ...]:
 register_spec_method(
     SpecMethodAdapter(
         name="eagle3",
+        tp_candidate_plan=EAGLE_DRAFT_PLAN,
         architectures=("Eagle", "EAGLE"),
         block_draft=False,
         module="flashengine.models.eagle3",
@@ -272,6 +276,7 @@ register_spec_method(
 register_spec_method(
     SpecMethodAdapter(
         name="dflash",
+        tp_shard_plan=BLOCK_DRAFT_PLAN,
         architectures=("DFlash",),
         block_draft=True,
         module="flashengine.models.dflash",
@@ -284,6 +289,7 @@ register_spec_method(
 register_spec_method(
     SpecMethodAdapter(
         name="dspark",
+        tp_candidate_plan=BLOCK_DRAFT_PLAN,
         architectures=("DSpark",),
         block_draft=True,
         module="flashengine.models.dspark",

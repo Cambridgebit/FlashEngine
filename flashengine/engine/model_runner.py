@@ -297,18 +297,11 @@ class ModelRunner:
              ('ctx_cu', M + 1), ('bt', M * W), ('topks', M)],
             [('temperatures', M), ('top_ps', M)], device=self.device)
 
-        self.backend.set_device(config.device_ids[rank])
+        from flashengine.parallel.context import ParallelContext
         self._owns_process_group = False
-        if dist.is_initialized():
-            raise RuntimeError("每个引擎必须在独立进程中拥有自己的分布式进程组")
-        if self.world_size == 1:
-            self._store_dir = tempfile.TemporaryDirectory(prefix="flashengine-dist-")
-            rendezvous = (Path(self._store_dir.name) / "store").as_uri()
-        else:
-            rendezvous = f"tcp://localhost:{config.hccl_port}"
-        dist.init_process_group(self.backend.dist_name, rendezvous,
-                                world_size=self.world_size, rank=rank)
-        self._owns_process_group = True
+        self.parallel = ParallelContext.start(config, rank)
+        self._store_dir = self.parallel.store_dir
+        self._owns_process_group = self.parallel.owns_group
         stats = self.backend.memory_stats()
         self._memory_baseline = stats["allocated_bytes.all.current"]
         self._reserved_baseline = stats.get("reserved_bytes.all.current", self._memory_baseline)
@@ -351,7 +344,7 @@ class ModelRunner:
                     capacity = (self._df_ring.capacity if self._df_ring is not None
                                 else config.max_model_len)
                     ctx_shape = (config.max_num_seqs + 1, capacity,
-                                 d.num_hidden_layers, d.num_key_value_heads, hd)
+                                 d.num_hidden_layers, d.num_key_value_heads // self.world_size, hd)
                     self.draft_model.ctx_k_cache = torch.zeros(ctx_shape, dtype=self.dtype)
                     self.draft_model.ctx_v_cache = torch.zeros(ctx_shape, dtype=self.dtype)
                 if self.dflash_paged and self._df_ring is not None:
@@ -518,7 +511,7 @@ class ModelRunner:
         self.spec_greedy_graphs = {}
         self.spec_path_graphs = {}
         self._spec_capture_greedy = False
-        self._spec_batch_greedy = False
+        self._spec_batch_greedy = self.world_size > 1 and self.spec_enabled
         self.spec_graph_pool = None
         self._spec_graph_active = 0
         self.spec_graph_stats = {
@@ -600,7 +593,8 @@ class ModelRunner:
                         self.decode_graph_stats["capture_failure"] = 1
             else:
                 _env_spec = os.environ.get("FLASHENGINE_SPEC_GRAPH")
-                if (self.world_size == 1 and self.backend.supports_spec_graph
+                if ((self.world_size == 1 or config.spec_method == "dflash")
+                        and self.backend.supports_spec_graph
                         and (_env_spec != "0" if _env_spec is not None
                              else self.backend.spec_graph_try_default)):
                     self.graph_capture_attempted = True
@@ -616,7 +610,11 @@ class ModelRunner:
         self.startup_stats["model_runner_total_s"] = time.perf_counter() - startup_t0
 
         if self.world_size > 1:
-            if rank == 0:
+            if self.backend.parallel_policy.transport == "socket":
+                dist.barrier()
+                if rank != 0:
+                    self._tp_socket_loop()
+            elif rank == 0:
                 self.shm = SharedMemory(name=config.shm_name, create=True, size=2**20)
                 dist.barrier()
             else:
@@ -757,6 +755,27 @@ class ModelRunner:
     def prefix_cache_validator(self):
         return self.spec_runtime.prefix_cache_validator() if self.spec_runtime else None
 
+    def tp_prefix_block_valid(self, block_id, block_hash):
+        check = self.prefix_cache_validator()
+        return bool(check(block_id, block_hash)) if check is not None else True
+
+    def tp_prefix_state_valid(self, block_id, block_hash):
+        return bool(self.state_runtime.has_prefix(block_id, block_hash)) if self.state_runtime else True
+
+    def tp_prefix_tail_mask(self, candidates):
+        from flashengine.parallel.state import local_tail_mask
+        ring = self._df_ring
+        if ring is None:
+            raise RuntimeError("No draft ring for prefix-tail validation")
+        required = (ring.window + ring.page_size - 1) // ring.page_size
+        hits = [self.has_dflash_prefix_snapshot(block_id, h) for block_id, h in candidates]
+        states = [self.tp_prefix_state_valid(block_id, h) for block_id, h in candidates]
+        return local_tail_mask(hits, required, states)
+
+    def tp_pin_prefix(self, block_id, block_hash, expiry):
+        if self.state_runtime:
+            self.state_runtime.pin(block_id, block_hash, expiry)
+
     def after_spec_prefill(self, seqs):
         self.spec_runtime.after_prefill(seqs)
 
@@ -864,13 +883,30 @@ class ModelRunner:
         assert self.world_size > 1 and self.rank == 0
         data = pickle.dumps([method_name, *args])
         n = len(data)
+        if n > len(self.shm.buf) - 4:
+            raise ValueError("TP command exceeds shared-memory capacity")
+        # Do not overwrite a command before every worker has deserialized it.
+        deadline = time.monotonic() + 120
+        while any(event.is_set() for event in self.event):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("TP worker did not acknowledge the previous command")
+            time.sleep(0.0001)
         self.shm.buf[0:4] = n.to_bytes(4, "little")
         self.shm.buf[4:n+4] = data
         for event in self.event:
             event.set()
 
+    def _tp_socket_loop(self):
+        from flashengine.parallel.worker import socket_loop
+        socket_loop(self.event, self)
+
     def call(self, method_name, *args):
         if self.world_size > 1 and self.rank == 0:
+            if self.backend.parallel_policy.transport == "socket":
+                from flashengine.parallel.worker import dispatch_socket, validate_committed_tokens
+                from flashengine.parallel.state import prefix_result_reducer
+                return dispatch_socket(self.event, method_name, args, getattr(self, method_name),
+                                       validate_committed_tokens, reduce_result=prefix_result_reducer(method_name))
             self.write_shm(method_name, *args)
         method = getattr(self, method_name, None)
         return method(*args)
@@ -884,6 +920,8 @@ class ModelRunner:
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
+            if self.world_size > 1 and self.spec_enabled:
+                seq.temperature = 0.0
         if self.spec_enabled:
             self.run_prefill_spec(seqs)
             self.spec_hidden.clear()
@@ -945,6 +983,12 @@ class ModelRunner:
                 if requested > 0 or config.memory_budget_bytes or _ == 5:
                     raise
             time.sleep(5)
+        if self.world_size > 1:
+            # All ranks must reserve the same logical pages and dummy page ID.
+            from dataclasses import replace
+            from flashengine.parallel.collectives import min_int
+            config.num_kvcache_blocks = min_int(config.num_kvcache_blocks, self.device, self.world_size)
+            self.memory_plan = replace(self.memory_plan, num_blocks=config.num_kvcache_blocks)
         layers = self.backend.allocate_kv_layers(
             num_layers=num_attn_layers,
             num_blocks=config.num_kvcache_blocks,
@@ -1125,6 +1169,10 @@ class ModelRunner:
         prefix_reused_tokens = sum(seq.num_cached_tokens for seq in seqs)
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache / prior chunk
             block_tables = self.prepare_block_tables(seqs)
+            from flashengine.parallel.prefix import canonical_prefix_enabled
+            if canonical_prefix_enabled(self.config):
+                width = (max_seqlen_k + self.block_size - 1) // self.block_size
+                block_tables = block_tables[:, :width].contiguous()
         for seq in seqs:
             seq._prefix_cache_hit_pending = 0
         paged_context = bool(
@@ -1973,6 +2021,11 @@ class ModelRunner:
             buf[lo - tail_begin:end - tail_begin].copy_(aux[lo - start:])
             self._df_prefix_partial[seq.seq_id] = (tail_begin, end - tail_begin, buf)
 
+    @torch.inference_mode()
+    def tp_commit_spec_prefix(self, seq, start, end):
+        self.commit_spec_prefix(seq, start, end)
+        self.backend.synchronize()
+
     def commit_spec_prefix(self, seq, start, end):
         if not self.config.enable_prefix_cache or seq.skip_prefix_cache:
             return
@@ -2106,7 +2159,7 @@ class ModelRunner:
 
     @torch.inference_mode()
     def _run_prefill_spec_block_draft(self, seqs: list[Sequence]) -> list[int]:
-        assert self.rank == 0
+        assert self.rank == 0 or (self.world_size > 1 and self.config.spec_method == "dflash")
         input_ids, positions = self.prepare_prefill(seqs)
         hidden, aux = self.model(input_ids, positions)
         if self.state_runtime:
@@ -2510,7 +2563,10 @@ class ModelRunner:
         buf.copy_(host, non_blocking=True)
 
     def _capture_spec_graphs(self, prepare, body, label):
-        self.spec_graph_bs = _graph_buckets(self._graph_max_bs)
+        from flashengine.parallel.graph import select_spec_capture_buckets
+        self.spec_graph_bs = select_spec_capture_buckets(
+            self.backend.parallel_policy, self._graph_max_bs,
+            self.config.spec_num_tokens, self.world_size, _graph_buckets)
         self.spec_graphs = {}
         self.spec_greedy_graphs = {}
         self.spec_path_graphs = {}
@@ -2626,6 +2682,10 @@ class ModelRunner:
         except Exception as e:
             self.spec_graph_stats["capture_failure"] += 1
             reset_context()
+            if self.world_size > 1:
+                # Never silently run different graph/eager collective sequences
+                # on different ranks.
+                raise RuntimeError("TP speculative graph capture failed; use explicit --eager for diagnosis") from e
             try:
                 self.backend.synchronize()
             except Exception as sync_error:
@@ -3006,6 +3066,9 @@ class ModelRunner:
         self._df_phase_mark(7)
         logits = self.backend.linear(
             hidden, getattr(self.model.lm_head, "weight_nz", self.model.lm_head.weight))
+        if self.world_size > 1:
+            from flashengine.layers.embed_head import gather_vocab_logits
+            logits = gather_vocab_logits(logits)
         if self.word_filter is not None:
             # 采样前加偏置：gather 一次 [bs*rows, 词表]，图内完成，不经主机。
             logits = logits + self._constraint_bias.index_select(

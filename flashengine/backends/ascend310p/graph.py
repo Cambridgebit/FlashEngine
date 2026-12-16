@@ -4,6 +4,7 @@ import os
 import traceback
 
 import torch
+import torch.distributed as dist
 
 from flashengine.backends.graph import DecodeGraphExecutor, DecodeGraphPlan
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
@@ -297,11 +298,19 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         hidden_states = self.model(entry.input_ids, entry.positions)
         return self.model.compute_logits(hidden_states)
 
+    def _all_ranks_ok(self, ok):
+        from flashengine.parallel.graph import graph_consensus
+        return graph_consensus(ok, self.device, self.config.tensor_parallel_size)
+
     def capture_all(self):
         if self.state_runtime:
             self.state_runtime.prepare_capture()
         for graph_bs in self.graph_capture_sizes:
             self.capture(graph_bs)
+            entry = self.entries[graph_bs]
+            if not self._all_ranks_ok(entry.enabled and entry.graph is not None):
+                entry.enabled = False
+                entry.capture_error = "At least one TP rank failed graph capture"
 
     @torch.inference_mode()
     def capture(self, graph_bs: int):
@@ -429,6 +438,7 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             from flashengine.lora.context import set_active_mask
             set_active_mask(entry.lora_mask)
         self._bind(entry)
+        ok = True
         if entry.attn_captures:
             from flashengine.backends.ascend310p.aclgraph_attn import update_paged_attention_params
             ok = update_paged_attention_params(
@@ -437,17 +447,12 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
                 context_lens=entry.context_lens,
                 update_stream=self.update_stream,
             )
-            if not ok:
-                entry.enabled = False
-                entry.capture_error = "PA graph-task update unsupported/failed"
-                entry.attn_captures = None
-                self.stats["fallback"] += 1
-                print(
-                    f"[FlashEngine] NPUGraph disabled for batch_size={graph_bs} after "
-                    "a paged-attention update failure; falling back to eager mode.",
-                    flush=True,
-                )
-                return None
+        if not self._all_ranks_ok(ok):
+            entry.enabled = False
+            entry.capture_error = "PA graph-task update failed on at least one TP rank"
+            entry.attn_captures = None
+            self.stats["fallback"] += 1
+            return None
         entry.graph.replay()
         if self._numeric_guard_safe and entry.validated_steps < 2:
             # 每桶前两次「真实输入」再复核一次：捕获自检只覆盖 dummy 元数据，
@@ -458,7 +463,7 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             reference = self._forward(entry)
             failure = self._compare_numeric(reference, graph_logits)
             del graph_logits, reference
-            if failure is None:
+            if self._all_ranks_ok(failure is None):
                 entry.validated_steps += 1
                 if self._compare_logits_fn is not None:
                     self.stats["numeric_checks"] += 1

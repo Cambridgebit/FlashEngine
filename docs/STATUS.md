@@ -44,6 +44,59 @@
 > 它不是「任意音频 CER 为 0」的承诺。310P 给 B+ 而非 A，是因为只跑了这两条 × 两种执行模式，
 > 没有多负载、长音频、噪声/口音样本。
 
+## 1.1 Ascend 310P 张量并行增量（2026-12-07）
+
+- **C：真实 Qwen3-8B FP16 双卡冒烟**（NPU 0,1，TP=2，2048 上下文，seqs=1，batch_tokens=256，显存利用率 0.55，coding/seed=0，1 请求，贪心、thinking-off、prefix-off）。普通 NPUGraph 输出 16 token，稳态 19.0 tok/s，TTFT 120.08 ms，TPOT 52.75 ms；捕获 1，回放 15，回退 0。
+- **C：TP=2 + Qwen3-8B-DFlash + 投机 NPUGraph 冒烟**（同配置，k=15，输出 32 token）。稳态 82.4 tok/s，输出吞吐 59.66 tok/s，TTFT 120.29 ms，TPOT 12.13 ms，E=5.333，接受率 28.9%；捕获 1，回放 6，eager/sampling 回退 0。两次均退出码 0。样本数及输出长度不同，不能视作严格速度对照。
+- 独立双进程 HCCL AllReduce 和 NPUGraph 回放数值检查通过；FlashEngine TP worker 使用独立进程和 socket 命令通道，KV 块数跨 rank 对齐，词表 logits 跨 rank 汇聚。
+- **未验收**：TP=4、长上下文、多并发、TP=1 改动后回归、普通与投机输出逐 token 对照、HTTP 服务。TP+DFlash 当前须显式设置 FLASHENGINE_EXPERIMENTAL_TP_SPEC=1，限 dense Qwen3、FP16、贪心、完整草稿词表、无 prefix cache/约束/LoRA/draft ring；EAGLE3、DSpark、MoE、量化等 TP>1 未开放。此增量不是生产验收。
+
+复现命令（容器中进入项目根目录）：
+
+```bash
+python -m flashengine benchmark --config configs/default.json --model /home/631_test/Qwen3-8B --tp 2 --device-ids 0,1 --max-model-len 2048 --gpu-mem-util 0.55 --num-prompts 1 --max-tokens 16 --warmup 0 --temperature 0 --no-think --no-prefix-cache
+
+FLASHENGINE_EXPERIMENTAL_TP_SPEC=1 python -m flashengine benchmark --config configs/default.json --model /home/631_test/Qwen3-8B --tp 2 --device-ids 0,1 --max-model-len 2048 --gpu-mem-util 0.55 --spec-model /home/631_test/Qwen3-8B-DFlash --num-prompts 1 --max-tokens 32 --warmup 0 --temperature 0 --no-think --no-prefix-cache
+```
+
+### 2026-12-07 四卡 TP 联合验收补充
+
+环境：4 张 Ascend 310P3，vllm 容器，Qwen3-8B FP16，最大上下文 8192，batch_tokens=1024，显存利用率 0.65，贪心，thinking-off，prefix-off。测试脚本 scratch/tp_validation.py；原始 Token ID、文本与图统计见 bench_results/tp_validation_20261207/。短请求每条生成 32 Token；长边界请求输入 8176、输出 16 Token。以下 TPS 为端到端聚合输出吞吐量，非稳态解码速度。
+
+| Batch Size | TP=1 普通图 TPS | TP=4 普通图 TPS | TP=4 DFlash k=7 TPS（max_seqs=4） |
+|---|---:|---:|---:|
+| 1 | 10.37 | 31.22 | 99.74 |
+| 2 | 19.89 | 56.89 | 98.89 |
+| 4 | 39.36 | 108.87 | 158.30 |
+| 8 | 76.68 | 202.77 | 未通过图捕获 |
+
+- TP=1 与 TP=4 普通图：图桶 1/2/4/8 全部捕获，所有测试零回退；16 条请求、496 个输出 Token 逐位置一致，退出码均为 0。长边界耗时分别为 10.497 s / 3.528 s。
+- TP=4 + DFlash：max_seqs=1、2、4 分别成功，退出码均为 0。max_seqs=4 时三个图桶全捕获，短样本 7 条、224 个输出 Token 与 TP=4 普通图逐位一致；每个测试零 eager/sampling 回退。max_seqs=1 时短请求 TPS=103.90，普通图 TPS=31.22；长边界 3.855 s、16/16 Token 一致，因验证窗口限制有 7 轮普通解码。
+- max_seqs=8 的 DFlash 整轮图捕获失败，CANN 报 event resources insufficient / capture_end 507903；四个 rank 均受影响，进程退出码 1。当前建议 max_seqs<=4（仅 k=7、上述硬件和模型下验证），未修改源码强制限制；不要将 8 并发投机图标记为支持。
+- 测试结束四张 NPU 均 OK、无计算进程。HTTP API、长时间稳定性、TP=1 投机回归、TP=2 同口径全面精度、其他投机方法仍待验证。上述为实验性功能验证，不是生产验收。
+
+复现（保留容器原有 PYTHONPATH，不覆盖 CANN 环境）：
+
+```bash
+python -m scratch.tp_validation --tp 1 --long
+python -m scratch.tp_validation --tp 4 --long
+FLASHENGINE_EXPERIMENTAL_TP_SPEC=1 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=120 python -m scratch.tp_validation --tp 4 --spec --max-seqs 4 --k 7
+```
+
+### 2026-12-07 TP=4 长上下文性能基准
+
+Qwen3-8B FP16、4 张 Ascend 310P3、TP=4、单并发、上下文上限 8192、chunked prefill 1024、block 128、显存利用率 0.65、贪心、thinking-off、prefix-off。固定合成英文 chat prompt，每档预热 1 次、测量 2 次，输出固定 128 Token，普通图及 DFlash k=7 分别独立启动。以下为中位数，非真实业务语料。
+
+| 输入 Token | 普通 TTFT ms | 投机 TTFT ms | 普通解码 TPS | 投机解码 TPS | 解码加速 | 普通端到端 TPS | 投机端到端 TPS | E |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 108.12 | 117.34 | 36.25 | 65.04 | 1.79x | 35.44 | 61.84 | 2.481 |
+| 2000 | 627.43 | 643.69 | 35.46 | 96.10 | 2.71x | 30.41 | 65.13 | 3.794 |
+| 4000 | 1316.22 | 1351.63 | 34.44 | 75.30 | 2.19x | 25.58 | 42.13 | 3.095 |
+| 6000 | 2121.08 | 2175.32 | 33.48 | 54.50 | 1.63x | 21.64 | 28.41 | 2.286 |
+| 8000 | 3041.36 | 3113.25 | 32.71 | 48.40 | 1.48x | 18.48 | 22.31 | 2.082 |
+
+20 次正式测量均输出 128 Token，图回放率 100%，无抢占及回退；两个进程均退出 0。E 使用引擎提交统计，最后一轮可能包含被输出长度截断的 token。此次 benchmark 不导出生成 Token ID，不能代替前面的逐 Token 对照。当前 TP 解耦不完整：HCCL worker 及投机能力门禁仍直接嵌入引擎、后端和模型代码，支持矩阵未声明 TP 维度。本轮未重构源码。运行脚本 scratch/tp_long_context.py，原始 JSONL、日志及 summary.json 位于 bench_results/tp_long_context_20261207/。脚本拒绝覆盖原始 JSONL，复测须使用新的结果目录。
+
 ## 2. 投机解码
 
 | 方法 | CUDA | CoreX | 310P |
@@ -195,3 +248,39 @@ EAGLE3 k=3；DFlash/DSpark 在 CUDA 上只是跑通，没有与 vLLM 的正式�
 `check_python_memory`、`probe_dflash_perf`、`export_bundle`、`export_oracle`、
 `sync_cpp_contracts`、`check_native_replay`、`check_native_server`。这些命令**不可执行**，
 对应专题文档已标注「历史入口」。
+
+
+### 2026-12-07 TP4 HTTP 与长上下文逐 Token 复验
+
+# TP4 DFlash HTTP and long-context verification (2026-12-07)
+
+Active main tree only; refactor candidate is not merged. Qwen3-8B FP16 on 4 x Ascend 310P3, TP4, BS1, DFlash k7, context cap 8192, input 200/2000/4000/6000/8000, output 128, chunk 1024, block 128, memory utilization 0.65, prefix cache disabled, greedy, NPUGraph. HTTP loopback /v1/completions with exact token IDs, SSE and usage; 1 warmup and 2 measured per length/mode; both services exited 0. Chat endpoint smoke passed. Previous official benchmark raw results independently re-read; additional direct engine token audit is 1 warmup and 1 measured per length/mode. No inference source changes.
+
+| Input | HTTP base TTFT ms | HTTP spec TTFT ms | HTTP base TPS | HTTP spec TPS | Matching token positions | First differing output token (1-based) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 109.95 | 119.80 | 35.97 | 65.76 | 128/128 | none |
+| 2000 | 627.59 | 644.86 | 35.14 | 96.85 | 128/128 | none |
+| 4000 | 1318.71 | 1350.04 | 34.28 | 75.66 | 103/128 | 97 |
+| 6000 | 2124.32 | 2171.12 | 33.31 | 54.82 | 59/128 | 60 |
+| 8000 | 3044.50 | 3109.47 | 32.61 | 48.72 | 66/128 | 65 |
+
+
+HTTP runtime snapshot: ordinary graph captures=1, replay=1905, fallback=0; speculative graph captures=1, replay=735, eager/sampling/context fallback=0. Includes warmups, excludes chat smoke. Long-context text hashes differ at 4k, 6k, 8k; direct token audit confirms divergence, so this is not solely HTTP streaming. Cause not established; verify target multiquery SplitFuse vs single-token PA, KV metadata/position and greedy decisions using identical prefixes, including eager controls. Matching-position counts are not accuracy scores. Do not certify long-context DFlash correctness or production readiness. BS8 speculative graph event resource limit unresolved. TP2 full long-context HTTP matrix, other backends/models and candidate regression not performed. HTTP loopback does not prove external network accessibility or concurrency performance.
+
+
+# TP integration and long-context verification 2026-12-07
+
+Merged 22 selected files after regression in isolated integration worktree, excluding 6 candidate model/LoRA source files. Backup and original/new hashes in merge_manifest.json. 15 CPU contract/math tests passed. 109 Python files parsed before final gate/test addition; modified files parsed at merge. Ascend 310P TP auto verify now PA, explicit splitfuse/splitkv remain diagnostic overrides. PA Graph 640/640 exact vs original TP4 ordinary across 200/2k/4k/6k/8k; SplitFuse eager reproduced identical divergence positions as graph. Not proof of universal bitwise equality or isolated vendor kernel bug. PA decode TPS 65.30/91.49/73.48/42.81/37.47. Prefix warm hits 1/15/31/46/62, regular and PA speculative warm outputs identical to each other, but cold/warm mismatch at 200/4k/6k. Experimental prefix gate FLASHENGINE_EXPERIMENTAL_TP_PREFIX=1 required for paged speculative TP. Cross-rank draft KV publish and inference mode fixed; retry completed. Strict cache equivalence NOT certified. Keep prefix cache off for strict tests. TP1/2 base and TP2/4 spec no-cache 200/2k 32-token smoke passed, matched original TP4 reference, graph replay. Merged main TP4 spec smoke also passed. No new CUDA/CoreX, Qwen3-14B, MoE, Qwen3.5, LoRA, DSpark/EAGLE3, multi-concurrency or HTTP post-merge acceptance. BS8 speculative full-graph not certified. All tests generic synthetic input.
+
+
+# Canonical prefix and single BS8 speculative graph (2026-12-07)
+
+Seven validated files merged from scratch/prefix_bs8_candidate_20261207. 17 CPU tests passed. Optional FLASHENGINE_CANONICAL_PREFIX=1 uses single-sequence, block-aligned prefill and only publishes canonical prompt KV. Requires chunked prefill, at least one block token budget, unquantized dense Qwen3, no LoRA or constraints, optionally paged DFlash. With TP spec cache retain FLASHENGINE_EXPERIMENTAL_TP_SPEC=1 and FLASHENGINE_EXPERIMENTAL_TP_PREFIX=1. Default off to preserve old prefill performance and numerical behavior. Does not guarantee global batch invariance or old 1024-token chunk equivalence. 128-token pages in tests.
+
+Before/after rank0 audit: 200 and 4000 input, last prefill token sampled Q/K/V, attention, layer hidden (36 layers), and logits; first cache page K/V for 36 layers. Before: max logit errors 0.061523/0.070313, first-page fill-to-hit unchanged, 4000 cold vs hit 70/72 K/V tensors differ. After: all 181 sampled tensors and 72 page tensors per case exactly equal, output 128/128. Not all ranks/pages/tokens instrumented.
+
+Canonical TP4 Qwen3-8B ordinary and DFlash PA, 200/2k/4k/6k/8k, 128 output, cold/fill/warm plus shared prefix all exactly equal within each mode and ordinary-vs-spec warm. Cold TTFT higher; 8k spec 5964.79 ms cold and 112.89 ms warm. 14B ordinary TP4 200/2k/4k/8k 128 output all equal. 8B spec eviction 32 physical pages (31 usable), lease TTL=0, 12 pressure requests, original prefix evicted/revisited 0 hits and exact; 8 concurrency cold/warm 256/256 and 95.80/175.68 aggregate TPS. Does not certify preemption/lease scenarios or TP1/2, other backends/models.
+
+Optional FLASHENGINE_SPEC_GRAPH_SINGLE_BUCKET=8 captures only BS8 full speculative graph; all smaller batches reuse padded graph. TP4 k7 PA, 1/2/4/8 batches 480/480 exact vs historical ordinary baseline; BS8 267.69 aggregate TPS, no eager, 14 replays. Not simultaneous multi-bucket capture or larger k. Default capture plan unchanged.
+
+Candidate loopback HTTP TP4 DFlash k7 canonical prefix single BS8: serial 200/4k/8k cold/warm text hashes equal, 8 concurrent shared-prefix pairs all text hashes equal, valid SSE usage, chat non-stream OK, 56 spec graph replays/no eager before chat; exit 0. HTTP text equality is not raw token ID comparison. HTTP workload generic synthetic text, 32 output. No source changes to stable, no dependency upgrades, no external network acceptance. 

@@ -292,9 +292,11 @@ class Config:
         if self.draft_window_size and not self.spec_model:
             raise ValueError("draft_window_size requires a block draft model")
         if self.spec_model:
-            if self.tensor_parallel_size != 1:
+            if self.tensor_parallel_size != 1 and not (
+                    self.backend_impl.parallel_policy.experimental_spec
+                    and os.getenv("FLASHENGINE_EXPERIMENTAL_TP_SPEC") == "1"):
                 raise NotImplementedError(
-                    "Speculative decoding currently requires tensor_parallel_size=1."
+                    "Experimental Ascend TP+DFlash requires FLASHENGINE_EXPERIMENTAL_TP_SPEC=1."
                 )
             if not os.path.isdir(self.spec_model):
                 raise ValueError(f"Draft model must be a local directory: {self.spec_model}")
@@ -369,6 +371,8 @@ class Config:
         )
         self.backend_impl.normalize_config(self)
         self.backend_impl.validate_config(self)
+        from flashengine.parallel.prefix import canonical_prefix_enabled
+        canonical_prefix_enabled(self)
 
     def _resolve_quantization(self) -> None:
         """识别量化检查点格式（Ascend msmodelslim / AMD Quark），设置 quant_method。

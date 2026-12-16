@@ -8,6 +8,7 @@ from torch import nn
 
 from flashengine.backends import get_backend
 from flashengine.layers.layernorm import RMSNorm
+from flashengine.layers.embed_head import VocabParallelEmbedding, gather_vocab_logits
 from flashengine.layers.linear import ReplicatedLinear, QKVParallelLinear, RowParallelLinear
 from flashengine.layers.rotary_embedding import get_rope
 from flashengine.models.qwen3 import PACKED_MODULES_MAPPING, Qwen3MLP
@@ -200,6 +201,8 @@ class DFlashDraftModel(nn.Module):
         self.sample_from_anchor = False
         self.embed_tokens = target_embed_tokens
         self.lm_head_weight = target_lm_head_weight
+        self.tp_size = dist.get_world_size()
+        self.tp_rank = dist.get_rank()
         # 缩减词表（speculators 格式）：draft 词表小于目标词表，d2t 为增量映射表
         # （target_id = draft_id + d2t[draft_id]，与 EAGLE3 同口径）；全词表时
         # 增量恒为 0，映射退化为恒等。
@@ -364,9 +367,10 @@ class DFlashDraftModel(nn.Module):
         hidden, _ = self.norm(hidden, residual)
         h = hidden.view(n, rows, -1)
         h = (h if sample_from_anchor else h[:, 1:]).reshape(-1, h.size(-1))
-        return self.backend.linear(
+        logits = self.backend.linear(
             h, getattr(self, "lm_head_weight_nz", self.lm_head_weight)
-        )                                               # [n*k, vocab]
+        )
+        return gather_vocab_logits(logits) if self.tp_size > 1 else logits
 
 
 def load_dflash_draft(model: DFlashDraftModel, path: str) -> None:
@@ -394,6 +398,20 @@ def load_dflash_draft(model: DFlashDraftModel, path: str) -> None:
         if bare in ("d2t", "t2d"):
             buf = getattr(model, bare)
             buf.data.copy_(tensor.to(buf.device))
+            continue
+        if model.tp_size > 1 and bare == "embed_tokens.weight":
+            if tensor.shape[0] != model.draft_vocab_size:
+                raise ValueError("TP DFlash embedding vocabulary mismatch")
+            emb = VocabParallelEmbedding(tensor.shape[0], tensor.shape[1])
+            emb.weight_loader(emb.weight, tensor)
+            model.embed_tokens = emb
+            continue
+        if model.tp_size > 1 and bare == "lm_head.weight":
+            if tensor.shape[0] != model.draft_vocab_size:
+                raise ValueError("TP DFlash LM-head vocabulary mismatch")
+            shard = tensor.chunk(model.tp_size, dim=0)[model.tp_rank]
+            model.lm_head_weight = nn.Parameter(shard.to(
+                device=model.fc.weight.device, dtype=model.fc.weight.dtype).contiguous())
             continue
         if name == "embed_tokens.weight":
             if model.embed_tokens.weight.shape != tensor.shape:

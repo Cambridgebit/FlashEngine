@@ -43,6 +43,8 @@ def add_engine_arguments(parser, *, server=False):
     parser.add_argument("--banned-words", type=parse_banned_words, metavar="JSON")
     parser.add_argument("--constraint-ignore-spaces", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--tensor-parallel-size", "--tp", type=int, default=1)
+    parser.add_argument("--device-ids", type=lambda s: tuple(int(x) for x in s.split(",")), default=())
     for flag, default in (("memory-budget-mib", 0), ("device-reserve-mib", 0),
                           ("memory-workspace-mib", 0), ("graph-reserve-mib", 256)):
         parser.add_argument("--" + flag, type=int, default=default)
@@ -50,7 +52,7 @@ def add_engine_arguments(parser, *, server=False):
 
 def engine_kwargs(args):
     kwargs = dict(
-        enforce_eager=args.eager, tensor_parallel_size=1, backend=args.backend,
+        enforce_eager=args.eager, tensor_parallel_size=args.tensor_parallel_size, backend=args.backend,
         max_model_len=args.max_model_len, max_num_seqs=args.max_num_seqs,
         max_num_batched_tokens=args.max_num_batched_tokens,
         enable_chunked_prefill=not args.disable_chunked_prefill,
@@ -62,7 +64,7 @@ def engine_kwargs(args):
         spec_model=args.spec_model, spec_num_tokens=args.spec_num_tokens,
         enable_constraints=args.enable_constraints,
         constraint_ignore_spaces=args.constraint_ignore_spaces,
-        device_ids=(args.device,), memory_budget_bytes=args.memory_budget_mib * 2**20,
+        device_ids=args.device_ids or tuple(range(args.device, args.device + args.tensor_parallel_size)), memory_budget_bytes=args.memory_budget_mib * 2**20,
         device_memory_reserve_bytes=args.device_reserve_mib * 2**20,
         memory_workspace_bytes=args.memory_workspace_mib * 2**20,
         graph_memory_reserve_bytes=args.graph_reserve_mib * 2**20)
@@ -112,6 +114,7 @@ def parse_args(parser, argv=None):
         defaults.update({dest: not data[key] for key, dest in inverted.items()})
         defaults["model"] = cfg.model
         defaults["device"] = cfg.device_ids[0] if cfg.device_ids else 0
+        defaults["device_ids"] = tuple(cfg.device_ids)
         defaults["dtype"] = None if cfg.precision == "auto" else cfg.precision
         defaults["kv_blocks"] = None if cfg.num_kvcache_blocks < 0 else cfg.num_kvcache_blocks
         for key, dest in (

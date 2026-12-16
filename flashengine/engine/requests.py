@@ -45,6 +45,9 @@ class EngineRequests:
                 or not math.isfinite(sp.top_p) or not 0 < sp.top_p <= 1
                 or isinstance(sp.top_k, bool) or not isinstance(sp.top_k, int) or sp.top_k < 0):
             raise ValueError("采样参数或 max_tokens 无效")
+        if (self.config.tensor_parallel_size > 1 and self.config.spec_model
+                and sp.temperature > 1e-10):
+            raise ValueError("Experimental TP+DFlash requires greedy temperature=0")
         if len(prompt) + sp.max_tokens > self.config.max_model_len:
             raise ValueError("prompt + max_tokens 超过 max_model_len；请显式调整请求")
         capacity = len(self.scheduler.block_manager.blocks) * self.config.kvcache_block_size

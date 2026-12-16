@@ -43,6 +43,7 @@ class BackendBase(ABC):
 
     name = "base"
     dist_name = "nccl"
+    from flashengine.parallel.policy import DEFAULT_PARALLEL_POLICY as parallel_policy
     supports_spec_graph = False
     supports_spec = True
     supports_prefix_cache_attn = True
@@ -411,7 +412,5 @@ class BackendBase(ABC):
         return 1
 
     def all_reduce(self, tensor):
-        import torch.distributed as dist
-
-        dist.all_reduce(tensor)
-        return tensor
+        from flashengine.parallel.collectives import all_reduce
+        return all_reduce(tensor)

@@ -1,10 +1,16 @@
 import torch
 from torch import nn
 import torch.nn.functional as F
-import torch.distributed as dist
+from flashengine.parallel.context import rank, world_size
 
 from flashengine.backends import get_backend
 from flashengine.utils.context import get_context
+
+
+def gather_vocab_logits(logits):
+    """Gather complete vocabulary in rank order on every TP rank."""
+    from flashengine.parallel.collectives import gather_vocab
+    return gather_vocab(logits, all_ranks=True)
 
 
 class VocabParallelEmbedding(nn.Module):
@@ -16,8 +22,8 @@ class VocabParallelEmbedding(nn.Module):
     ):
         super().__init__()
         self.backend = get_backend()
-        self.tp_rank = dist.get_rank()
-        self.tp_size = dist.get_world_size()
+        self.tp_rank = rank()
+        self.tp_size = world_size()
         assert num_embeddings % self.tp_size == 0
         self.num_embeddings = num_embeddings
         self.num_embeddings_per_partition = self.num_embeddings // self.tp_size
@@ -62,7 +68,6 @@ class ParallelLMHead(VocabParallelEmbedding):
             x = x[last_indices].contiguous()
         logits = self.backend.linear(x, getattr(self, "weight_nz", self.weight))
         if self.tp_size > 1:
-            all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None
-            dist.gather(logits, all_logits, 0)
-            logits = torch.cat(all_logits, -1) if self.tp_rank == 0 else None
+            from flashengine.parallel.collectives import gather_vocab
+            logits = gather_vocab(logits, self.backend.parallel_policy.logits_on_all_ranks)
         return logits

@@ -18,6 +18,8 @@ class Scheduler:
         if not self.eos_ids and self.eos is not None and self.eos >= 0:
             self.eos_ids = frozenset({self.eos})
         self.block_size = config.kvcache_block_size
+        from flashengine.parallel.prefix import canonical_prefix_enabled
+        self.canonical_prefix = canonical_prefix_enabled(config)
         # 越过 max_model_len 继续写 KV / 取 token 会让注意力读到从未写入的槽位，
         self.max_model_len = config.max_model_len
         self.on_preempt = None
@@ -142,6 +144,10 @@ class Scheduler:
                 num_cached_blocks = 0
                 remaining_tokens = seq.num_tokens - seq.num_cached_tokens
 
+            if self.canonical_prefix:
+                from flashengine.parallel.prefix import canonical_query_tokens
+                start = seq.num_cached_tokens if was_partial else num_cached_blocks * self.block_size
+                remaining_budget = canonical_query_tokens(start, remaining_tokens, remaining_budget, self.block_size)
             will_be_partial = remaining_tokens > remaining_budget
             if will_be_partial:
                 if not self.enable_chunked_prefill:
@@ -176,6 +182,8 @@ class Scheduler:
                 if not was_partial:
                     partial_prefills += 1
                 break
+            if self.canonical_prefix:
+                break  # isolate prefill GEMM and attention query shape
 
         if scheduled:
             self.stats["steps"] += 1
@@ -314,7 +322,7 @@ class Scheduler:
             # The final emitted token is not yet computed. Publish only the
             # verified input rows, never rejected proposals or the bonus.
             end = len(seq) - 1
-            if end > start:
+            if end > start and not self.canonical_prefix:
                 if cache_commit is None or cache_commit(seq, start, end) is not False:
                     self.block_manager.hash_blocks(seq, start=start, end=end)
             seq.num_cached_tokens = end
@@ -329,7 +337,13 @@ class Scheduler:
         self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool
     ):
         for seq, token_id in zip(seqs, token_ids):
-            self.block_manager.hash_blocks(seq)
+            if not self.canonical_prefix:
+                self.block_manager.hash_blocks(seq)
+            elif is_prefill:
+                # Only canonical prompt rows may seed reusable pages. Decode
+                # and preemption-generated suffixes are not cache publishers.
+                self.block_manager.hash_blocks(seq, end=min(seq.num_prompt_tokens,
+                    seq.num_cached_tokens + seq.num_scheduled_tokens))
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:

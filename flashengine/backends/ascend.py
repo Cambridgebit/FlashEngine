@@ -207,6 +207,7 @@ class Ascend310PBackend(BackendBase):
 
     name = "ascend310p"
     dist_name = "hccl"
+    from flashengine.parallel.policy import ASCEND_PARALLEL_POLICY as parallel_policy
     supports_spec = True
     supports_spec_graph = True
     supports_prefix_cache_attn = False
@@ -279,12 +280,9 @@ class Ascend310PBackend(BackendBase):
             1, min(int(config.max_num_batched_tokens), int(config.max_model_len)))
 
     def validate_config(self, config) -> None:
-        if config.tensor_parallel_size != 1:
-            raise NotImplementedError(
-                "Ascend 310P tensor parallelism is not implemented; use "
-                "tensor_parallel_size=1."
-            )
         model = config.model_config
+        from flashengine.parallel.sharding import validate_registered_tp
+        validate_registered_tp(config, self.parallel_policy)
         head_dim = getattr(model, "head_dim", None)
         if head_dim is None:
             head_dim = model.hidden_size // model.num_attention_heads
@@ -1277,7 +1275,11 @@ class Ascend310PBackend(BackendBase):
         if splitkv and getattr(config, "spec_model", None) and not block:
             raise ValueError("310P Split-KV currently requires DFlash/DSpark")
         splitkv = splitkv and block
-        multi = block and self.supports_spec_multiquery_verify
+        # Auto selects the validated PA verification path for Ascend TP.
+        # Explicit SplitFuse/SplitKV remain available for numerical diagnostics.
+        tp_auto_pa = (config.tensor_parallel_size > 1 and
+                      getattr(self, "spec_verify_attention", "auto") == "auto")
+        multi = block and self.supports_spec_multiquery_verify and not tp_auto_pa
         pages = (ascend_graph_page_budget(
             config.max_model_len, config.kvcache_block_size, legacy=not multi,
             override=os.getenv("FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT"))

@@ -217,3 +217,5 @@ cython_debug/
 /.dsh-ssh/
 board.sh
 /.tmp/
+/bench_results/
+.gitignore
