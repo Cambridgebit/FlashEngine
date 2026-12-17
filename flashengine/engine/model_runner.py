@@ -2026,6 +2026,7 @@ class ModelRunner:
         self.commit_spec_prefix(seq, start, end)
         self.backend.synchronize()
 
+    @torch.inference_mode()
     def commit_spec_prefix(self, seq, start, end):
         if not self.config.enable_prefix_cache or seq.skip_prefix_cache:
             return
