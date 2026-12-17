@@ -396,9 +396,17 @@ class Config:
                 desc = json.load(f)
             self.quant_scheme = {k: v for k, v in desc.items() if isinstance(v, str)}
             self.quant_method = "w8a8"
+            if any(key.endswith(".weight") and scheme == "W8A8SC"
+                   for key, scheme in self.quant_scheme.items()):
+                if (self.backend_impl.name != "ascend310p" or self.target_adapter.name != "qwen3"
+                        or self.tensor_parallel_size != 1):
+                    raise NotImplementedError("W8A8SC requires a Qwen3 dense target on Ascend310P TP=1")
             self.hf_config.quant_scheme = self.quant_scheme
             if self.model_config is not None:
                 self.model_config.quant_scheme = self.quant_scheme
+                if any(key.endswith(".weight") and scheme == "W8A8SC"
+                       for key, scheme in self.quant_scheme.items()):
+                    self.model_config._flashengine_w8a8sc_target = True
             return
         quant_config = getattr(self.hf_config, "quantization_config", None)
         if isinstance(quant_config, dict) and quant_config.get("quant_method") == "quark":

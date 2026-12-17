@@ -95,7 +95,10 @@ class TargetModelAdapter:
         # 加载期反量化会把 int8 展开成 2 倍字节，文件头总量对不上，故不传总量。
         total_bytes = None if dequant else safetensors_total_bytes(model_path)
         weights = iter_with_progress(weights, "Target model loading", total_bytes)
-        if hasattr(model, "load_weights"):
+        if getattr(model, "w8a8sc_target", False):
+            from flashengine.layers.w8a8sc import load_sharded_target
+            load_sharded_target(model, weights)
+        elif hasattr(model, "load_weights"):
             model.load_weights(weights)
         else:
             load_model(model, model_path, weights=weights)

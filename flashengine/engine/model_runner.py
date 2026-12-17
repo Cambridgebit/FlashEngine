@@ -177,6 +177,12 @@ class ModelRunner:
         self.rank = rank
         self.event = event
         self.backend = config.backend_impl
+        self.require_native_decode_graph = os.getenv("FLASHENGINE_REQUIRE_DECODE_GRAPH") == "1"
+        if self.require_native_decode_graph and (
+            self.backend.name != "ascend310p" or config.spec_model
+            or config.enforce_eager or config.tensor_parallel_size != 1
+        ):
+            raise ValueError("Strict decode graph requires Ascend310P TP1, no speculative model and no eager mode")
         self.dflash_paged = config.use_paged_draft
         from flashengine.speculative.draft_ring import DraftRing
         window = getattr(config, "draft_window_size", 0)
@@ -599,6 +605,8 @@ class ModelRunner:
                              else self.backend.spec_graph_try_default)):
                     self.graph_capture_attempted = True
                     self.spec_runtime.capture_graph()
+        if self.require_native_decode_graph and not self._graph_runner_available():
+            raise RuntimeError("Ordinary Ascend310P decode graph did not capture")
         self.startup_stats["graph_capture_s"] = time.perf_counter() - graph_t0
         self.backend.synchronize()
         self._record_memory("graphs")
@@ -1473,6 +1481,8 @@ class ModelRunner:
                 reset_context()
                 clear_active_mask()
                 return token_ids
+        if not is_prefill and self.require_native_decode_graph:
+            raise RuntimeError("Ordinary Ascend310P decode graph unavailable for this batch; eager fallback disabled")
         audio_embeds = audio_slots = None
         if is_prefill:
             input_ids, positions = self.prepare_prefill(seqs)
@@ -2577,6 +2587,11 @@ class ModelRunner:
         self._capturing_spec_graph = True
         try:
             prepare()
+            if self._verify_policy.kernel == "legacy_grouped":
+                if self.lora is not None or self.path_constraints_enabled:
+                    raise ValueError("legacy_grouped does not support LoRA or path constraints")
+                self.backend.prepare_legacy_grouped_verify(
+                    self._df_target_graph_pages, self.block_size, self._graph_pad_block(), self.device)
             self._push_spec_meta()
             # Target graph coverage is independent of draft ring capacity.
             capture_full = self._df_capture_full
@@ -2888,6 +2903,11 @@ class ModelRunner:
         if constrained:
             key = (bucket, selected) if selected else bucket
             return self._replay_path_graph(seqs, bucket, key)
+        if self._verify_policy.kernel == "legacy_grouped":
+            if bucket != 1 or len(seqs) != 1 or not self._spec_batch_greedy:
+                raise ValueError("legacy_grouped requires one greedy sequence")
+            self.backend.prepare_legacy_grouped_verify(
+                self._df_target_graph_pages, self.block_size, self._graph_pad_block(), self.device, seqs[0])
         graph = self._replay_spec_graph(bucket)
         host_start = time.perf_counter() if profile else 0.
         out = self._readback_spec_commit(seqs)

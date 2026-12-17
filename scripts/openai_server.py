@@ -705,7 +705,19 @@ def _engine_loop():
                 except Exception as exc:    # 引擎异常：让所有存活请求报错退出
                     # 记录致命异常：/ready 与 /healthy 据此返回 503，托管脚本不会
                     # 把「HTTP 端口还在、引擎已死」的服务当成就绪。
+                    first_failure = _engine_failure is None
                     _engine_failure = str(exc)
+                    try:
+                        tb = exc.__traceback__
+                        frames = []
+                        while tb is not None:
+                            frames.append((tb.tb_frame.f_code.co_name[:80], tb.tb_lineno))
+                            tb = tb.tb_next
+                        print("[FE_ENGINE_DIAG]", {"t": time.time(), "first": first_failure,
+                              "error_type": type(exc).__name__[:80], "frames": frames[-7:],
+                              "active": len(_active)}, file=sys.stderr, flush=True)
+                    except (OSError, ValueError):
+                        pass
                     with _gen_lock:
                         _metrics_total["request_errors"] += len(_active)
                     for st in list(_active.values()):
@@ -2276,6 +2288,9 @@ def main(argv=None):
     if args.kv_blocks is not None:
         kwargs["num_kvcache_blocks"] = args.kv_blocks
     engine = LLM(**kwargs)
+    if os.environ.get("FE_DIAG_REQUIRE_PREFIX_CACHE") == "1":
+        assert engine.config.enable_prefix_cache and engine.scheduler.block_manager.enable_prefix_cache, "prefix cache not active"
+        print("[FE_ENGINE_DIAG] prefix_cache_active=True", flush=True)
     _tokenizer = engine.tokenizer
     _eos = engine.scheduler.eos
     _max_model_len = engine.config.max_model_len

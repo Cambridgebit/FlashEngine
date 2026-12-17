@@ -34,6 +34,18 @@ def resolve_quant_scheme(config, prefix: str) -> str:
     return value
 
 
+def resolve_projection_scheme(config, *prefixes):
+    schemes = tuple(resolve_quant_scheme(config, p) for p in prefixes)
+    if getattr(config, "_flashengine_w8a8sc_target", False) and len(set(schemes)) != 1:
+        raise ValueError(f"Incompatible quantization within packed Qwen3 projection: {prefixes}")
+    return schemes[0] or None
+
+
+def compressed_linear(inputs, outputs, *, bias=False):
+    from flashengine.layers.w8a8sc import W8A8SCLinear
+    return W8A8SCLinear(inputs, outputs, bias=bias)
+
+
 class Qwen3Attention(nn.Module):
 
     def __init__(
@@ -72,22 +84,28 @@ class Qwen3Attention(nn.Module):
         o_cls = RowParallelLinear
         if qkv_quant_scheme or o_quant_scheme:
             from flashengine.layers.quant import quantized_class
-            if qkv_quant_scheme:
+            if qkv_quant_scheme and qkv_quant_scheme != "W8A8SC":
                 qkv_cls = quantized_class(QKVParallelLinear, qkv_quant_scheme)
-            if o_quant_scheme:
+            if o_quant_scheme and o_quant_scheme != "W8A8SC":
                 o_cls = quantized_class(RowParallelLinear, o_quant_scheme)
-        self.qkv_proj = qkv_cls(
+        self.qkv_proj = (compressed_linear(
+            qkv_input_size or hidden_size,
+            (self.total_num_heads + 2 * self.total_num_kv_heads) * self.head_dim,
+            bias=qkv_bias,
+        ) if qkv_quant_scheme == "W8A8SC" else qkv_cls(
             qkv_input_size or hidden_size,
             self.head_dim,
             self.total_num_heads,
             self.total_num_kv_heads,
             bias=qkv_bias,
-        )
-        self.o_proj = o_cls(
+        ))
+        self.o_proj = (compressed_linear(
+            self.total_num_heads * self.head_dim, hidden_size,
+        ) if o_quant_scheme == "W8A8SC" else o_cls(
             self.total_num_heads * self.head_dim,
             hidden_size,
             bias=False,
-        )
+        ))
         if isinstance(rope_scaling, dict):
             rope_theta = rope_scaling.get("rope_theta", rope_theta)
         self.rotary_emb = get_rope(
@@ -142,20 +160,24 @@ class Qwen3MLP(nn.Module):
         dn_cls = RowParallelLinear
         if gate_up_quant_scheme or down_quant_scheme:
             from flashengine.layers.quant import quantized_class
-            if gate_up_quant_scheme:
+            if gate_up_quant_scheme and gate_up_quant_scheme != "W8A8SC":
                 gu_cls = quantized_class(MergedColumnParallelLinear, gate_up_quant_scheme)
-            if down_quant_scheme:
+            if down_quant_scheme and down_quant_scheme != "W8A8SC":
                 dn_cls = quantized_class(RowParallelLinear, down_quant_scheme)
-        self.gate_up_proj = gu_cls(
+        self.gate_up_proj = (compressed_linear(
+            hidden_size, 2 * intermediate_size,
+        ) if gate_up_quant_scheme == "W8A8SC" else gu_cls(
             hidden_size,
             [intermediate_size] * 2,
             bias=False,
-        )
-        self.down_proj = dn_cls(
+        ))
+        self.down_proj = (compressed_linear(
+            intermediate_size, hidden_size,
+        ) if down_quant_scheme == "W8A8SC" else dn_cls(
             intermediate_size,
             hidden_size,
             bias=False,
-        )
+        ))
         assert hidden_act == "silu"
         self.act_fn = SiluAndMul()
 
@@ -188,8 +210,8 @@ class Qwen3DecoderLayer(nn.Module):
             head_dim=getattr(config, 'head_dim', None),
             rope_theta=getattr(config, "rope_theta", 1000000),
             rope_scaling=getattr(config, "rope_scaling", None),
-            qkv_quant_scheme=resolve_quant_scheme(
-                config, f"{prefix}.self_attn.q_proj") or None,
+            qkv_quant_scheme=resolve_projection_scheme(
+                config, *(f"{prefix}.self_attn.{name}_proj" for name in ("q", "k", "v"))),
             o_quant_scheme=resolve_quant_scheme(
                 config, f"{prefix}.self_attn.o_proj") or None,
         )
@@ -197,8 +219,8 @@ class Qwen3DecoderLayer(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
-            gate_up_quant_scheme=resolve_quant_scheme(
-                config, f"{prefix}.mlp.gate_proj") or None,
+            gate_up_quant_scheme=resolve_projection_scheme(
+                config, *(f"{prefix}.mlp.{name}_proj" for name in ("gate", "up"))),
             down_quant_scheme=resolve_quant_scheme(
                 config, f"{prefix}.mlp.down_proj") or None,
         )
@@ -260,6 +282,7 @@ class Qwen3ForCausalLM(nn.Module):
         config: Qwen3Config
     ) -> None:
         super().__init__()
+        self.w8a8sc_target = bool(getattr(config, "_flashengine_w8a8sc_target", False))
         self.model = Qwen3Model(config)
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         if config.tie_word_embeddings:

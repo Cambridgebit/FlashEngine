@@ -355,8 +355,8 @@ class Ascend310PBackend(BackendBase):
             self._splitfuse_v2 is not None or self._splitfuse_legacy is not None
         )
         verify_mode = os.getenv("FLASHENGINE_310P_VERIFY_ATTENTION", "auto").lower()
-        if verify_mode not in ("auto", "splitfuse", "pa", "splitkv"):
-            raise ValueError("FLASHENGINE_310P_VERIFY_ATTENTION must be auto/splitfuse/pa/splitkv")
+        if verify_mode not in ("auto", "splitfuse", "pa", "splitkv", "legacy_grouped"):
+            raise ValueError("FLASHENGINE_310P_VERIFY_ATTENTION must be auto/splitfuse/pa/splitkv/legacy_grouped")
         if verify_mode == "splitfuse" and self._splitfuse_v2 is None:
             raise RuntimeError("Multi-query verify requires SplitFuse v2")
         self.spec_verify_attention = verify_mode
@@ -1271,6 +1271,22 @@ class Ascend310PBackend(BackendBase):
     def verify_policy(self, config):
         from flashengine.speculative.graph_policy import ascend_graph_page_budget
         block = config.spec_is_block_draft
+        if self.spec_verify_attention == "legacy_grouped":
+            if (self._splitfuse_legacy is None or self._splitfuse_v2 is not None
+                    or self.name != "ascend310p" or config.tensor_parallel_size != 1
+                    or config.max_num_seqs != 1 or config.spec_method != "dflash"
+                    or config.spec_num_tokens != 15 or config.enforce_eager
+                    or getattr(config, "enable_path_constraints", False)
+                    or getattr(config, "enable_constraints", False)
+                    or getattr(config, "lora_paths", None)):
+                raise ValueError("legacy_grouped requires legacy-only 310P, TP1, single-sequence DFlash k=15, graph and no constraints/LoRA")
+            pages = ascend_graph_page_budget(
+                config.max_model_len, config.kvcache_block_size, legacy=True,
+                override=os.getenv("FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT"))
+            if pages * config.kvcache_block_size > 65536:
+                raise ValueError("legacy_grouped requires target span <= 65536 tokens")
+            return VerifyAttentionPolicy(kernel="legacy_grouped", per_query=False,
+                                         graph_pages=pages, pad_cumulative=True)
         splitkv = getattr(self, "spec_verify_attention", "auto") == "splitkv"
         if splitkv and getattr(config, "spec_model", None) and not block:
             raise ValueError("310P Split-KV currently requires DFlash/DSpark")
@@ -1292,6 +1308,12 @@ class Ascend310PBackend(BackendBase):
         )
 
     def verify_attention(self, q, k_cache, v_cache, context, scale):
+        if context.spec_verify_kernel == "legacy_grouped":
+            if not context.spec_verify_graph or q.shape[0] != 16:
+                raise RuntimeError("legacy_grouped requires true 16-row graph verification")
+            table, lengths, qlens, mask = self._legacy_grouped_verify_buffers
+            return self._splitfuse_attention(
+                q, k_cache, v_cache, table, lengths, qlens, scale, mask, False)
         if context.spec_verify_kernel == "splitkv":
             from .ascend310p.splitkv import attention
             return attention(q, k_cache, v_cache, context, scale)
@@ -1302,6 +1324,28 @@ class Ascend310PBackend(BackendBase):
         return self._run_paged_attention(
             q, k_cache, v_cache, context.block_tables,
             context.context_lens.contiguous(), scale)
+
+    def prepare_legacy_grouped_verify(self, pages, block_size, pad_block, device, seq=None):
+        from flashengine.speculative.draft_ring import legacy_window_mask_nz
+        total = 16 if seq is None else len(seq) + 15
+        used = (total + block_size - 1) // block_size
+        if not 0 < used <= pages or (seq is not None and len(seq.block_table) < used):
+            raise RuntimeError("legacy_grouped cannot represent the complete target KV history")
+        span = (pages * block_size + 1023) // 1024 * 1024
+        host = torch.full((1, pages), pad_block, dtype=torch.int32, device="cpu")
+        if seq is not None:
+            host[0, :used] = torch.tensor(seq.block_table[:used], dtype=torch.int32, device="cpu")
+        lengths = torch.tensor([total], dtype=torch.int32, device="cpu")
+        mask = self._cast_legacy_mask(legacy_window_mask_nz(lengths, 16, span, True, None), device)
+        buffers = getattr(self, "_legacy_grouped_verify_buffers", None)
+        if buffers is None:
+            qlens = torch.tensor([16], dtype=torch.int32, device="cpu")
+            self._legacy_grouped_verify_buffers = (host.to(device), lengths.to(device), qlens, mask)
+        else:
+            table, context_lens, _, nz = buffers
+            table.copy_(host)
+            context_lens.copy_(lengths)
+            nz.copy_(mask)
 
     def _spec_verify_splitfuse(self, q, k_cache, v_cache, context, scale):
         # Target Verify is causal and uses full history, never the draft ring.
