@@ -707,17 +707,20 @@ def _engine_loop():
                     # 把「HTTP 端口还在、引擎已死」的服务当成就绪。
                     first_failure = _engine_failure is None
                     _engine_failure = str(exc)
-                    try:
+                    if first_failure:
+                        # Keep diagnostics independent of exception text, which
+                        # can contain request data. Readiness latches on first fault.
                         tb = exc.__traceback__
-                        frames = []
-                        while tb is not None:
-                            frames.append((tb.tb_frame.f_code.co_name[:80], tb.tb_lineno))
+                        while tb is not None and tb.tb_next is not None:
                             tb = tb.tb_next
-                        print("[FE_ENGINE_DIAG]", {"t": time.time(), "first": first_failure,
-                              "error_type": type(exc).__name__[:80], "frames": frames[-7:],
-                              "active": len(_active)}, file=sys.stderr, flush=True)
-                    except (OSError, ValueError):
-                        pass
+                        location = (tb.tb_frame.f_code.co_name, tb.tb_lineno) if tb else ("?", 0)
+                        try:
+                            print("[FlashEngine] engine loop failure: "
+                                  f"kind={type(exc).__name__[:80]!r} "
+                                  f"function={location[0][:80]!r} line={location[1]} "
+                                  f"active={len(_active)}", file=sys.stderr, flush=True)
+                        except (OSError, ValueError):
+                            pass  # Reporting must not prevent existing abort handling.
                     with _gen_lock:
                         _metrics_total["request_errors"] += len(_active)
                     for st in list(_active.values()):
@@ -2209,6 +2212,9 @@ def _build_parser():
                         help="模型原生工具调用协议；auto = 按 chat template 探测（默认）")
     parser.add_argument("--no-path-constraints", action="store_true",
                         help="关闭约束解码（默认开启）：工具/JSON 请求退化为「不约束、只解析」")
+    parser.add_argument("--require-prefix-cache", action="store_true",
+                        help="Fail startup if prefix caching is disabled after backend negotiation; "
+                             "does not guarantee a hit for any particular request.")
     parser.add_argument("--max-tools", type=int, default=64,
                         help="单个请求的 tools 数量上限，默认 64")
     parser.add_argument("--asr-max-tokens", type=int, default=256,
@@ -2245,6 +2251,12 @@ def main(argv=None):
 
     if args.max_tools < 1:
         parser.error("--max-tools 必须为正整数")
+    # Older board launchers use this environment variable instead of the CLI flag.
+    legacy_require_prefix_cache = os.environ.get("FE_DIAG_REQUIRE_PREFIX_CACHE") == "1"
+    require_prefix_cache = args.require_prefix_cache or legacy_require_prefix_cache
+    if require_prefix_cache and args.no_prefix_cache:
+        parser.error("--require-prefix-cache / FE_DIAG_REQUIRE_PREFIX_CACHE=1 "
+                     "conflicts with --no-prefix-cache")
     enable_prefix_cache = not args.no_prefix_cache
     # 310P 算子选择开关必须在后端导入/初始化之前进环境变量。只有显式传参才写：
     # 未传时保留用户导出的 LITEQ_* （后端据此决定，默认 functional/npu）。
@@ -2288,8 +2300,16 @@ def main(argv=None):
     if args.kv_blocks is not None:
         kwargs["num_kvcache_blocks"] = args.kv_blocks
     engine = LLM(**kwargs)
-    if os.environ.get("FE_DIAG_REQUIRE_PREFIX_CACHE") == "1":
-        assert engine.config.enable_prefix_cache and engine.scheduler.block_manager.enable_prefix_cache, "prefix cache not active"
+    if require_prefix_cache and not (
+            engine.config.enable_prefix_cache and engine.scheduler.block_manager.enable_prefix_cache):
+        try:
+            engine.close()
+        finally:
+            engine = None
+            _close_raw_log()
+        parser.error("--require-prefix-cache: prefix caching disabled at runtime; "
+                     "check backend support (Ascend requires SplitFuse) and startup logs")
+    if legacy_require_prefix_cache:
         print("[FE_ENGINE_DIAG] prefix_cache_active=True", flush=True)
     _tokenizer = engine.tokenizer
     _eos = engine.scheduler.eos
