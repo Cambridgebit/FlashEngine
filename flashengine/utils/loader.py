@@ -1,6 +1,7 @@
 import json
 import os
 import struct
+import time
 from glob import glob
 import torch
 from torch import nn
@@ -36,11 +37,26 @@ def require_float_weight(tensor: torch.Tensor) -> None:
         )
 
 
+def get_cpu_tensor(handle, name: str):
+    """Read a safetensors tensor as a lazy CPU/mmap view.
+
+    ``safe_open(..., device="cpu")`` still constructs via torch factories that
+    follow ``torch.get_default_device()``. The engine sets default device to
+    NPU before building/loading the model, which made every full checkpoint
+    tensor H2D-copy on read (15 GiB per rank) before TP slicing. Temporarily
+    pin the default device to CPU for the metadata/mmap getter only.
+    """
+    if torch.get_default_device().type == "cpu":
+        return handle.get_tensor(name)
+    with torch.device("cpu"):
+        return handle.get_tensor(name)
+
+
 def iter_safetensors(path: str):
     for file in sorted(glob(os.path.join(path, "*.safetensors"))):
         with safe_open(file, "pt", "cpu") as f:
             for name in f.keys():
-                tensor = f.get_tensor(name)
+                tensor = get_cpu_tensor(f, name)
                 if _REQUIRE_FLOAT_WEIGHTS:
                     require_float_weight(tensor)
                 yield name, tensor
@@ -73,6 +89,34 @@ def safetensors_total_bytes(path: str, skip=None) -> int | None:
             begin, end = info["data_offsets"]
             total += end - begin
     return total
+
+
+class TimedWeights:
+    """Measure iterator-next time vs consumer time for --startup-profile."""
+
+    def __init__(self, iterator):
+        self._it = iter(iterator)
+        self._last = time.perf_counter()
+        self.next_s = 0.0
+        self.consume_s = 0.0
+        self.count = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        now = time.perf_counter()
+        self.consume_s += now - self._last
+        try:
+            item = next(self._it)
+        except StopIteration:
+            self.next_s += time.perf_counter() - now
+            self._last = time.perf_counter()
+            raise
+        self.next_s += time.perf_counter() - now
+        self.count += 1
+        self._last = time.perf_counter()
+        return item
 
 
 def iter_with_progress(weights, label: str, total_bytes: int | None = None):
@@ -142,25 +186,38 @@ def iter_safetensors_dequant(path: str, dtype: torch.dtype | None = None):
                     base = name[: -len(".weight")]
                     scale_name = base + ".weight_scale"
                     if scale_name in names:
-                        weight = f.get_tensor(name)
+                        weight = get_cpu_tensor(f, name)
                         if weight.dtype == torch.int8:
                             zero_point_name = base + ".weight_zero_point"
                             zero_point = (
-                                f.get_tensor(zero_point_name)
+                                get_cpu_tensor(f, zero_point_name)
                                 if zero_point_name in names
                                 else None
                             )
                             yield name, dequantize_int8_weight(
-                                weight, f.get_tensor(scale_name), zero_point, dtype
+                                weight, get_cpu_tensor(f, scale_name), zero_point, dtype
                             )
                             continue
-                yield name, f.get_tensor(name)
+                yield name, get_cpu_tensor(f, name)
 
 
 def load_model(model: nn.Module, path: str, weights=None):
     packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
     source = weights if weights is not None else iter_safetensors(path)
-    for weight_name, tensor in source:
+    profile = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
+    iterator = iter(source)
+    t_start = time.perf_counter()
+    next_s = loader_s = 0.0
+    n_tensors = n_bytes = 0
+    while True:
+        t0 = time.perf_counter() if profile else 0.0
+        try:
+            weight_name, tensor = next(iterator)
+        except StopIteration:
+            break
+        if profile:
+            t1 = time.perf_counter()
+            next_s += t1 - t0
         # 自定义 weights 源（iter_with_progress / 模型自带加载器）也过一遍守卫；
         # 默认关闭，故 W8A8 int8 与 Quark 反量化路径不受影响。
         if _REQUIRE_FLOAT_WEIGHTS:
@@ -177,3 +234,15 @@ def load_model(model: nn.Module, path: str, weights=None):
             param = model.get_parameter(weight_name)
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             weight_loader(param, tensor)
+        if profile:
+            loader_s += time.perf_counter() - t1
+            n_tensors += 1
+            n_bytes += tensor.numel() * tensor.element_size()
+    if profile:
+        print(
+            "[FlashEngine] load_model profile: "
+            f"tensors={n_tensors} GiB={n_bytes / 2**30:.2f} "
+            f"total={time.perf_counter() - t_start:.2f}s "
+            f"next={next_s:.2f}s loader={loader_s:.2f}s",
+            flush=True,
+        )

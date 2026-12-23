@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections import OrderedDict
 
 from flashengine.structured.bitmask import BitmaskApplier, pack_mask, unpack_mask
@@ -39,6 +40,7 @@ from flashengine.structured.vocab import VocabTable
 _VOCAB_TABLES: dict[tuple[int, int], VocabTable] = {}
 _GRAMMARS: "OrderedDict[tuple, Grammar]" = OrderedDict()
 _GRAMMAR_LIMIT = 16
+_CACHE_LOCK = threading.Lock()
 
 
 class PathConstraint:
@@ -49,8 +51,7 @@ class PathConstraint:
     ``grammar.rollback`` 的语义。
     """
 
-    __slots__ = ("grammar", "name", "description", "_initial", "_packed",
-                 "_packed_bytes", "_packed_limit")
+    __slots__ = ("grammar", "name", "description", "_initial")
 
     def __init__(self, grammar: Grammar, name: str, description: str = ""):
         self.grammar = grammar
@@ -58,9 +59,7 @@ class PathConstraint:
         self.description = description
         self._initial = grammar.initial()
         # int32 打包位图缓存：每状态约 vocab/32*4 字节（13 万词表约 16KB）。
-        self._packed = OrderedDict()
-        self._packed_bytes = 0
-        self._packed_limit = 32 << 20
+
 
     def initial_state(self):
         return self._initial
@@ -73,17 +72,7 @@ class PathConstraint:
 
     def bitmask(self, state):
         """vLLM 口径的打包位图（int32[ceil(vocab/32)]），按状态缓存。"""
-        cached = self._packed.get(state)
-        if cached is not None:
-            self._packed.move_to_end(state)
-            return cached
-        packed = pack_mask(self.grammar.mask(state))
-        self._packed[state] = packed
-        self._packed_bytes += packed.nbytes
-        while self._packed_bytes > self._packed_limit and self._packed:
-            _, old = self._packed.popitem(last=False)
-            self._packed_bytes -= old.nbytes
-        return packed
+        return self.grammar.packed_mask(state)
 
     def spec_states(self, state, draft_tokens):
         """投机 verify 的多行状态：行 j = 已提交前缀再吃掉 d1..d{j-1}。
@@ -116,23 +105,25 @@ class PathConstraint:
 def vocab_table(tokenizer, vocab_size=None):
     """按 tokenizer 实例缓存字节视图（词表 13 万时构建约 0.3s，不能每请求重来）。"""
     key = (id(tokenizer), int(vocab_size or 0))
-    table = _VOCAB_TABLES.get(key)
-    if table is None:
-        table = VocabTable(tokenizer, vocab_size=vocab_size)
-        _VOCAB_TABLES[key] = table
-    return table
+    with _CACHE_LOCK:
+        table = _VOCAB_TABLES.get(key)
+        if table is None:
+            table = VocabTable(tokenizer, vocab_size=vocab_size)
+            _VOCAB_TABLES[key] = table
+        return table
 
 
 def _cached_grammar(key, factory):
-    grammar = _GRAMMARS.get(key)
-    if grammar is not None:
-        _GRAMMARS.move_to_end(key)
+    with _CACHE_LOCK:
+        grammar = _GRAMMARS.get(key)
+        if grammar is not None:
+            _GRAMMARS.move_to_end(key)
+            return grammar
+        grammar = factory()
+        _GRAMMARS[key] = grammar
+        while len(_GRAMMARS) > _GRAMMAR_LIMIT:
+            _GRAMMARS.popitem(last=False)
         return grammar
-    grammar = factory()
-    _GRAMMARS[key] = grammar
-    while len(_GRAMMARS) > _GRAMMAR_LIMIT:
-        _GRAMMARS.popitem(last=False)
-    return grammar
 
 
 def tool_constraint(tools, protocol, tokenizer, eos_ids, *, choice=None,

@@ -1,7 +1,8 @@
 import atexit
+import os
 import socket
 from uuid import uuid4
-from threading import Lock
+from threading import Lock, Thread
 from dataclasses import fields
 from time import perf_counter
 from tqdm.auto import tqdm
@@ -19,6 +20,24 @@ from flashengine.engine.requests import EngineRequests
 
 
 _ENGINE_SLOT = Lock()
+
+
+def _worker_config(model, config_kwargs, shm_name, hccl_port, rank):
+    # Reconstruct process-local backend instead of pickling runtime operator handles.
+    config = Config(model, **config_kwargs)
+    config.shm_name = shm_name
+    config.hccl_port = hccl_port
+    Sequence.block_size = config.kvcache_block_size
+    return config
+
+
+def _tp_worker_run(config, rank, event):
+    ModelRunner(config, rank, event)
+
+
+def _tp_worker(model, config_kwargs, shm_name, hccl_port, rank, event):
+    config = _worker_config(model, config_kwargs, shm_name, hccl_port, rank)
+    _tp_worker_run(config, rank, event)
 
 
 def _spec_context_note(config) -> str:
@@ -50,14 +69,51 @@ class LLMEngine(EngineRequests):
 
     def _initialize(self, model, **kwargs):
         engine_t0 = perf_counter()
+        config_t0 = perf_counter()
         config_fields = {field.name for field in fields(Config) if field.init}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
+        self.config = None
+        self.ps = []
+        self.events = []
+        early_socket = False
+        shm_name = f"flashengine-{uuid4().hex}"
+        hccl_port = 0
+        # Ascend310P socket transport: spawn TP workers before main Config
+        # build. Workers import torch_npu and build their own Config in
+        # parallel with rank0, removing the ~Config-build skew that used to
+        # stall HCCL init and desynchronize weight page-cache access.
+        tp_size = int(config_kwargs.get("tensor_parallel_size", 1) or 1)
+        if tp_size > 1:
+            from flashengine.backends import detect_backend
+            requested = config_kwargs.get("backend", "auto")
+            backend_name = (detect_backend() if requested in (None, "", "auto")
+                            else str(requested).lower())
+            if backend_name == "ascend310p":
+                device_ids = tuple(config_kwargs.get("device_ids", ()) or ())
+                if not device_ids:
+                    device_ids = tuple(range(tp_size))
+                if len(device_ids) == tp_size and len(set(device_ids)) == tp_size:
+                    hccl_port = int(config_kwargs.get("hccl_port", 0) or 0)
+                    if hccl_port == 0:
+                        with socket.socket() as listener:
+                            listener.bind(("127.0.0.1", 0))
+                            hccl_port = listener.getsockname()[1]
+                    from flashengine.parallel.worker import spawn_socket_workers
+                    spawn_socket_workers(
+                        tp_size, device_ids, model, config_kwargs, shm_name,
+                        hccl_port, self.ps, self.events)
+                    early_socket = True
         config = Config(model, **config_kwargs)
-        config.shm_name = f"flashengine-{uuid4().hex}"
-        if config.tensor_parallel_size > 1 and config.hccl_port == 0:
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                config.hccl_port = listener.getsockname()[1]
+        if not early_socket:
+            config.shm_name = shm_name
+            if config.tensor_parallel_size > 1 and config.hccl_port == 0:
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    config.hccl_port = listener.getsockname()[1]
+        else:
+            config.shm_name = shm_name
+            config.hccl_port = hccl_port
+        config_build_s = perf_counter() - config_t0
         self.config = config
         print(
             f"[FlashEngine] Initializing engine for model {config.model} "
@@ -65,31 +121,65 @@ class LLMEngine(EngineRequests):
             flush=True,
         )
         Sequence.block_size = config.kvcache_block_size
-        self.ps = []
-        self.events = []
-        ctx = mp.get_context("spawn")
-        for i in range(1, config.tensor_parallel_size):
-            event = ctx.Event()
-            process = ctx.Process(target=ModelRunner, args=(config, i, event))
-            process.start()
-            self.ps.append(process)
-            self.events.append(event)
+        # Load the tokenizer in parallel with worker startup/model loading
+        # (CPU-only) so the 1.5-2.5 s board load is not on the critical path.
+        tokenizer_load_s = 0.0
+        tokenizer_box: dict = {}
+
+        def _load_tokenizer():
+            nonlocal tokenizer_load_s
+            tokenizer_t0 = perf_counter()
+            try:
+                tokenizer_box["tokenizer"] = AutoTokenizer.from_pretrained(
+                    config.model, use_fast=True)
+            except BaseException as exc:
+                tokenizer_box["error"] = exc
+            finally:
+                tokenizer_load_s = perf_counter() - tokenizer_t0
+
+        tokenizer_thread = Thread(
+            target=_load_tokenizer, name="flashengine-tokenizer", daemon=True)
+        tokenizer_thread.start()
+        workers_t0 = perf_counter()
+        if early_socket:
+            from flashengine.parallel.worker import wait_socket_workers
+            # 不在此处等 worker ready：rank0 立刻进入 ModelRunner 构建/装载，
+            # rank1 在后台导入并装载；两 rank 在 HCCL init 处自然汇合。
+            worker_ready_wait = True
+        else:
+            from flashengine.parallel.worker import start_workers
+            start_workers(config, model, config_kwargs, ModelRunner, self.ps, self.events)
+            worker_ready_wait = False
+        workers_start_s = perf_counter() - workers_t0
+        runner_t0 = perf_counter()
         self.model_runner = ModelRunner(config, 0, self.events)
+        runner_init_s = perf_counter() - runner_t0
+        if worker_ready_wait:
+            ready_t0 = perf_counter()
+            wait_socket_workers(self.ps)
+            self._workers_ready_s = perf_counter() - ready_t0
+        else:
+            self._workers_ready_s = 0.0
         self.observer: EngineObserver | None = None
         self._step_impl = (
             self._step_spec if self.model_runner.spec_enabled else self._step_standard
         )
-        tokenizer_t0 = perf_counter()
-        self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
-        tokenizer_load_s = perf_counter() - tokenizer_t0
+        tokenizer_thread.join()
+        if "error" in tokenizer_box:
+            raise tokenizer_box["error"]
+        self.tokenizer = tokenizer_box["tokenizer"]
         config.eos = self.tokenizer.eos_token_id
         # 检查点可能声明多个结束符（ASR 用 {151643, 151645}），tokenizer 只给主 eos。
         config.eos_ids = collect_eos_token_ids(
             config.model, config.hf_config, config.eos
         )
+        scheduler_t0 = perf_counter()
         self.scheduler = Scheduler(config)
         self.scheduler.block_manager.cache_hit_validator = (
             self.model_runner.prefix_cache_validator()
+        )
+        self.scheduler.block_manager.prefix_tail_validator = (
+            self.model_runner.draft_prefix_tail_validator()
         )
         self.scheduler.block_manager.prefix_state_validator = (
             self.model_runner.state_runtime.has_prefix
@@ -101,7 +191,28 @@ class LLMEngine(EngineRequests):
             self.scheduler.block_manager.lease_listener = (
                 self.model_runner.state_runtime.pin
             )
+        if config.tensor_parallel_size > 1 and config.backend_impl.parallel_policy.transport == "socket":
+            # Scheduler is rank zero; query rank-local draft/recurrent snapshots via
+            # the control channel. Do not run device collectives from the scheduler.
+            manager = self.scheduler.block_manager
+            runner = self.model_runner
+            if manager.cache_hit_validator is not None:
+                manager.cache_hit_validator = lambda block_id, h: runner.call("tp_prefix_block_valid", block_id, h)
+            if manager.prefix_state_validator is not None:
+                manager.prefix_state_validator = lambda block_id, h: runner.call("tp_prefix_state_valid", block_id, h)
+            if manager.prefix_tail_validator is not None:
+                manager.prefix_tail_validator = lambda candidates, _validator: runner.call("tp_prefix_tail_mask", candidates)
+            if manager.lease_listener is not None:
+                manager.lease_listener = lambda block_id, h, expiry: runner.call("tp_pin_prefix", block_id, h, expiry)
+                manager.lease_listener_batch = lambda items: runner.call("tp_pin_prefix_many", items)
         self.scheduler.on_preempt = self._on_preempt_release
+        # Enqueue GPU work first, then prepare immutable hashes for the next
+        # waiting request while the graph is running. Commit remains ordered.
+        # prepare_waiting_prefix 只做纯 CPU 的不可变 token hash（不调用 device
+        # validator/collective），TP>1 下同样是 host-only，可与 NPU 执行重叠。
+        self.model_runner._overlap_host = self.scheduler.prepare_waiting_prefix
+        self.model_runner._overlap_pending = self.scheduler.has_waiting_prefix_work
+        scheduler_setup_s = perf_counter() - scheduler_t0
         runtime_warmup_t0 = perf_counter()
         self.generate(
             ["warmup"],
@@ -116,6 +227,28 @@ class LLMEngine(EngineRequests):
             tokenizer_load_s=tokenizer_load_s,
             runtime_warmup_s=runtime_warmup_s,
             engine_startup_s=perf_counter() - engine_t0,
+            breakdown=(
+                ("Config build", config_build_s),
+                ("TP workers spawn", workers_start_s),
+                ("ModelRunner init", runner_init_s),
+                ("  Parallel context", self.model_runner.startup_stats.get("parallel_context_s", 0.0)),
+                ("  Model build", self.model_runner.startup_stats.get("model_build_s", 0.0)),
+                ("  Target load", self.model_runner.startup_stats.get("target_load_s", 0.0)),
+                ("  Draft/state init", self.model_runner.startup_stats.get("draft_init_s", 0.0)),
+                ("  Weight layout optimize", self.model_runner.startup_stats.get("weight_optimize_s", 0.0)),
+                ("  Weight storage audit", self.model_runner.startup_stats.get("weight_audit_s", 0.0)),
+                ("  Model warmup", self.model_runner.startup_stats.get("model_warmup_s", 0.0)),
+                ("  Static buffers", self.model_runner.startup_stats.get("static_buffer_s", 0.0)),
+                ("  KV-cache allocation", self.model_runner.startup_stats.get("kv_cache_allocation_s", 0.0)),
+                ("  Linear validation", self.model_runner.startup_stats.get("linear_validation_s", 0.0)),
+                ("  Graph capture", self.model_runner.startup_stats.get("graph_capture_s", 0.0)),
+                ("  Pre-HCCL sync", self.model_runner.startup_stats.get("pre_hccl_sync_s", 0.0)),
+                ("  ModelRunner total", self.model_runner.startup_stats.get("model_runner_total_s", 0.0)),
+                ("TP workers ready wait", self._workers_ready_s),
+                ("Tokenizer loading", tokenizer_load_s),
+                ("Scheduler setup", scheduler_setup_s),
+                ("Runtime warmup", runtime_warmup_s),
+            ),
         )
 
     def _warmup_lora_prefill(self, config):
@@ -160,6 +293,7 @@ class LLMEngine(EngineRequests):
         tokenizer_load_s: float,
         runtime_warmup_s: float,
         engine_startup_s: float,
+        breakdown: tuple[tuple[str, float], ...] = (),
     ):
         runner = self.model_runner
         architecture = ((getattr(config.hf_config, "architectures", None) or [None])[0]
@@ -201,6 +335,10 @@ class LLMEngine(EngineRequests):
         )
         for label, seconds in timings:
             print(f"[FlashEngine]   {label}: {seconds:.3f} s", flush=True)
+        if breakdown and os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1":
+            print("[FlashEngine] Startup profile (FLASHENGINE_STARTUP_PROFILE=1):", flush=True)
+            for label, seconds in breakdown:
+                print(f"[FlashEngine]   {label}: {seconds:.3f} s", flush=True)
         print(f"[FlashEngine] Engine ready in {engine_startup_s:.3f} s", flush=True)
         # KV 池过小是大面积抢占的直接原因（310P 上重启 server 不释放 NPU 显存，
         # 上次运行的残留会把 util 预算吃掉，池子缩到几十个块，表现为「并发就卡」）。
@@ -242,6 +380,9 @@ class LLMEngine(EngineRequests):
                 # 状态验证器是绑定方法；卸载时断开，避免间接持有整份模型与状态池。
                 scheduler.block_manager.cache_hit_validator = None
                 scheduler.block_manager.prefix_state_validator = None
+                scheduler.block_manager.prefix_tail_validator = None
+                scheduler.block_manager.lease_listener = None
+                scheduler.block_manager.lease_listener_batch = None
                 scheduler.on_preempt = None
                 scheduler.waiting.clear()
                 scheduler.running.clear()
@@ -253,6 +394,8 @@ class LLMEngine(EngineRequests):
                 del self.model_runner
 
         for process in getattr(self, "ps", []):
+            if runner is None and process.is_alive():
+                process.terminate()
             process.join(timeout=30)
             if process.is_alive():
                 print(
@@ -309,11 +452,15 @@ class LLMEngine(EngineRequests):
             state = base if restart else getattr(seq, "constraint_state", base)
             start = 0 if restart else done
             for token in generated[start:]:
-                state = masker.advance(state, token)
+                try:
+                    state = masker.advance(state, token)
+                except ValueError as exc:
+                    seq.output_error = f"禁词约束状态错误：{exc}"
+                    break
             seq.constraint_state = state
             seq.constraint_committed = len(generated)
             if seq.is_finished and masker.utf8_safe and masker._split(state)[1] != 0:
-                raise RuntimeError("约束输出在不完整 UTF-8 字符处结束，已停止返回结果")
+                seq.output_error = "约束输出在不完整 UTF-8 字符处结束，已停止返回结果"
 
     def _sync_path_states(self, seqs):
         """按真实生成历史回填结构化约束状态（与禁词状态同一口径）。"""
@@ -328,29 +475,35 @@ class LLMEngine(EngineRequests):
             restart = len(generated) < done
             state = constraint.initial_state() if restart else seq.path_state
             start = 0 if restart else done
-            for token in generated[start:]:
-                state = constraint.advance(state, token)
+            try:
+                for token in generated[start:]:
+                    state = constraint.advance(state, token)
+            except ValueError as exc:
+                seq.output_error = f"结构化约束状态错误：{exc}"
             seq.path_state = state
             seq.path_committed = len(generated)
 
     def _step_spec(self):
         seqs, is_prefill = self.scheduler.schedule()
-        self._notify_schedule(seqs, is_prefill)
         if is_prefill:
+            self._notify_schedule(seqs, is_prefill)
             num_tokens = sum(seq.num_scheduled_tokens for seq in seqs)
             token_ids = self.model_runner.call("run_prefill_spec", seqs)
-            self.model_runner.after_spec_prefill(seqs)
+            self.model_runner.call("after_spec_prefill", seqs)
             self.scheduler.postprocess(seqs, token_ids, True)
             self._sync_constraint_states(seqs)
             self._sync_path_states(seqs)
             self._drop_finished_spec_state(seqs)
             return self._collect_outputs(seqs), num_tokens
         num_draft = self.model_runner.config.spec_num_tokens
-        active, capped = self.scheduler.prepare_spec_round(num_draft)
+        active, capped = self.scheduler.prepare_spec_round(
+            num_draft, self.model_runner.needs_target_only_spec_round,
+        )
         if capped:
             self._drop_finished_spec_state(capped)
         if not active:
             return self._collect_outputs(capped), 0
+        self._notify_schedule(active, False)
         # 约束请求同样参加投机轮：ModelRunner.spec_round 检测到 path_constraint 时改走
         # eager 轮（verify logits 出图后按多行位图落掩码再采样/接受），无约束批继续用
         # 整轮 spec 图。两者的提交契约一致，这里不再按约束拆分。
@@ -369,7 +522,24 @@ class LLMEngine(EngineRequests):
         committed = [by_id[seq.seq_id] for seq in active]
         if self.observer is not None:
             self.observer.on_commit(active, committed, perf_counter())
-        finished = self.scheduler.commit_spec(active, committed)
+        normal_ids = {seq.seq_id for seq in normal}
+        def publish(seq, start, end):
+            if seq.seq_id not in normal_ids:
+                return False
+            if not getattr(self.config, "spec_is_block_draft", False):
+                return False
+            hook = getattr(self.model_runner, "commit_spec_prefix", None)
+            if hook is not None:
+                if self.config.tensor_parallel_size > 1:
+                    # The shared scheduler must not publish a page until every
+                    # rank has materialized accepted draft KV on that page.
+                    if (self.config.enable_prefix_cache and not seq.skip_prefix_cache
+                            and end // self.config.kvcache_block_size > start // self.config.kvcache_block_size):
+                        self.model_runner.call("tp_commit_spec_prefix", seq, start, end)
+                else:
+                    hook(seq, start, end)
+            return True
+        finished = self.scheduler.commit_spec(active, committed, publish)
         self._sync_constraint_states(active)
         self._sync_path_states(active)
         self._drop_finished_spec_state(finished)
@@ -453,7 +623,7 @@ class LLMEngine(EngineRequests):
         end = len(token_ids)
         while end > 0 and token_ids[end - 1] in stops:
             end -= 1
-        return token_ids[:end] if end else token_ids
+        return token_ids[:end]
 
     def generate(
         self,
@@ -514,7 +684,12 @@ class LLMEngine(EngineRequests):
                 for seq_id, token_ids in output:
                     outputs[seq_id] = token_ids
                     pbar.update(1)
-            return [{"text": self.tokenizer.decode(self._trim_stop_tokens(outputs[s.seq_id])),
+                for seq in submitted:
+                    error = getattr(seq, "output_error", None)
+                    if error is not None:
+                        raise RuntimeError(error)
+            return [{"text": self.tokenizer.decode(
+                         outputs[s.seq_id] if s.ignore_eos else self._trim_stop_tokens(outputs[s.seq_id])),
                      "token_ids": outputs[s.seq_id]} for s in submitted]
         except Exception:
             for seq in submitted:

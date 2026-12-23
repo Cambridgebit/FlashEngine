@@ -1,16 +1,37 @@
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import wraps
 
 import torch
 import torch.nn.functional as F
 
-# Match the 0924 CUDA/CoreX fast path: keep enough Dynamo variants for
-# dynamic batch shapes instead of falling back to eager after the default limit.
-if hasattr(torch._dynamo.config, "recompile_limit"):
-    torch._dynamo.config.recompile_limit = 256
-else:
-    # 兼容厂商环境中旧版 PyTorch 的配置名。
-    torch._dynamo.config.cache_size_limit = 256
+
+def _configure_dynamo():
+    # Match the 0924 CUDA/CoreX fast path: keep enough Dynamo variants for
+    # dynamic batch shapes instead of falling back to eager after the default limit.
+    # Configured lazily so Ascend310P (which overrides all compiled primitives
+    # and never runs torch.compile) does not import torch._dynamo at startup
+    # (~6-10 s on the board CPU).
+    if hasattr(torch._dynamo.config, "recompile_limit"):
+        torch._dynamo.config.recompile_limit = 256
+    else:
+        # 兼容厂商环境中旧版 PyTorch 的配置名。
+        torch._dynamo.config.cache_size_limit = 256
+
+
+def _compiled(fn):
+    compiled = None
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        nonlocal compiled
+        if compiled is None:
+            _configure_dynamo()
+            compiled = torch.compile(fn)
+        return compiled(*args, **kwargs)
+
+    return wrapper
 
 
 def _apply_rotary_emb(x, cos, sin):
@@ -20,10 +41,29 @@ def _apply_rotary_emb(x, cos, sin):
     return torch.cat((y1, y2), dim=-1).to(x.dtype)
 
 
+@dataclass(frozen=True)
+class VerifyAttentionPolicy:
+    """Host-selected, capture-time target verification contract.
+
+    Request layout: [B] final KV lengths and [B, P] page table.
+    Query layout: [B*Q] causal KV lengths and [B*Q, P] page table.
+    Neither layout may truncate target history.
+    """
+    kernel: str = "varlen"
+    per_query: bool = False
+    device_expand: bool = False
+    graph_pages: int | None = None
+    context_ladder: str | None = None
+    greedy_buckets: bool = False
+    compact_eager_tables: bool = False
+    pad_cumulative: bool = False
+
+
 class BackendBase(ABC):
 
     name = "base"
     dist_name = "nccl"
+    from flashengine.parallel.policy import DEFAULT_PARALLEL_POLICY as parallel_policy
     supports_spec_graph = False
     supports_spec = True
     supports_prefix_cache_attn = True
@@ -70,6 +110,17 @@ class BackendBase(ABC):
             "kv_cache_layout": "BSHD",
             "fused_ops": "backend default",
         }
+
+    def verify_policy(self, config) -> VerifyAttentionPolicy:
+        return VerifyAttentionPolicy(per_query=self.supports_paged_context_attn)
+
+    def verify_attention(self, q, k_cache, v_cache, context, scale):
+        """Fixed-width causal target verify; KV rows are already stored.
+
+        Backends with a varlen kernel implement verify using that operator
+        by design, not as a runtime error recovery path.
+        """
+        return self.prefill_attention(q, k_cache, v_cache, context, scale)
 
     def create_decode_graph_executor(self, plan):
         return None
@@ -279,6 +330,9 @@ class BackendBase(ABC):
     def reset_peak_memory_stats(self):
         torch.cuda.reset_peak_memory_stats()
 
+    def new_readback_event(self):
+        return torch.cuda.Event()
+
     def new_graph(self):
         return torch.cuda.CUDAGraph()
 
@@ -291,7 +345,7 @@ class BackendBase(ABC):
         return graph.pool()
 
     @staticmethod
-    @torch.compile
+    @_compiled
     def rms_norm(x, weight, eps):
         orig_dtype = x.dtype
         x = x.float()
@@ -301,7 +355,7 @@ class BackendBase(ABC):
         return x
 
     @staticmethod
-    @torch.compile
+    @_compiled
     def add_rms_norm(x, residual, weight, eps):
         orig_dtype = x.dtype
         x = x.float().add_(residual.float())
@@ -312,7 +366,7 @@ class BackendBase(ABC):
         return x, residual
 
     @staticmethod
-    @torch.compile
+    @_compiled
     def silu_and_mul(x):
         x, y = x.chunk(2, -1)
         return F.silu(x) * y
@@ -378,7 +432,5 @@ class BackendBase(ABC):
         return 1
 
     def all_reduce(self, tensor):
-        import torch.distributed as dist
-
-        dist.all_reduce(tensor)
-        return tensor
+        from flashengine.parallel.collectives import all_reduce
+        return all_reduce(tensor)

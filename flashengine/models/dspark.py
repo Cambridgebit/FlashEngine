@@ -9,6 +9,7 @@ from safetensors import safe_open
 from flashengine.models.dflash import DFlashDraftModel
 from flashengine.utils.loader import (
     default_weight_loader,
+    get_cpu_tensor,
     iter_with_progress,
     safetensors_total_bytes,
 )
@@ -105,7 +106,7 @@ def load_dspark_draft(model: DSparkDraftModel, path: str) -> None:
             for file in files:
                 with safe_open(file, framework="pt", device="cpu") as handle:
                     for name in handle.keys():
-                        yield name, handle.get_tensor(name)
+                        yield name, get_cpu_tensor(handle, name)
 
     def skipped(name: str) -> bool:
         return name.removeprefix("model.").startswith(

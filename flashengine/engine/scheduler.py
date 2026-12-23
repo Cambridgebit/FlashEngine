@@ -18,6 +18,8 @@ class Scheduler:
         if not self.eos_ids and self.eos is not None and self.eos >= 0:
             self.eos_ids = frozenset({self.eos})
         self.block_size = config.kvcache_block_size
+        from flashengine.parallel.prefix import canonical_prefix_enabled
+        self.canonical_prefix = canonical_prefix_enabled(config)
         # 越过 max_model_len 继续写 KV / 取 token 会让注意力读到从未写入的槽位，
         self.max_model_len = config.max_model_len
         self.on_preempt = None
@@ -31,6 +33,8 @@ class Scheduler:
             "chunked_prefill_steps": 0,
             "admitted_requests": 0,
             "preemptions": 0,
+            "overlap_prefix_blocks": 0,
+            "overlap_readbacks": 0,
         }
 
         num_blocks = config.num_kvcache_blocks
@@ -57,6 +61,31 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
+    def _waiting_prefix_candidates(self):
+        if not self.block_manager.enable_prefix_cache:
+            return
+        from itertools import islice
+        for seq in islice(self.waiting, 8):
+            if seq.block_table or getattr(seq, "skip_prefix_cache", False):
+                continue
+            key, hashes = getattr(seq, "_prepared_prefix_hashes", (None, ()))
+            if seq.num_blocks > 1 and (key != (seq.num_tokens, seq.lora_id, self.block_size)
+                                      or len(hashes) < seq.num_blocks - 1):
+                yield seq
+
+    def has_waiting_prefix_work(self):
+        return next(self._waiting_prefix_candidates(), None) is not None
+
+    def prepare_waiting_prefix(self):
+        budget = 32
+        for seq in self._waiting_prefix_candidates():
+            count = self.block_manager.prepare_prefix_hashes(seq, budget=budget) or 0
+            budget -= count
+            self.stats["overlap_prefix_blocks"] += count
+            if budget <= 0:
+                break
+        self.stats["overlap_readbacks"] += budget < 32
+
     def _num_partial_prefills(self) -> int:
         return sum(bool(seq.block_table) for seq in self.waiting)
 
@@ -68,18 +97,6 @@ class Scheduler:
         self._lru_clock += 1
         seq._lru_tick = self._lru_clock
 
-    def _preempt_lru_for(self, seq: Sequence) -> bool:
-        while self.block_manager.can_allocate(seq) == -1 and self.running:
-            victim = min(self.running, key=lambda item: getattr(item, "_lru_tick", 0))
-            self.running.remove(victim)
-            self.preempt(victim)
-            try:
-                self.waiting.remove(victim)
-            except ValueError:
-                pass
-            self.waiting.append(victim)
-        return self.block_manager.can_allocate(seq) != -1
-
     def _schedule_prefill(self) -> list[Sequence]:
         scheduled: list[Sequence] = []
         num_batched_tokens = 0
@@ -88,6 +105,25 @@ class Scheduler:
 
         while self.waiting and len(scheduled) < self.max_num_seqs:
             seq = self.waiting[0]
+            head_hit = None
+            if (not seq.block_table and active < self.max_num_seqs
+                    and not getattr(seq, "_prefill_bypassed", False)):
+                head_hit = self.block_manager.can_allocate(seq)
+                if head_hit == -1:
+                    from itertools import islice
+                    candidates = []
+                    for candidate in islice(self.waiting, 1, 9):
+                        if candidate.block_table:
+                            break
+                        hit = self.block_manager.can_allocate(candidate)
+                        if hit >= 0 and candidate.num_tokens - hit * self.block_size <= self.max_num_batched_tokens - num_batched_tokens:
+                            candidates.append((hit, candidate))
+                    if candidates:
+                        head_hit, chosen = max(candidates, key=lambda item: item[0])
+                        self.waiting.remove(chosen)
+                        self.waiting.appendleft(chosen)
+                        seq._prefill_bypassed = True
+                        seq = chosen
             was_partial = bool(seq.block_table)
             if not was_partial and active >= self.max_num_seqs:
                 break
@@ -97,19 +133,21 @@ class Scheduler:
                 break
 
             if not was_partial:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
+                num_cached_blocks = head_hit if head_hit is not None else self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
-                    # 已选入本步的 prefill 尚未执行，不能抢占并清空它的 KV 页表。
-                    if scheduled:
-                        break
-                    if not self._preempt_lru_for(seq):
-                        break
-                    num_cached_blocks = self.block_manager.can_allocate(seq)
+                    # Do not evict a decoding request merely to admit a waiting
+                    # request: under pressure this can cause endless re-prefill.
+                    # Decode (or finish the partial prefill) frees pages first.
+                    break
                 remaining_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_cached_blocks = 0
                 remaining_tokens = seq.num_tokens - seq.num_cached_tokens
 
+            if self.canonical_prefix:
+                from flashengine.parallel.prefix import canonical_query_tokens
+                start = seq.num_cached_tokens if was_partial else num_cached_blocks * self.block_size
+                remaining_budget = canonical_query_tokens(start, remaining_tokens, remaining_budget, self.block_size)
             will_be_partial = remaining_tokens > remaining_budget
             if will_be_partial:
                 if not self.enable_chunked_prefill:
@@ -144,6 +182,8 @@ class Scheduler:
                 if not was_partial:
                     partial_prefills += 1
                 break
+            if self.canonical_prefix:
+                break  # isolate prefill GEMM and attention query shape
 
         if scheduled:
             self.stats["steps"] += 1
@@ -221,9 +261,12 @@ class Scheduler:
         self.stats["preemptions"] += 1
         if self.on_preempt is not None:
             self.on_preempt(seq)
-        self.waiting.appendleft(seq)
+        # Keep partial prefills (which already own KV) ahead of preempted requests.
+        self.waiting.insert(self._num_partial_prefills(), seq)
 
-    def prepare_spec_round(self, num_draft_tokens: int) -> tuple[list[Sequence], list[Sequence]]:
+    def prepare_spec_round(
+        self, num_draft_tokens: int, needs_target_only=None,
+    ) -> tuple[list[Sequence], list[Sequence]]:
         active: list[Sequence] = []
         capped: list[Sequence] = []
         while self.running:
@@ -233,11 +276,27 @@ class Scheduler:
                 self.block_manager.deallocate(seq)
                 capped.append(seq)
                 continue
-            target = min(len(seq) + num_draft_tokens + 1, self.max_model_len)
-            if self.block_manager.ensure_capacity(seq, target):
-                active.append(seq)
+            width = num_draft_tokens + 1
+            # Preserve the existing context/backend-limit path. KV pressure and
+            # remaining output budget must NEVER disable speculative decoding.
+            target_only = (
+                self.max_model_len - len(seq) < width
+                or (needs_target_only is not None and needs_target_only(seq))
+            )
+            # Verify writes anchor + k proposals (positions len-1 .. len+k-1).
+            # The sampled bonus token is consumed only by the next round.
+            target = len(seq) if target_only else len(seq) + num_draft_tokens
+            while not self.block_manager.ensure_capacity(seq, target):
+                if not self.running:
+                    self.preempt(seq)
+                    break
+                # No model work has started yet; free an unselected sequence
+                # instead of sacrificing the full speculative round.
+                victim = min(self.running, key=lambda item: getattr(item, "_lru_tick", 0))
+                self.running.remove(victim)
+                self.preempt(victim)
             else:
-                self.preempt(seq)
+                active.append(seq)
         self.running.extend(active)
         return active, capped
 
@@ -248,33 +307,43 @@ class Scheduler:
             or seq.num_tokens >= self.max_model_len   # 到上下文顶：硬停，不再越界写 KV
         )
 
-    def commit_spec(
-        self, seqs: list[Sequence], tokens_list: list[list[int]]
-    ) -> list[Sequence]:
+    def commit_spec(self, seqs, tokens_list, cache_commit=None):
         finished = []
         for seq, tokens in zip(seqs, tokens_list):
+            start = len(seq) - 1
             for token_id in tokens:
                 if seq.num_tokens >= self.max_model_len:
                     seq.status = SequenceStatus.FINISHED
-                    self.block_manager.deallocate(seq)
-                    self.running.remove(seq)
-                    finished.append(seq)
                     break
                 seq.append_token(token_id)
-                seq.num_cached_tokens = seq.num_tokens
                 if self._maybe_finish(seq, token_id):
                     seq.status = SequenceStatus.FINISHED
-                    self.block_manager.deallocate(seq)
-                    self.running.remove(seq)
-                    finished.append(seq)
                     break
+            # The final emitted token is not yet computed. Publish only the
+            # verified input rows, never rejected proposals or the bonus.
+            end = len(seq) - 1
+            if end > start and not self.canonical_prefix:
+                if cache_commit is None or cache_commit(seq, start, end) is not False:
+                    self.block_manager.hash_blocks(seq, start=start, end=end)
+            seq.num_cached_tokens = end
+            seq.num_scheduled_tokens = 0
+            if seq.is_finished:
+                self.block_manager.deallocate(seq)
+                self.running.remove(seq)
+                finished.append(seq)
         return finished
 
     def postprocess(
         self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool
     ):
         for seq, token_id in zip(seqs, token_ids):
-            self.block_manager.hash_blocks(seq)
+            if not self.canonical_prefix:
+                self.block_manager.hash_blocks(seq)
+            elif is_prefill:
+                # Only canonical prompt rows may seed reusable pages. Decode
+                # and preemption-generated suffixes are not cache publishers.
+                self.block_manager.hash_blocks(seq, end=min(seq.num_prompt_tokens,
+                    seq.num_cached_tokens + seq.num_scheduled_tokens))
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:

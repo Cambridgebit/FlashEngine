@@ -1,12 +1,15 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from importlib import import_module
 from typing import Any
 
 from flashengine.support_matrix import supported_spec_methods
+from flashengine.parallel.sharding import DENSE_ATTENTION_PLAN, MOE_PLAN, RECURRENT_DENSE_PLAN, RECURRENT_MOE_PLAN
 from flashengine.utils.loader import (
+    TimedWeights,
     iter_safetensors,
     iter_safetensors_dequant,
     iter_with_progress,
@@ -60,6 +63,8 @@ class TargetModelAdapter:
     # 多模态（音频输入）标记：目标模型在文本前向前需要先跑音频塔注入嵌入。
     # 引擎据此做门控（如音频塔不走 TP / 需要 audio_processor）。
     audio_input: bool = False
+    tp_shard_plan: Any = None
+    tp_candidate_plan: Any = None
 
     def matches(self, hf_config: Any) -> bool:
         model_type = str(getattr(hf_config, "model_type", ""))
@@ -91,11 +96,25 @@ class TargetModelAdapter:
         )
         # 加载期反量化会把 int8 展开成 2 倍字节，文件头总量对不上，故不传总量。
         total_bytes = None if dequant else safetensors_total_bytes(model_path)
-        weights = iter_with_progress(weights, "Target model loading", total_bytes)
-        if hasattr(model, "load_weights"):
-            model.load_weights(weights)
-        else:
-            load_model(model, model_path, weights=weights)
+        profile = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
+        timed = TimedWeights(weights) if profile else None
+        weights = iter_with_progress(timed or weights, "Target model loading", total_bytes)
+        try:
+            if getattr(model, "w8a8sc_target", False):
+                from flashengine.layers.w8a8sc import load_sharded_target
+                load_sharded_target(model, weights)
+            elif hasattr(model, "load_weights"):
+                model.load_weights(weights)
+            else:
+                load_model(model, model_path, weights=weights)
+        finally:
+            if timed is not None:
+                print(
+                    "[FlashEngine] target load profile: "
+                    f"tensors={timed.count} consume={timed.consume_s:.2f}s "
+                    f"iter_next={timed.next_s:.2f}s",
+                    flush=True,
+                )
 
     def validate_spec_method(self, method: str) -> None:
         if method not in self.supported_spec_methods:
@@ -157,6 +176,7 @@ register_target_model(
         module="flashengine.models.qwen3",
         class_name="Qwen3ForCausalLM",
         supported_spec_methods=supported_spec_methods("qwen3") - {"none"},
+        tp_shard_plan=DENSE_ATTENTION_PLAN,
         model_config_selector=_identity_model_config,
         aux_layer_resolver=_qwen3_aux_layers,
     )
@@ -172,6 +192,7 @@ register_target_model(
         # MoE 目标当前仅 DFlash 草稿有对应路径（EAGLE3/DSpark 无 MoE 草稿；
         # MoE 与草稿均为 dense 残差流，aux 口径与 dense Qwen3 相同 → +1 换算）。
         supported_spec_methods=supported_spec_methods("qwen3_moe") - {"none"},
+        tp_candidate_plan=MOE_PLAN,
         model_config_selector=_identity_model_config,
         aux_layer_resolver=_qwen3_aux_layers,
         is_moe=True,
@@ -190,6 +211,8 @@ for _name, _types, _architectures, _is_moe in (
         supported_spec_methods=supported_spec_methods(_name) - {"none"},
         model_config_selector=_text_model_config, aux_layer_resolver=_layer_output_aux,
         is_moe=_is_moe, recurrent_state=True,
+        tp_shard_plan=None if _is_moe else RECURRENT_DENSE_PLAN,
+        tp_candidate_plan=RECURRENT_MOE_PLAN if _is_moe else RECURRENT_DENSE_PLAN,
     ))
 
 # Qwen3-ASR（音频输入 + Qwen3 文本骨干，多模态壳 config.json 用 thinker_config 包装）。

@@ -55,8 +55,9 @@ class LegacySplitFuseMetadataTests(unittest.TestCase):
             blocks, torch.tensor([65555]), 8, 16, 9999, True, 16, 'cpu')
         self.assertEqual(table.tolist(), [[4095, 4096, 4097]])
         self.assertEqual(lengths.tolist(), [35])
-        self.assertEqual(torch.where(mask[0] == 0)[0].tolist(), list(range(12, 28)))
-        self.assertEqual(torch.where(mask[-1] == 0)[0].tolist(), list(range(19, 35)))
+        rows = mask.permute(0, 2, 1, 3).reshape(mask.shape[2], -1)
+        self.assertEqual(torch.where(rows[0] == 0)[0].tolist(), list(range(12, 28)))
+        self.assertEqual(torch.where(rows[7] == 0)[0].tolist(), list(range(19, 35)))
 
     def test_legacy_prefill_excludes_reserved_future_pages(self):
         context = SimpleNamespace(

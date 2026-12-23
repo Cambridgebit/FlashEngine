@@ -93,15 +93,17 @@ class Sequence:
         self.num_tokens += 1
 
     def __getstate__(self):
-        last_state = self.last_token if not self.is_prefill else self.token_ids
-        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens,
-                self.block_table, self.temperature, self.top_p, self.top_k, last_state,
-                self.prefix_cache_hit_blocks, self._prefix_cache_hit_pending,
-                self.prefill_query_tokens, self.prefill_splitfuse_used,
-                self.prefill_prefix_recomputed, self.constraint_state,
-                self.constraint_base_state, self.constraint_committed)
+        # TP workers need the same sequence identity, speculative lifecycle
+        # flags, and block/token history as the scheduler.
+        state = self.__dict__.copy()
+        state["audio"] = state["audio_embeds"] = None
+        state["path_constraint"] = state["path_state"] = None
+        return state
 
     def __setstate__(self, state):
+        if isinstance(state, dict):
+            self.__dict__.update(state)
+            return
         (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens,
          self.block_table, self.temperature, self.top_p, self.top_k, last_state,
          self.prefix_cache_hit_blocks, self._prefix_cache_hit_pending,

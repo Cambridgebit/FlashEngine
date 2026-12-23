@@ -19,6 +19,7 @@ from flashengine.backends import get_backend
 from flashengine.models.qwen3 import PACKED_MODULES_MAPPING
 from flashengine.utils.loader import (
     default_weight_loader,
+    get_cpu_tensor,
     iter_with_progress,
     safetensors_total_bytes,
 )
@@ -179,7 +180,7 @@ def load_eagle3_draft(model: Eagle3DraftModel, path: str) -> None:
             for file in files:
                 with safe_open(file, "pt", "cpu") as f:
                     for name in f.keys():
-                        yield name, f.get_tensor(name)
+                        yield name, get_cpu_tensor(f, name)
 
     total_bytes = safetensors_total_bytes(path)
     for name, tensor in iter_with_progress(items(), "Draft model loading (EAGLE3)",

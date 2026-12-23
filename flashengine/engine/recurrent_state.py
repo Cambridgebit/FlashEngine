@@ -39,6 +39,7 @@ class RecurrentStateRuntime:
         self.prefix_bytes = 0
         self.prefix_snapshots = OrderedDict()
         self.prefix_pending = {}
+        self._verify_hash_cursor = {}
         self.prefix_stats = {"saved": 0, "restored": 0, "evicted": 0, "pinned_evicted": 0}
         # 主干块的快照租约：KV 块被会话租约保护时，它的 GDN 末态也不能被 LRU 淘汰，
         # 否则 can_allocate 的 prefix_state_validator 会把整段前缀判成未命中
@@ -214,6 +215,38 @@ class RecurrentStateRuntime:
             for cache in (self.conv_pool, self.ssm_pool):
                 cache[:, target].copy_(cache[:, source])
 
+    def commit_verify_prefix(self, seq, start, end):
+        block = self.config.kvcache_block_size
+        if (not self.config.enable_prefix_cache or self.prefix_entry_bytes > self.prefix_limit
+                or end // block == start // block):
+            return
+        verified_end = getattr(seq, "_verified_end", -1)
+        if end > verified_end:
+            return
+        cursor = getattr(self, "_verify_hash_cursor", None)
+        if cursor is None:
+            cursor = self._verify_hash_cursor = {}
+        first = start // block
+        cached_count, h = cursor.get(seq.seq_id, (0, -1))
+        if cached_count > first:
+            cached_count, h = 0, -1
+        for index in range(cached_count, end // block):
+            h = BlockManager.compute_hash(seq.block(index), h, getattr(seq, "lora_id", 0))
+            boundary = (index + 1) * block
+            if boundary <= start or (index + 1) % self.snapshot_stride:
+                continue
+            block_id = seq.block_table[index]
+            if self.has_prefix(block_id, h):
+                continue
+            row = seq._verified_row
+            slot = self.capacity + row * self.rows + boundary - start - 1
+            conv = self.conv_pool[:, slot].detach().to(self.snapshot_device).clone()
+            ssm = self.ssm_pool[:, slot].detach().to(self.snapshot_device).clone()
+            self.prefix_pending[row, boundary] = (block_id, h, conv, ssm, set(range(len(self.layers))))
+        cursor[seq.seq_id] = (end // block, h)
+        if self.prefix_pending:
+            self.finish_prefill()
+
     def commit_verify_device(self, commit_buf, batch_size):
         """静态图尾部状态回写；接受数留在设备，padding 不写 dummy 主槽。"""
         if self.device_commit:
@@ -222,11 +255,15 @@ class RecurrentStateRuntime:
                                         self.verify_carry[:batch_size], self.rows, self.capacity)
 
     def drop(self, seq_id):
+        if hasattr(self, "_verify_hash_cursor"):
+            self._verify_hash_cursor.pop(seq_id, None)
         slot = self.slots.pop(seq_id, None)
         if slot is not None:
             self.free.add(slot)
 
     def clear(self):
+        if hasattr(self, "_verify_hash_cursor"):
+            self._verify_hash_cursor.clear()
         self.slots.clear()
         self.free = set(range(self.capacity))
         self.prepare_capture()

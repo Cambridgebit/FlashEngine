@@ -15,9 +15,12 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
+import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 PROTOCOLS = ("xml_function", "hermes", "deepseek_v3")
@@ -171,6 +174,128 @@ def normalize_messages(messages) -> list[dict]:
     return normalized
 
 
+_TOKEN_CACHE_LOCK = threading.Lock()
+_TOKEN_CACHE = {}
+_TOKEN_CACHE_ENTRIES = 16
+_TOKEN_CACHE_MAX_TEXT = 262144
+
+
+def _lcp_len(a: str, b: str) -> int:
+    lo, hi = 0, min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[:mid] == b[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _newline_breaks(text: str, offsets) -> dict:
+    ends = [int(end) for _, end in offsets]
+    breaks = {}
+    pos = 0
+    while True:
+        p = text.find("\n", pos)
+        if p < 0:
+            break
+        n = p + 1
+        pos = n
+        k = bisect.bisect_left(ends, n)
+        if k < len(ends) and ends[k] == n:
+            breaks[n] = k + 1
+        elif k < len(offsets) and offsets[k][0] == n:
+            breaks[n] = k
+    return breaks
+
+
+def _encode_with_breaks(tokenizer, text: str):
+    try:
+        enc = tokenizer(text, add_special_tokens=False,
+                        return_offsets_mapping=True)
+        ids = list(enc["input_ids"])
+        return ids, _newline_breaks(text, enc["offset_mapping"])
+    except Exception:
+        return list(tokenizer.encode(text, add_special_tokens=False)), None
+
+
+def _cache_store(key, tokenizer, text, ids, breaks):
+    if breaks is None or len(text) > _TOKEN_CACHE_MAX_TEXT:
+        return
+    entry = (ids, breaks, tuple(sorted(breaks)))
+    with _TOKEN_CACHE_LOCK:
+        slot = _TOKEN_CACHE.get(key)
+        if slot is None or slot[0] is not tokenizer:
+            cache = OrderedDict()
+            _TOKEN_CACHE[key] = (tokenizer, cache)
+        else:
+            cache = slot[1]
+        cache[text] = entry
+        cache.move_to_end(text)
+        while len(cache) > _TOKEN_CACHE_ENTRIES:
+            cache.popitem(last=False)
+
+
+def _encode_ids_cached(tokenizer, text: str) -> list[int]:
+    """Encode a template string, reusing token IDs across a cached newline prefix."""
+    key = id(tokenizer)
+    with _TOKEN_CACHE_LOCK:
+        slot = _TOKEN_CACHE.get(key)
+        if slot is None or slot[0] is not tokenizer:
+            cache = OrderedDict()
+            _TOKEN_CACHE[key] = (tokenizer, cache)
+        else:
+            cache = slot[1]
+        hit = cache.get(text)
+        if hit is not None:
+            cache.move_to_end(text)
+            return list(hit[0])
+        snapshot = list(cache.items())
+    best = None
+    best_lcp = 0
+    for ctext, centry in reversed(snapshot):
+        if min(len(ctext), len(text)) <= best_lcp:
+            continue
+        lcp = _lcp_len(ctext, text)
+        if lcp > best_lcp:
+            best_lcp = lcp
+            best = (ctext, centry)
+    if best is not None and best_lcp > 0:
+        _, (cids, cbr, ckeys) = best
+        idx = bisect.bisect_right(ckeys, best_lcp) - 1
+        if idx >= 0:
+            n = ckeys[idx]
+            k = cbr[n]
+            if n >= 128:
+                left = text[max(0, n - 64):n]
+                right = text[n:n + 64]
+                try:
+                    safe = (
+                        tokenizer.encode(left, add_special_tokens=False)
+                        + tokenizer.encode(right, add_special_tokens=False)
+                        == tokenizer.encode(left + right, add_special_tokens=False)
+                    )
+                except Exception:
+                    safe = False
+                if safe:
+                    ids = list(cids[:k])
+                    suffix = text[n:]
+                    if suffix:
+                        sids, sbr = _encode_with_breaks(tokenizer, suffix)
+                        ids.extend(sids)
+                        br = ({p: kk for p, kk in cbr.items() if p <= n}
+                              if sbr is not None else None)
+                        if br is not None:
+                            br.update({p + n: k + kk for p, kk in sbr.items()})
+                    else:
+                        br = {p: kk for p, kk in cbr.items() if p <= n}
+                    _cache_store(key, tokenizer, text, ids, br)
+                    return ids
+    ids, breaks = _encode_with_breaks(tokenizer, text)
+    _cache_store(key, tokenizer, text, ids, breaks)
+    return ids
+
+
 def render_chat(tokenizer, messages, *, tools=None, template_kwargs=None,
                 enable_thinking=None) -> list[int]:
     """渲染成 token id（模板字符串再 encode，与仓库既有口径一致）。"""
@@ -188,7 +313,7 @@ def render_chat(tokenizer, messages, *, tools=None, template_kwargs=None,
         raise ValueError(f"chat template 渲染失败：{exc}") from exc
     if isinstance(text, (list, tuple)):
         return list(text)
-    return list(tokenizer.encode(text, add_special_tokens=False))
+    return _encode_ids_cached(tokenizer, text)
 
 
 # ---------------------------------------------------------------------------

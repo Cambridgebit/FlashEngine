@@ -93,7 +93,7 @@ class BitmaskApplier:
         # 非 CUDA 后端用「已展开的 bool 允许表」：310P 上 aclnn 的 RightShift 不支持
         # 位图广播（实测 `Shape of out should be [1, 7760*32]` 类 161002），展开后的
         # 形状与 logits 同宽，masked_fill 一条算子即可。
-        self._allowed_host = np.ones((self.max_rows, self.vocab_size), dtype=bool)
+        self._allowed_host = None
         self._allowed_device = None
         self._device = None
         self._pinned = None
@@ -127,17 +127,21 @@ class BitmaskApplier:
             raise RuntimeError(
                 f"位图行数 {n} 超过容量 {self.max_rows}；请调大 max_rows")
         host = self._host[:n]
-        allowed_host = self._allowed_host[:n]
+        self._ensure_device(device)
+        if not self._triton_ready and self._allowed_host is None:
+            self._allowed_host = np.ones((self.max_rows, self.vocab_size), dtype=bool)
+        allowed_host = None if self._triton_ready else self._allowed_host[:n]
         for index, row in enumerate(rows):
             if row is None:
                 host[index].fill(-1)             # 全部允许
-                allowed_host[index].fill(True)
+                if allowed_host is not None:
+                    allowed_host[index].fill(True)
             else:
                 constraint, state = row
                 packed = constraint.bitmask(state)
                 host[index] = packed
-                allowed_host[index] = unpack_mask(packed, self.vocab_size)
-        self._ensure_device(device)
+                if allowed_host is not None:
+                    allowed_host[index] = unpack_mask(packed, self.vocab_size)
         src = torch.from_numpy(host)
         if self._pinned is not None:
             self._pinned[:n].copy_(src)

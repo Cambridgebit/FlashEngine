@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import torch
 from dataclasses import dataclass, field
 from typing import Any
@@ -11,7 +12,7 @@ ensure_npu_device_before_transformers()
 
 from transformers import AutoConfig
 
-from flashengine.backends import get_backend
+from flashengine.backends import detect_backend, get_backend, validate_backend_identity
 from flashengine.constraints import DEFAULT_BANNED_WORDS, normalize_banned_words, resolve_constraint_words
 from flashengine.models.registry import resolve_target_model
 from flashengine.precision import require_unquantized_checkpoint
@@ -77,7 +78,7 @@ class Config:
     gpu_memory_utilization: float = 0.9
     memory_budget_bytes: int = 0
     device_memory_reserve_bytes: int = 0
-    memory_workspace_bytes: int = 256 * 1024 * 1024
+    memory_workspace_bytes: int = 0
     graph_memory_reserve_bytes: int = 256 * 1024 * 1024
     device_ids: tuple[int, ...] = ()
     max_pending_requests: int = 1024
@@ -128,6 +129,7 @@ class Config:
     # verify），而接受长度 E 反而下降，两者交叉点随草稿宽度变化（实测 8B k=15 约
     # 10–12K；9B k=7 在 32K 内仍是草稿占优）。0 = 不启用。
     dflash_max_spec_context: int = 0
+    draft_window_size: int = 0
     spec_aux_layers: tuple[int, ...] = ()
     spec_method: str = ""
     draft_config: AutoConfig | None = None
@@ -154,6 +156,16 @@ class Config:
     dequant_int8_weights: bool = field(default=False, init=False)
 
     def __post_init__(self):
+        _profile = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
+        _marks = []
+        _mark_prev = time.perf_counter()
+
+        def _mark(label):
+            nonlocal _mark_prev
+            now = time.perf_counter()
+            _marks.append((label, now - _mark_prev))
+            _mark_prev = now
+
         self.banned_words = normalize_banned_words(self.banned_words)
         if type(self.constraint_ignore_spaces) is not bool:
             raise ValueError("constraint_ignore_spaces 必须为布尔值")
@@ -179,6 +191,11 @@ class Config:
             raise ValueError("decode_linear_backend 仅支持 functional/selective")
         if self.greedy_backend not in ("npu", "cpu"):
             raise ValueError("greedy_backend 仅支持 npu/cpu")
+        # Validate the backend before mutating the process environment.
+        requested_backend = detect_backend() if self.backend == "auto" else self.backend
+        if _profile:
+            _mark("backend_detect")
+        validate_backend_identity(requested_backend)
         if self.backend != "auto":
             os.environ["FLASHENGINE_BACKEND"] = self.backend
         # 显式传入的非默认值覆盖 env（保持默认值时不动 env，避免盖掉外部设置）。
@@ -186,7 +203,9 @@ class Config:
             os.environ["LITEQ_DECODE_LINEAR_BACKEND"] = self.decode_linear_backend
         if self.greedy_backend != "npu":
             os.environ["LITEQ_GREEDY_BACKEND"] = self.greedy_backend
-        self.backend_impl = get_backend()
+        self.backend_impl = get_backend(requested_backend)
+        if _profile:
+            _mark("backend_get")
         if (self.backend_impl.name != "ascend310p"
                 and (self.decode_linear_backend != "functional" or self.greedy_backend != "npu")):
             # 仅告警不失败：这两个开关只作用于 310P，其它后端保持既有行为。
@@ -217,6 +236,8 @@ class Config:
         self.model_config = self.target_adapter.model_config(self.hf_config)
         # 计算 dtype 必须是真正的 torch.dtype（多模态壳 config 的 None 在此兜底）。
         self.model_config.dtype = resolve_model_dtype(self.hf_config, self.model_config)
+        if _profile:
+            _mark("hf_config")
         # 加载期浮点守卫是进程级开关，按本次配置显式设定并复位，避免同进程内
         # 先构造 fp16_only 配置后影响后续默认配置；不开 fp16_only 时等价于不校验。
         from flashengine.utils.loader import set_require_float_weights
@@ -238,8 +259,9 @@ class Config:
             # planner 和模型必须读取同一个实际 dtype，不能只覆盖权重转换。
             self.model_config.dtype = requested
         if self.target_adapter.recurrent_state:
-            if self.tensor_parallel_size != 1:
-                raise NotImplementedError("带 recurrent 状态的目标模型当前要求 TP=1")
+            if (self.tensor_parallel_size != 1
+                    and getattr(self.target_adapter, "tp_candidate_plan", None) is None):
+                raise NotImplementedError("带 recurrent 状态的目标模型缺少已注册的 TP 分片方案")
             if self.enable_prefix_cache and not self.recurrent_prefix_cache_bytes:
                 print("[FlashEngine] Recurrent 前缀快照预算为 0，关闭 prefix cache。", flush=True)
                 self.enable_prefix_cache = False
@@ -254,6 +276,8 @@ class Config:
         self.max_model_len = min(
             self.max_model_len, self.model_config.max_position_embeddings
         )
+        if _profile:
+            _mark("limits")
         # RoPE 表准备上限跟随实际窗口（后端按它展开 cos/sin 全表），避免按
         # 检查点原始 max_position_embeddings（如 40960）白准备内存。
         self.model_config._liteq_max_position_embeddings = self.max_model_len
@@ -283,10 +307,16 @@ class Config:
                 "be at least max_model_len."
             )
 
+        if type(self.draft_window_size) is not int or self.draft_window_size < 0:
+            raise ValueError("draft_window_size must be a non-negative integer")
+        if self.draft_window_size and not self.spec_model:
+            raise ValueError("draft_window_size requires a block draft model")
         if self.spec_model:
-            if self.tensor_parallel_size != 1:
+            if self.tensor_parallel_size != 1 and not (
+                    self.backend_impl.parallel_policy.experimental_spec
+                    and os.getenv("FLASHENGINE_EXPERIMENTAL_TP_SPEC") == "1"):
                 raise NotImplementedError(
-                    "Speculative decoding currently requires tensor_parallel_size=1."
+                    "Experimental Ascend TP+DFlash requires FLASHENGINE_EXPERIMENTAL_TP_SPEC=1."
                 )
             if not os.path.isdir(self.spec_model):
                 raise ValueError(f"Draft model must be a local directory: {self.spec_model}")
@@ -303,6 +333,11 @@ class Config:
                 self.spec_adapter.can_sample_from_anchor
                 and getattr(self.draft_config, "sample_from_anchor", True)
             )
+            if self.draft_window_size:
+                if not self.spec_is_block_draft:
+                    raise ValueError("draft_window_size supports DFlash/DSpark only")
+                self.draft_config._flashengine_draft_window_size = min(self.draft_window_size, self.max_model_len)
+                self.draft_config.block_draft_requires_mask = True
             self.use_paged_draft = bool(
                 self.spec_is_block_draft
                 and self.backend_impl.supports_dflash_paged
@@ -314,6 +349,8 @@ class Config:
             self.spec_num_tokens = self.spec_adapter.configure_num_tokens(
                 self.draft_config, self.spec_num_tokens
             )
+            if self.draft_window_size and self.draft_config._flashengine_draft_window_size < self.spec_num_tokens + 1:
+                raise ValueError("draft_window_size must cover the speculative block")
             self.spec_aux_layers = self.target_adapter.resolve_aux_layers(
                 self.spec_method,
                 self.draft_config,
@@ -344,6 +381,8 @@ class Config:
                     f"Auxiliary layer index is out of range: {self.spec_aux_layers}."
                 )
 
+        if _profile:
+            _mark("spec_setup")
         self._resolve_quantization()
         require_supported(
             self.target_adapter.name,
@@ -354,6 +393,13 @@ class Config:
         )
         self.backend_impl.normalize_config(self)
         self.backend_impl.validate_config(self)
+        from flashengine.parallel.prefix import canonical_prefix_enabled
+        canonical_prefix_enabled(self)
+        if _profile:
+            _mark("support_validate")
+            print("[FlashEngine] Config build breakdown: " + ", ".join(
+                f"{name}={seconds * 1000:.1f}ms" for name, seconds in _marks
+            ) + f" (total={sum(s for _, s in _marks) * 1000:.1f}ms)", flush=True)
 
     def _resolve_quantization(self) -> None:
         """识别量化检查点格式（Ascend msmodelslim / AMD Quark），设置 quant_method。
@@ -377,9 +423,17 @@ class Config:
                 desc = json.load(f)
             self.quant_scheme = {k: v for k, v in desc.items() if isinstance(v, str)}
             self.quant_method = "w8a8"
+            if any(key.endswith(".weight") and scheme == "W8A8SC"
+                   for key, scheme in self.quant_scheme.items()):
+                if (self.backend_impl.name != "ascend310p" or self.target_adapter.name != "qwen3"
+                        or self.tensor_parallel_size != 1):
+                    raise NotImplementedError("W8A8SC requires a Qwen3 dense target on Ascend310P TP=1")
             self.hf_config.quant_scheme = self.quant_scheme
             if self.model_config is not None:
                 self.model_config.quant_scheme = self.quant_scheme
+                if any(key.endswith(".weight") and scheme == "W8A8SC"
+                       for key, scheme in self.quant_scheme.items()):
+                    self.model_config._flashengine_w8a8sc_target = True
             return
         quant_config = getattr(self.hf_config, "quantization_config", None)
         if isinstance(quant_config, dict) and quant_config.get("quant_method") == "quark":

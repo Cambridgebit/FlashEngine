@@ -16,16 +16,24 @@ except ImportError:
     torch = None
 
 
-def _load_model_functions(scan=False, scan_group=128, mm_half=False):
+def _load_model_functions(scan=False, scan_group=128, mm_half=False, solve_block=0,
+                          solve_mode="block"):
     source = Path(__file__).resolve().parents[1] / "flashengine" / "models" / "qwen3_5.py"
     tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    wanted = {"_l2norm", "_cached_eye", "_cached_triu_mask",
+              "chunk_gated_delta_rule", "_gdn_mm", "_gdn_solve_lower",
+              "_gdn_solve_lower_recursive"}
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name in {"_l2norm", "chunk_gated_delta_rule", "_gdn_mm"}]
-    if len(functions) != 3:
+                 and node.name in wanted]
+    if len(functions) != len(wanted):
         raise AssertionError("GDN functions missing from model source")
     module = ast.Module(body=functions, type_ignores=[])
     namespace = {"torch": torch, "F": F, "_GDN_SCAN": scan, "_GDN_SCAN_GROUP": scan_group,
-                 "_GDN_MM_HALF": mm_half}
+                 "_GDN_MM_HALF": mm_half, "_GDN_SOLVE_BLOCK": solve_block,
+                 "_GDN_SOLVE_MODE": solve_mode,
+                 "_GDN_STATIC_CACHE": {}, "_GDN_PROF_ACTIVE": False,
+                 "_gdn_prof_begin": lambda: 0.0,
+                 "_gdn_prof_end": lambda name, start: 0.0}
     exec(compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace)
     return namespace["chunk_gated_delta_rule"]
 
@@ -151,6 +159,36 @@ class ChunkGatedDeltaRuleTest(unittest.TestCase):
                             self.assertTrue(torch.isfinite(a).all().item(), name)
                             diff = (a.double() - b.double()).abs().max().item()
                             self.assertLessEqual(diff, tol, f"{variant} {name} {dtype} {length}: {diff:.3e}")
+
+    def test_block_solve_matches_row_loop(self):
+        row = _load_model_functions(scan=True, solve_block=0)
+        blocked = _load_model_functions(scan=True, solve_block=16)
+        for length in (1, 2, 15, 63, 64, 65, 129, 200):
+            inputs, generator = _inputs(length, torch.float16, 3000 + length)
+            initial = torch.randn(2, 4, 3, generator=generator).half()
+            want_out, want_state = row(*inputs, initial_state=initial.clone())
+            got_out, got_state = blocked(*inputs, initial_state=initial.clone())
+            for name, got, want in (("out", got_out, want_out), ("state", got_state, want_state)):
+                self.assertEqual(got.shape, want.shape, name)
+                self.assertTrue(torch.isfinite(got).all().item(), name)
+                diff = (got.float() - want.float()).abs().max().item()
+                self.assertLessEqual(diff, 2e-3, f"{name} len={length}: {diff:.3e}")
+
+    def test_recursive_solve_matches_row_loop(self):
+        row = _load_model_functions(scan=True, solve_block=0)
+        for mm_half in (False, True):
+            recursive = _load_model_functions(
+                scan=True, solve_block=16, solve_mode="recursive", mm_half=mm_half)
+            for length in (1, 2, 15, 63, 64, 65, 129, 200):
+                inputs, generator = _inputs(length, torch.float16, 4000 + length)
+                initial = torch.randn(2, 4, 3, generator=generator).half()
+                want_out, want_state = row(*inputs, initial_state=initial.clone())
+                got_out, got_state = recursive(*inputs, initial_state=initial.clone())
+                for name, got, want in (("out", got_out, want_out), ("state", got_state, want_state)):
+                    self.assertEqual(got.shape, want.shape, name)
+                    self.assertTrue(torch.isfinite(got).all().item(), name)
+                    diff = (got.float() - want.float()).abs().max().item()
+                    self.assertLessEqual(diff, 2e-3, f"recursive/{mm_half} {name} len={length}: {diff:.3e}")
 
     def test_inline_checkpoints_match_segmented_prefill(self):
         inputs, generator = _inputs(193, torch.float16, 52)

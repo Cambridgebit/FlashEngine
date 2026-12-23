@@ -9,10 +9,14 @@ conv/SSM 主槽、投机行槽与接受后回滚。只有 full_attention 层分�
 """
 
 import os
+import time
 from collections.abc import Callable
 
 import torch
-import torch.distributed as dist
+from flashengine.parallel.context import (
+    rank as parallel_rank,
+    world_size as parallel_world_size,
+)
 import torch.nn.functional as F
 from torch import nn
 
@@ -40,6 +44,46 @@ _GDN_SCAN_GROUP = int(os.environ.get("FLASHENGINE_GDN_SCAN_GROUP", "128") or 128
 # 或 fp16（操作数降到 fp16、累加仍在 fp32，纯速度换精度）。溢出风险由 l2norm/decay<=1 约束。
 _GDN_MM_HALF = os.environ.get("FLASHENGINE_GDN_MM", "fp32").lower() == "fp16"
 _GDN_STATE_DTYPE = torch.float16 if _GDN_MM_HALF else torch.float32
+# 前向替换求解 (I-A)X=I 的分块大小：每层把 64 次串行小算子折叠为
+# block 内 16 次（4 个对角块并行）加少量块间矩阵乘，减少 310P 上
+# 逐行小 kernel 的发射/编译开销。设 0 回退原始 64 行循环。
+_GDN_SOLVE_BLOCK = int(os.environ.get("FLASHENGINE_GDN_SOLVE_BLOCK", "16") or 0)
+# 三角求逆算法选择：recursive = 64x64 分块递归求逆（16x16 对角块内 fp32
+# 因子分解 (I-A)^-1 = Π(I+A^(2^j))，再递归合并 32/64 块）；block = 旧分块
+# 对角求解。两者全程 fp32；设 FLASHENGINE_GDN_SOLVE_BLOCK=0 回退逐行替换。
+_GDN_SOLVE_MODE = os.environ.get("FLASHENGINE_GDN_SOLVE_MODE", "recursive").strip().lower()
+# 诊断剖析（仅 FLASHENGINE_GDN_PROFILE=1 时开启；逐阶段 synchronize 取真实
+# 设备耗时，会显著拖慢 prefill，只用于定位耗时构成，不参与性能口径）。
+_GDN_PROF = os.environ.get("FLASHENGINE_GDN_PROFILE", "0") == "1"
+_GDN_PROF_MAX_TOKENS = int(
+    os.environ.get("FLASHENGINE_GDN_PROFILE_MAX_TOKENS", "4096") or 0)
+_GDN_PROF_ACTIVE = False
+_GDN_PROF_STATS: dict[str, list] = {}
+
+
+def _gdn_prof_sync():
+    try:
+        torch.npu.synchronize()
+    except Exception:
+        pass
+
+
+def _gdn_prof_begin():
+    if not _GDN_PROF_ACTIVE:
+        return 0.0
+    _gdn_prof_sync()
+    return time.perf_counter()
+
+
+def _gdn_prof_end(name: str, start: float):
+    if not _GDN_PROF_ACTIVE:
+        return 0.0
+    _gdn_prof_sync()
+    now = time.perf_counter()
+    row = _GDN_PROF_STATS.setdefault(name, [0, 0.0])
+    row[0] += 1
+    row[1] += (now - start) * 1000.0
+    return now
 
 # Qwen3.5 packed 权重重映射（repo 格式：检查点子串 → (参数子串, 分片号)）。
 # qkv/gate_up 与 qwen3.py 相同；GDN 条目对应 vllm qwen3_5.py
@@ -83,7 +127,31 @@ def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
     return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
 
 
-def _gdn_gating(a: torch.Tensor, b: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor):
+_GDN_STATIC_CACHE: dict = {}
+
+
+def _cached_eye(n: int, dtype, device):
+    key = ("eye", int(n), dtype, str(device))
+    tensor = _GDN_STATIC_CACHE.get(key)
+    if tensor is None or tensor.device != device:
+        tensor = torch.eye(n, dtype=dtype, device=device)
+        _GDN_STATIC_CACHE[key] = tensor
+    return tensor
+
+
+def _cached_triu_mask(chunk_size: int, device):
+    key = ("triu_mask", int(chunk_size), str(device))
+    tensor = _GDN_STATIC_CACHE.get(key)
+    if tensor is None or tensor.device != device:
+        tensor = torch.triu(
+            torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=device),
+            diagonal=0)
+        _GDN_STATIC_CACHE[key] = tensor
+    return tensor
+
+
+def _gdn_gating(a: torch.Tensor, b: torch.Tensor, A_log: torch.Tensor,
+                dt_bias: torch.Tensor, neg_exp_a: torch.Tensor | None = None):
     """GDN 门控：g = -exp(A_log)·softplus(a + dt_bias)（逐 v-head 标量，fp32）；
     beta = sigmoid(b)（模型 dtype，递归内再升 fp32）。
 
@@ -92,9 +160,111 @@ def _gdn_gating(a: torch.Tensor, b: torch.Tensor, A_log: torch.Tensor, dt_bias: 
     softplus(a.float() + dt_bias)，beta = b.sigmoid()）。fp32 计算防 fp16 下
     A → -inf（vllm 同款注释）。
     """
-    g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
+    if neg_exp_a is None:
+        neg_exp_a = -A_log.float().exp()
+    g = neg_exp_a * F.softplus(a.float() + dt_bias)
     beta = torch.sigmoid(b)
     return g, beta
+
+
+def _gdn_solve_lower_recursive(attn: torch.Tensor) -> torch.Tensor:
+    """64x64 严格下三角 (I-A)^-1 的 fp32 分块递归求逆。
+
+    16x16 对角块用 fp32 因子分解（3 次倍增 = 6 个批量小矩阵乘，替代 15 轮
+    4 算子串行递推）；随后 32x32 / 64x64 用 2x2 分块下三角求逆公式合并。
+    与旧 block16 相比发射数 ~100 -> ~28，全程 fp32 避免 fp16 幂次溢出。
+    """
+    lead = attn.shape[:-2]
+    blocks = attn.reshape(*lead, 4, 16, 4, 16)
+    diag = torch.stack(
+        [blocks[..., m, :, m, :] for m in range(4)], dim=-3
+    )  # [*lead, 4, 16, 16]
+    eye16 = _cached_eye(16, attn.dtype, attn.device)
+    q = diag
+    p = diag + eye16
+    for _ in range(3):
+        q = q @ q
+        p = p + p @ q
+    d0, d1, d2, d3 = (p[..., m, :, :] for m in range(4))
+    # 32x32: T10 = D1 @ A10 @ D0, T32 = D3 @ A32 @ D2（两条支路批量算）
+    off = torch.stack(
+        [blocks[..., 1, :, 0, :], blocks[..., 3, :, 2, :]], dim=0)
+    d_left = torch.stack([d1, d3], dim=0)
+    d_right = torch.stack([d0, d2], dim=0)
+    toff = (d_left @ off) @ d_right
+    zero = torch.zeros_like(d0)
+    t_tl = torch.cat([
+        torch.cat([d0, zero], dim=-1),
+        torch.cat([toff[0], d1], dim=-1),
+    ], dim=-2)
+    t_br = torch.cat([
+        torch.cat([d2, zero], dim=-1),
+        torch.cat([toff[1], d3], dim=-1),
+    ], dim=-2)
+    # 64x64: T_BL = T_BR @ A_BL @ T_TL
+    a_bl = blocks[..., 2:4, :, 0:2, :].reshape(*lead, 32, 32)
+    t_bl = t_br @ (a_bl @ t_tl)
+    zero32 = torch.zeros_like(t_tl)
+    return torch.cat([
+        torch.cat([t_tl, zero32], dim=-1),
+        torch.cat([t_bl, t_br], dim=-1),
+    ], dim=-2)
+
+
+def _gdn_solve_lower(attn: torch.Tensor, chunk_size: int, block: int) -> torch.Tensor:
+    """求严格下三角矩阵 A（attn）对应的 (I-A)^{-1}，返回含单位对角的结果。
+
+    原始逐行前向替换需 chunk_size-1 次串行小算子；分块后对角块内的
+    递推并行批处理（block-1 次），块间用矩阵乘组合。数学等价，仅改变
+    浮点结合顺序。
+    """
+    if block <= 0 or block >= chunk_size or chunk_size % block:
+        for i in range(1, chunk_size):
+            row = attn[..., i, :i].clone()
+            sub = attn[..., :i, :i].clone()
+            attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+        return attn + _cached_eye(chunk_size, attn.dtype, attn.device)
+    n_blocks = chunk_size // block
+    lead = attn.shape[:-2]
+    prof = _GDN_PROF_ACTIVE
+    t_prof = _gdn_prof_begin() if prof else 0.0
+    blocks = attn.reshape(*lead, n_blocks, block, n_blocks, block)
+    # [*lead, n_blocks, block, block] -> [n_blocks, *lead, block, block]
+    diag = torch.stack(
+        [blocks[..., m, :, m, :] for m in range(n_blocks)], dim=-3
+    ).movedim(-3, 0).contiguous().clone()
+    if prof:
+        t_prof = _gdn_prof_end("solve_extract_diag", t_prof)
+    for i in range(1, block):
+        row = diag[..., i, :i].clone()
+        sub = diag[..., :i, :i].clone()
+        diag[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+    diag = diag + _cached_eye(block, attn.dtype, attn.device)
+    if prof:
+        t_prof = _gdn_prof_end("solve_diag_loop", t_prof)
+    tblocks = [[None] * n_blocks for _ in range(n_blocks)]
+    for i in range(n_blocks):
+        tblocks[i][i] = diag[i]
+    for i in range(1, n_blocks):
+        for j in range(i):
+            acc = None
+            for k in range(j, i):
+                term = torch.matmul(blocks[..., i, :, k, :], tblocks[k][j])
+                acc = term if acc is None else acc + term
+            tblocks[i][j] = torch.matmul(diag[i], acc)
+    if prof:
+        t_prof = _gdn_prof_end("solve_offdiag", t_prof)
+    zero = torch.zeros_like(tblocks[0][0])
+    rows = [
+        torch.cat(
+            [tblocks[i][j] if j <= i else zero for j in range(n_blocks)], dim=-1
+        )
+        for i in range(n_blocks)
+    ]
+    out = torch.cat(rows, dim=-2)
+    if prof:
+        _gdn_prof_end("solve_assemble", t_prof)
+    return out
 
 
 def chunk_gated_delta_rule(
@@ -126,6 +296,8 @@ def chunk_gated_delta_rule(
     """
     if state_checkpoints and capture_state is None:
         raise ValueError("state_checkpoints require capture_state")
+    prof = _GDN_PROF_ACTIVE
+    t_prof = _gdn_prof_begin() if prof else 0.0
     initial_dtype = query.dtype
     if use_qk_l2norm_in_kernel:
         # q/k 逐头 L2 归一化在输入 dtype 内进行，随后整批升 fp32（与原版同序）
@@ -138,11 +310,12 @@ def chunk_gated_delta_rule(
     batch_size, num_heads, sequence_length, k_head_dim = key.shape
     v_head_dim = value.shape[-1]
     pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
-    query = F.pad(query, (0, 0, 0, pad_size))
-    key = F.pad(key, (0, 0, 0, pad_size))
-    value = F.pad(value, (0, 0, 0, pad_size))
-    beta = F.pad(beta, (0, pad_size))
-    g = F.pad(g, (0, pad_size))
+    if pad_size:
+        query = F.pad(query, (0, 0, 0, pad_size))
+        key = F.pad(key, (0, 0, 0, pad_size))
+        value = F.pad(value, (0, 0, 0, pad_size))
+        beta = F.pad(beta, (0, pad_size))
+        g = F.pad(g, (0, pad_size))
     total_sequence_length = sequence_length + pad_size
     scale = 1 / (query.shape[-1] ** 0.5)
     query = query * scale
@@ -154,27 +327,52 @@ def chunk_gated_delta_rule(
         x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, value, k_beta, v_beta)
     ]
     g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
+    mask = _cached_triu_mask(chunk_size, query.device)
+    # 同一批 fp16 操作数在多个矩阵乘间复用：只转一次，省去 _gdn_mm 重复 half cast。
+    def _mm(a, b, a_h=None, b_h=None):
+        if _GDN_MM_HALF and a.dtype == torch.float32:
+            return ((a.half() if a_h is None else a_h) @
+                    (b.half() if b_h is None else b_h)).float()
+        return a @ b
+    key_t = key.transpose(-1, -2)
+    key_t_h = key_t.half() if _GDN_MM_HALF else None
+    if prof:
+        t_prof = _gdn_prof_end("rule_prep", t_prof)
 
     # chunk 内衰减矩阵：decay_mask[i, j] = exp(g_i - g_j)（i ≥ j）
     g = g.cumsum(dim=-1)
     decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
-    # 求解 (I - L) w = v_beta 的前向替换循环（原版逐行移植，含 clone 语义）
-    attn = -(_gdn_mm(k_beta, key.transpose(-1, -2)) * decay_mask).masked_fill(mask, 0)
-    # 短 prefill 的末尾补零行在严格下三角矩阵中恒为零，无需求解；
-    # 多 chunk 时保留完整求解，避免改变任何真实行的运算顺序。
-    for i in range(1, min(chunk_size, sequence_length)):
-        row = attn[..., i, :i].clone()
-        sub = attn[..., :i, :i].clone()
-        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
-    value = _gdn_mm(attn, v_beta)
-    k_cumdecay = _gdn_mm(attn, k_beta * g.exp().unsqueeze(-1))
+    if prof:
+        t_prof = _gdn_prof_end("rule_decay", t_prof)
+    # 求解 (I - L) w = v_beta 的前向替换循环；分块路径把对角块递推并行化。
+    attn = -(_mm(k_beta, key_t, b_h=key_t_h) * decay_mask).masked_fill(mask, 0)
+    if prof:
+        t_prof = _gdn_prof_end("rule_attn", t_prof)
+    if _GDN_SOLVE_BLOCK and 0 < _GDN_SOLVE_BLOCK < chunk_size:
+        if _GDN_SOLVE_MODE == "recursive" and chunk_size == 64:
+            attn = _gdn_solve_lower_recursive(attn)
+        else:
+            attn = _gdn_solve_lower(attn, chunk_size, _GDN_SOLVE_BLOCK)
+    else:
+        # 短 prefill 的末尾补零行在严格下三角矩阵中恒为零，无需求解；
+        # 多 chunk 时保留完整求解，避免改变任何真实行的运算顺序。
+        for i in range(1, min(chunk_size, sequence_length)):
+            row = attn[..., i, :i].clone()
+            sub = attn[..., :i, :i].clone()
+            attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+        attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
+    if prof:
+        t_prof = _gdn_prof_end("rule_solve", t_prof)
+    attn_h = attn.half() if _GDN_MM_HALF else None
+    value = _mm(attn, v_beta, a_h=attn_h)
+    k_cumdecay = _mm(attn, k_beta * g.exp().unsqueeze(-1), a_h=attn_h)
     last_recurrent_state = (
         torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device)
         if initial_state is None
         else initial_state.to(value).unsqueeze(0)  # 差异②：[H, K, V] → [1, H, K, V]
     )
+    if prof:
+        t_prof = _gdn_prof_end("rule_apply", t_prof)
     n_chunks = total_sequence_length // chunk_size
     checkpoints = set(state_checkpoints)
     if _GDN_SCAN:
@@ -186,12 +384,20 @@ def chunk_gated_delta_rule(
         #   R_c = attn0_c value_c,          P_c = q_c exp(g_c) - attn0_c kcd_c
         decay_end = g[:, :, :, -1].exp()                                    # [1,H,NC]
         kg = (key * (g[:, :, :, -1, None] - g).exp().unsqueeze(-1)).transpose(-1, -2)  # [1,H,NC,K,CS]
-        eye_k = torch.eye(k_head_dim, dtype=value.dtype, device=value.device)
-        mm = (decay_end[..., None, None] * eye_k - _gdn_mm(kg, k_cumdecay)).contiguous()
-        nn = _gdn_mm(kg, value)
-        attn0 = (_gdn_mm(query, key.transpose(-1, -2)) * decay_mask).contiguous()    # [1,H,NC,CS,CS]
-        rr = _gdn_mm(attn0, value)
-        pp = (query * g.exp().unsqueeze(-1) - _gdn_mm(attn0, k_cumdecay)).contiguous()
+        eye_k = _cached_eye(k_head_dim, value.dtype, value.device)
+        kg_h = kg.half() if _GDN_MM_HALF else None
+        kcd_h = k_cumdecay.half() if _GDN_MM_HALF else None
+        value_h = value.half() if _GDN_MM_HALF else None
+        mm = (decay_end[..., None, None] * eye_k - _mm(
+            kg, k_cumdecay, a_h=kg_h, b_h=kcd_h)).contiguous()
+        nn = _mm(kg, value, a_h=kg_h, b_h=value_h)
+        attn0 = (_mm(query, key_t, b_h=key_t_h) * decay_mask).contiguous()    # [1,H,NC,CS,CS]
+        attn0_h = attn0.half() if _GDN_MM_HALF else None
+        rr = _mm(attn0, value, a_h=attn0_h, b_h=value_h)
+        pp = (query * g.exp().unsqueeze(-1) - _mm(
+            attn0, k_cumdecay, a_h=attn0_h, b_h=kcd_h)).contiguous()
+        if prof:
+            t_prof = _gdn_prof_end("rule_scan_prep", t_prof)
         # 分组：组内批量算 M/N 并递推，组间只传状态。分组上限决定中间张量（M、state）
         # 的显存峰值，超长输入靠多组串接，正确性与单组完全一致。
         group = max(1, _GDN_SCAN_GROUP)
@@ -202,18 +408,27 @@ def chunk_gated_delta_rule(
             width = stop - start
             g_mm = mm[:, :, start:stop]
             g_nn = nn[:, :, start:stop]
-            states = torch.empty(
-                batch_size, num_heads, width, k_head_dim, v_head_dim,
-                dtype=value.dtype, device=value.device,
-            )
+            if _GDN_MM_HALF and g_mm.dtype == torch.float32:
+                g_mm_ops = g_mm.half().unbind(dim=2)
+            else:
+                g_mm_ops = g_mm.unbind(dim=2)
+            g_nn_ops = g_nn.unbind(dim=2)
+            half_state = _GDN_MM_HALF and state.dtype == torch.float32
+            state_list = []
             for i in range(width):
-                states[:, :, i] = state
-                state = _gdn_mm(g_mm[:, :, i], state) + g_nn[:, :, i]
+                state_list.append(state)
+                if half_state:
+                    state = (g_mm_ops[i] @ state.half()).float() + g_nn_ops[i]
+                else:
+                    state = (g_mm_ops[i] @ state) + g_nn_ops[i]
                 offset = (start + i + 1) * chunk_size
                 if offset in checkpoints:
                     state = capture_state(offset, state.squeeze(0)).unsqueeze(0)
+            states = torch.stack(state_list, dim=2)
             core_attn_out[:, :, start:stop] = rr[:, :, start:stop] + _gdn_mm(pp[:, :, start:stop], states)
         last_recurrent_state = state
+        if prof:
+            t_prof = _gdn_prof_end("rule_scan_loop", t_prof)
     else:
         core_attn_out = torch.zeros_like(value)
 
@@ -233,10 +448,14 @@ def chunk_gated_delta_rule(
             if offset in checkpoints:
                 last_recurrent_state = capture_state(
                     offset, last_recurrent_state.squeeze(0)).unsqueeze(0)
+        if prof:
+            t_prof = _gdn_prof_end("rule_scan_loop", t_prof)
 
     core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])
     core_attn_out = core_attn_out[:, :, :sequence_length]
     core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
+    if prof:
+        _gdn_prof_end("rule_tail", t_prof)
     # 差异①：去掉 batch 维（恒为 1）
     return core_attn_out.squeeze(0), last_recurrent_state.squeeze(0)
 
@@ -258,7 +477,7 @@ class Qwen3_5Attention(nn.Module):
 
     def __init__(self, config) -> None:
         super().__init__()
-        tp_size = dist.get_world_size()
+        tp_size = parallel_world_size()
         self.total_num_heads = config.num_attention_heads
         self.total_num_kv_heads = config.num_key_value_heads
         assert self.total_num_heads % tp_size == 0
@@ -347,8 +566,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def __init__(self, config) -> None:
         super().__init__()
-        self.tp_rank = dist.get_rank()
-        tp_size = dist.get_world_size()
+        self.tp_rank = parallel_rank()
+        tp_size = parallel_world_size()
+        self.tp_size = tp_size
         self.hidden_size = config.hidden_size
         self.total_num_k_heads = config.linear_num_key_heads
         self.total_num_v_heads = config.linear_num_value_heads
@@ -412,7 +632,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if output_gate_type == "swish":
             output_gate_type = "silu"  # vllm L453-454 同款别名归一
         self.norm = RMSNormGated(self.head_v_dim, eps=self.rms_norm_eps, activation=output_gate_type)
-        self.out_proj = RowParallelLinear(self.value_dim, self.hidden_size, bias=False)
+        self.out_proj = RowParallelLinear(
+            self.total_num_v_heads * self.head_v_dim, self.hidden_size, bias=False)
 
         # 状态池切片（引擎注入；占位空张量与 Attention.k_cache 哨兵同款）
         self.backend = get_backend()
@@ -421,11 +642,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _conv_weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
         # 检查点实测 [conv_dim_full, 1, K]（transformers nn.Conv1d 保存形态，3D）；
-        # 兼容 2D [conv_dim_full, K]（vllm 检查点口径）——统一 narrow 后落成
-        # 本地 [conv_dim_local, 1, K]（深度可分离，dim 1 恒为 1）。
+        # 兼容 2D [conv_dim_full, K]（vllm 检查点口径）——统一到 3D 后按
+        # [q|k|v] 三段分别 TP 分片（与 in_proj_qkv 的打包分片顺序一致）；
+        # 不能整段 contiguous chunk：TP=2 时前半会变成 [q_all|k_all]，v 丢失。
         w = loaded_weight.unsqueeze(1) if loaded_weight.ndim == 2 else loaded_weight
-        shard = param.data.size(0)
-        param.data.copy_(w.narrow(0, self.tp_rank * shard, shard))
+        total_key_dim = self.total_num_k_heads * self.head_k_dim
+        total_value_dim = self.total_num_v_heads * self.head_v_dim
+        q, k, v = w.split([total_key_dim, total_key_dim, total_value_dim], dim=0)
+        local = torch.cat([
+            part.chunk(self.tp_size, dim=0)[self.tp_rank] for part in (q, k, v)
+        ], dim=0)
+        param.data.copy_(local)
 
     def _head_param_weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
         # A_log / dt_bias：检查点 [total_v_heads] → 本地 [v_heads]（逐头 narrow）
@@ -439,6 +666,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     # prefill 逐序列执行；decode 与 verify 行段在设备图中保持静态形状。
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         ctx = get_context()
+        prof = _GDN_PROF_ACTIVE and ctx.is_prefill
+        t_prof = _gdn_prof_begin() if prof else 0.0
+
+        # 消融/holding 缓存：-exp(A_log) 与 dt_bias 不随前向变化（权重加载后
+        # 固定），按参数版本缓存；原式在 `g` 的乘法顺序保持逐位一致。
+        gate_cache = getattr(self, "_gdn_gate_cache", None)
+        gate_key = (self.A_log.data_ptr(), self.A_log._version,
+                    self.dt_bias.data_ptr(), self.dt_bias._version)
+        if gate_cache is None or gate_cache[0] != gate_key:
+            gate_cache = (
+                gate_key,
+                -self.A_log.detach().float().exp(),
+                self.dt_bias.detach(),
+            )
+            self._gdn_gate_cache = gate_cache
+        self._gdn_neg_exp_a, self._gdn_dt_bias = gate_cache[1], gate_cache[2]
 
         # ---- 投影（整批一次）----
         qkvz = self.in_proj_qkvz(hidden_states)
@@ -448,6 +691,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         mixed_qkv, z = qkvz.split([qkv_size, self.value_dim], dim=-1)
         z = z.view(-1, self.num_v_heads, self.head_v_dim)
         b, a = ba.chunk(2, dim=-1)  # [n, H]，检查点顺序 [b, a]
+        if prof:
+            t_prof = _gdn_prof_end("gdn_proj", t_prof)
 
         if ctx.gdn_state_mode == "row":
             # DFlash verify 逐行落槽（阶段2）：slots=写基址、carry_slots=行 0 读槽
@@ -471,9 +716,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 core = self._forward_decode(
                     mixed_qkv, b, a, slots, has_initial, ctx.gdn_host_slots)
+        if prof:
+            t_prof = _gdn_prof_end("gdn_core_total", t_prof)
         # 输出归一化：逐 (token, v-head) 的 RMSNormGated（norm(o) * silu(z)）→ out_proj
         core = self.norm(core, z)
-        return self.out_proj(core.flatten(1, -1))
+        if prof:
+            t_prof = _gdn_prof_end("gdn_norm_gate", t_prof)
+        out = self.out_proj(core.flatten(1, -1))
+        if prof:
+            t_prof = _gdn_prof_end("gdn_out_proj", t_prof)
+        return out
 
     def _forward_prefill(
         self,
@@ -504,20 +756,25 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         for i in range(n_seqs):
             s0, s1 = cu[i], cu[i + 1]
             seq_len = s1 - s0
+            t_prof = _gdn_prof_begin() if _GDN_PROF_ACTIVE else 0.0
             x_i = mixed_qkv[s0:s1].transpose(0, 1).unsqueeze(0)  # [1, conv_dim, L]
             slot = slots_l[i]
             # 因果卷积：零初始态 = 左补 state_len 个零后 valid 卷积
             #（等价 vllm causal_conv1d_fn 的 padding=K-1 取前 L；有初始态 = 左拼槽内
             # raw 窗口，spec verify 行经 gdn_has_initial 消费）。
+            slot_range = slice(slot, slot + 1)
             if init_l[i]:
-                x_ext = torch.cat([self.conv_cache[slot].unsqueeze(0), x_i], dim=-1)
+                x_ext = torch.cat([self.conv_cache[slot_range], x_i], dim=-1)
             else:
                 x_ext = F.pad(x_i, (state_len, 0))
             conv_out = self.backend.gdn_causal_conv1d(x_ext, conv_w)[:, :, :seq_len]
             conv_out = self._act(conv_out)
             # conv 末态 = 未过卷积/激活的 raw 输入末 state_len 窗
             #（vllm causal_conv1d_fn / transformers causal_conv1d_update 均存 raw 窗口）
-            self.conv_cache[slot] = x_ext[0, :, -state_len:].to(self.conv_cache.dtype)
+            self.conv_cache[slot_range].copy_(
+                x_ext[:, :, -state_len:].to(self.conv_cache.dtype))
+            if _GDN_PROF_ACTIVE:
+                t_prof = _gdn_prof_end("gdn_conv", t_prof)
 
             # 拆 q/k/v（conv 后）并按头展开
             qkv_i = conv_out.squeeze(0).transpose(0, 1)  # [L, conv_dim]
@@ -530,7 +787,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 q = q.repeat_interleave(self.gqa_ratio, dim=1)
                 k = k.repeat_interleave(self.gqa_ratio, dim=1)
 
-            g, beta = _gdn_gating(a[s0:s1], b[s0:s1], self.A_log, self.dt_bias)
+            g, beta = _gdn_gating(a[s0:s1], b[s0:s1], self.A_log, self._gdn_dt_bias,
+                                  neg_exp_a=self._gdn_neg_exp_a)
+            if _GDN_PROF_ACTIVE:
+                t_prof = _gdn_prof_end("gdn_split_gating", t_prof)
             fused = getattr(self.backend, "supports_fused_gdn_prefill", False)
             if fused:
                 q = (_l2norm(q).float() * self.head_k_dim ** -0.5).contiguous()
@@ -567,16 +827,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                         q[begin:end].unsqueeze(0), k[begin:end].unsqueeze(0),
                         v[begin:end].unsqueeze(0), g[begin:end].unsqueeze(0),
                         beta[begin:end].unsqueeze(0),
-                        initial_state=self.ssm_cache[slot] if initial else None,
+                        initial_state=(self.ssm_cache[slot_range][0]
+                                       if initial else None),
                         state_checkpoints=inline_checkpoints,
                         capture_state=capture_state)
-                    self.ssm_cache[slot] = final_state.to(self.ssm_cache.dtype)
+                    self.ssm_cache[slot_range].copy_(
+                        final_state.unsqueeze(0).to(self.ssm_cache.dtype))
                 core[s0 + begin:s0 + end] = o_i.to(core.dtype)
                 if end in checkpoints:
                     ctx.gdn_prefix_capture(
                         self.prefix_layer_index, i, end,
-                        x_ext[0, :, end:end + state_len], self.ssm_cache[slot])
+                        x_ext[0, :, end:end + state_len],
+                        self.ssm_cache[slot_range][0])
                 begin = end
+            if _GDN_PROF_ACTIVE:
+                t_prof = _gdn_prof_end("gdn_chunk_rule", t_prof)
         return core
 
     def _forward_decode(
@@ -615,7 +880,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             q = q.repeat_interleave(self.gqa_ratio, dim=1)
             k = k.repeat_interleave(self.gqa_ratio, dim=1)
 
-        g, beta = _gdn_gating(a, b, self.A_log, self.dt_bias)  # [n, H]（g fp32）
+        g, beta = _gdn_gating(a, b, self.A_log, self._gdn_dt_bias,
+                              neg_exp_a=self._gdn_neg_exp_a)  # [n, H]（g fp32）
         # q/k 逐头 L2 归一化（输入 dtype 内）→ fp32；q 另乘 1/sqrt(head_k)
         #（transformers torch_recurrent_gated_delta_rule L343-353 同序）
         q = _l2norm(q).float() * self.head_k_dim ** -0.5
@@ -623,7 +889,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if getattr(self.backend, "supports_fused_gdn", False):
             return self.backend.gdn_recurrent(q, k, v, g, beta, self.ssm_cache,
                                               slots, initial=has_initial)
-        v = v.float()
+        beta = beta.float()
+        # v 来自非连续 QKV 切片；float() 会保留跨步布局，逐行减法退化 StridedSlice。
+        v = v.float().contiguous()
         # 状态读入 + 无初始态行清零（torch.where 无 host 同步，图安全；零张量
         # 预分配复用，省掉每层 zeros_like 的 2MB 物化写，位等）
         state = torch.index_select(self.ssm_cache, 0, idx)  # [n, H, K, V] fp32
@@ -713,14 +981,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             q = q.view(seg, self.num_k_heads, self.head_k_dim)
             k = k.view(seg, self.num_k_heads, self.head_k_dim)
             v = v.view(seg, self.num_v_heads, self.head_v_dim)
+            # L2 归一化逐头独立，先在 key 头上算再展开 GQA，删去一半 head 上的归约与逐元素 kernel。
+            q = _l2norm(q)
+            k = _l2norm(k)
             if self.gqa_ratio > 1:
-                q = q.repeat_interleave(self.gqa_ratio, dim=1)
-                k = k.repeat_interleave(self.gqa_ratio, dim=1)
-            g, beta = _gdn_gating(a[s0:s1], b[s0:s1], self.A_log, self.dt_bias)
+                q = q.unsqueeze(2).expand(
+                    seg, self.num_k_heads, self.gqa_ratio, self.head_k_dim
+                ).reshape(seg, self.num_v_heads, self.head_k_dim)
+                k = k.unsqueeze(2).expand(
+                    seg, self.num_k_heads, self.gqa_ratio, self.head_k_dim
+                ).reshape(seg, self.num_v_heads, self.head_k_dim)
+            g, beta = _gdn_gating(a[s0:s1], b[s0:s1], self.A_log, self._gdn_dt_bias,
+                                  neg_exp_a=self._gdn_neg_exp_a)
             # ---- 逐行递归（单步公式 = _forward_decode 循环体，fp32）----
-            q = _l2norm(q).float() * self.head_k_dim ** -0.5  # [seg, H, K]
-            k = _l2norm(k).float()
-            v = v.float()
+            q = q.float() * self.head_k_dim ** -0.5  # [seg, H, K]
+            k = k.float()
+            beta = beta.float()  # 循环内 beta[j] 直接与 fp32 delta 相乘，避免逐行 Cast
+            v = v.float().contiguous()  # 去掉 QKV 跨步切片，避免逐行 Sub 走 StridedSlice
             # g 的 exp 整段一次（逐行 g[j].exp() 与 g.exp()[j] 位等，省 seg-1 次小算子）
             g_exp = g.exp()
             state = ssm_carry[i]  # [H, K, V] fp32（读槽①已 gather）
@@ -734,6 +1011,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 # 逐行直写验证槽：省掉 stack(seg×2MB) 与整段切片写的二次搬运
                 self.ssm_cache[base_l[i] + j] = state
                 outs.append((state * q[j].unsqueeze(-1)).sum(dim=-2))
+                if self.ssm_cache.dtype != torch.float32:
+                    # 单步 decode 每 token 都经状态池 dtype 舍入后再读回；
+                    # fp16/bf16 状态池下 verify 逐行也必须保持同一舍入，避免 base↔spec 漂移。
+                    state = state.to(self.ssm_cache.dtype)
             core[s0:s1] = torch.stack(outs).to(core.dtype)
         return core
 
@@ -752,7 +1033,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if self.gqa_ratio > 1:
             q = q.repeat_interleave(self.gqa_ratio, dim=1)
             k = k.repeat_interleave(self.gqa_ratio, dim=1)
-        g, beta = _gdn_gating(a, b, self.A_log, self.dt_bias)
+        g, beta = _gdn_gating(a, b, self.A_log, self._gdn_dt_bias,
+                              neg_exp_a=self._gdn_neg_exp_a)
         q = _l2norm(q).float() * self.head_k_dim ** -0.5
         k = _l2norm(k).float()
         return self.backend.gdn_recurrent(q, k, v, g, beta, self.ssm_cache,
@@ -846,14 +1128,26 @@ class Qwen3_5Model(nn.Module):
         conv 用模型 dtype，ssm 用 config mamba_ssm_dtype（Qwen3.5-2B = float32）。
         """
         cfg = self.config
-        conv_dim = (
-            2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim
-            + cfg.linear_num_value_heads * cfg.linear_value_head_dim
-        )
+        if self.gdn_layers:
+            # TP 下各 rank 的状态池只保存本 rank 的头分片，形状必须取自
+            # 实际层模块（本地分片后），不能直接用完整 checkpoint 配置。
+            layer = self.gdn_layers[0]
+            conv_dim = layer.conv_dim
+            num_v_heads = layer.num_v_heads
+            head_k_dim = layer.head_k_dim
+            head_v_dim = layer.head_v_dim
+        else:
+            conv_dim = (
+                2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim
+                + cfg.linear_num_value_heads * cfg.linear_value_head_dim
+            )
+            num_v_heads = cfg.linear_num_value_heads
+            head_k_dim = cfg.linear_key_head_dim
+            head_v_dim = cfg.linear_value_head_dim
         ssm_dtype_name = getattr(cfg, "mamba_ssm_dtype", "float32")
         return {
             "conv_shape": (conv_dim, cfg.linear_conv_kernel_dim - 1),
-            "ssm_shape": (cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim),
+            "ssm_shape": (num_v_heads, head_k_dim, head_v_dim),
             "conv_dtype": self.embed_tokens.weight.dtype,
             "ssm_dtype": {
                 "float32": torch.float32,
@@ -867,22 +1161,43 @@ class Qwen3_5Model(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        global _GDN_PROF_ACTIVE
         capture = bool(self.aux_hidden_state_layers)
         aux_states = {} if capture else None
+        prof = (_GDN_PROF and bool(get_context().is_prefill)
+                and (not _GDN_PROF_MAX_TOKENS
+                     or int(input_ids.numel()) <= _GDN_PROF_MAX_TOKENS))
+        _GDN_PROF_ACTIVE = prof
+        if prof:
+            _GDN_PROF_STATS.clear()
+            t_prof = _gdn_prof_begin()
         hidden_states = self.embed_tokens(input_ids)
+        if prof:
+            t_prof = _gdn_prof_end("model_embed", t_prof)
         residual = None
         for idx, layer in enumerate(self.layers):
+            t_layer = _gdn_prof_begin() if prof else 0.0
             hidden_states, residual = layer(positions, hidden_states, residual)
+            if prof:
+                t_prof = _gdn_prof_end("layer_" + layer.layer_type, t_layer)
             # 层输出口径（区别于 qwen3.py 的层输入口径）：记录该层完整输出（含残差），
             # 对齐 vllm EagleModelMixin._maybe_add_hidden_state = hidden_states + residual
             #（models/interfaces.py L1349-1359）。
             if capture and idx in self.aux_hidden_state_layers:
                 aux_states[idx] = hidden_states if residual is None else hidden_states + residual
+        if prof:
+            t_prof = _gdn_prof_begin()
         hidden_states, _ = self.norm(hidden_states, residual)
         if capture:
             # 按 draft/配置声明的顺序拼接，不把任意显式层列表擅自排序。
-            return hidden_states, torch.cat([aux_states[idx] for idx in self.aux_hidden_state_layers], dim=-1)
-        return hidden_states
+            ret = hidden_states, torch.cat([aux_states[idx] for idx in self.aux_hidden_state_layers], dim=-1)
+        else:
+            ret = hidden_states
+        if prof:
+            _gdn_prof_end("model_final_norm", t_prof)
+            summary = " ".join(f"{k}={v[1] / max(v[0], 1):.2f}ms" for k, v in _GDN_PROF_STATS.items())
+            print(f"[gdn_prof] {summary}", flush=True)
+        return ret
 
 
 class Qwen3_5ForCausalLM(nn.Module):
@@ -971,7 +1286,9 @@ class Qwen3_5ForCausalLM(nn.Module):
                 name = name[len("model."):]
             if name.startswith("lm_head."):
                 if not self.config.tie_word_embeddings:
-                    default_weight_loader(self.get_parameter(name), loaded_weight)
+                    param = self.get_parameter(name)
+                    loader = getattr(param, "weight_loader", default_weight_loader)
+                    loader(param, loaded_weight)
                     record(name)
                 continue
             if ".mlp.experts." in name:

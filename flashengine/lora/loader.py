@@ -80,6 +80,7 @@ def load_adapter_tensors(path: str) -> dict[str, tuple[torch.Tensor, torch.Tenso
     张量保持 fp32（CPU），由 manager 在装载进设备栈时再折缩放并转 dtype。
     """
     from safetensors import safe_open
+    from flashengine.utils.loader import get_cpu_tensor
 
     model_file = os.path.join(path, "adapter_model.safetensors")
     if not os.path.isfile(model_file):
@@ -89,9 +90,9 @@ def load_adapter_tensors(path: str) -> dict[str, tuple[torch.Tensor, torch.Tenso
     with safe_open(model_file, "pt") as handle:
         for key in handle.keys():
             if key.endswith(".lora_A.weight"):
-                a_map[_engine_path(key[: -len(".lora_A.weight")])] = handle.get_tensor(key).float()
+                a_map[_engine_path(key[: -len(".lora_A.weight")])] = get_cpu_tensor(handle, key).float()
             elif key.endswith(".lora_B.weight"):
-                b_map[_engine_path(key[: -len(".lora_B.weight")])] = handle.get_tensor(key).float()
+                b_map[_engine_path(key[: -len(".lora_B.weight")])] = get_cpu_tensor(handle, key).float()
     out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     for module in a_map:
         if module not in b_map:

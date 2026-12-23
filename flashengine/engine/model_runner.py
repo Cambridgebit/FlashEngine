@@ -16,12 +16,10 @@ from multiprocessing.shared_memory import SharedMemory
 from flashengine.backends.graph import DecodeGraphPlan
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
 
-# 诊断开关：打印 spec 图轮的分阶段耗时（同步计时，仅供定位长停顿，勿常开）。
-_DF_PROF = os.getenv("FLASHENGINE_DF_PROF", "0") == "1"
 from flashengine.config import Config
 from flashengine.engine.block_manager import BlockManager
 from flashengine.engine.sequence import Sequence
-from flashengine.engine.memory import MemoryBudgetError, plan_kv_memory
+from flashengine.engine.memory import MemoryBudgetError, plan_kv_memory, audit_weight_storage, graph_memory_delta
 from flashengine.layers.sampler import Sampler
 from flashengine.utils.context import set_context, get_context, reset_context
 # 只导入无依赖的上下文模块，避免与 layers/backends 形成循环。
@@ -179,32 +177,81 @@ class ModelRunner:
         self.rank = rank
         self.event = event
         self.backend = config.backend_impl
+        # 权重构建/装载只依赖 config 声明的 rank/world_size；HCCL 进程组延后
+        # 到两 rank 都完成装载、进入 warmup 前再初始化，避免 rank1 还在导入
+        # torch_npu/flashengine 时 rank0 空等，并让两 rank 的磁盘读取错开。
+        from flashengine.parallel.context import (
+            ParallelContext, clear_parallel_override, set_parallel_override,
+        )
+        set_parallel_override(rank, self.world_size)
+        self.parallel = None
+        self._store_dir = None
+        self._owns_process_group = False
+        self.require_native_decode_graph = os.getenv("FLASHENGINE_REQUIRE_DECODE_GRAPH") == "1"
+        if self.require_native_decode_graph and (
+            self.backend.name != "ascend310p" or config.spec_model
+            or config.enforce_eager or config.tensor_parallel_size != 1
+        ):
+            raise ValueError("Strict decode graph requires Ascend310P TP1, no speculative model and no eager mode")
         self.dflash_paged = config.use_paged_draft
+        from flashengine.speculative.draft_ring import DraftRing
+        window = getattr(config, "draft_window_size", 0)
+        self._df_ring = (DraftRing(min(window, config.max_model_len),
+                                   config.spec_num_tokens + 1, self.block_size)
+                         if window and config.spec_is_block_draft else None)
         self._df_paged_windows = {}
         self._df_paged_graph_buffers = {}
+        self._df_ring_host_buffers = {}
         self._df_legacy_limits = {}
+        self._verify_policy = self.backend.verify_policy(config)
+        self._spec_multiquery_verify = not self._verify_policy.per_query
+        self._spec_device_expand_verify = self._verify_policy.device_expand
         if self.dflash_paged:
             from flashengine.speculative.registry import block_draft_attention
             for causal, window in block_draft_attention(config.draft_config):
                 limit = self.backend.dflash_legacy_page_limit(self.block_size, causal, window)
                 if limit is not None:
                     self._df_legacy_limits[causal, window] = limit
+                    if self._df_ring is not None:
+                        needed = ((window or self._df_ring.window) + (config.spec_num_tokens + (0 if config.spec_sample_from_anchor else 1))
+                                  + 2 * self.block_size - 3) // self.block_size
+                        if needed > limit:
+                            raise ValueError("Draft window exceeds backend page limit")
+                elif self._df_ring is not None:
+                    raise ValueError("Paged draft ring requires window metadata support")
         self._df_legacy_graph_pages = (
-            min(config.max_model_len, 40960) + self.block_size - 1
+            config.max_model_len + self.block_size - 1
         ) // self.block_size
+        self._df_target_graph_pages = (self._verify_policy.graph_pages
+                                       or self._df_legacy_graph_pages)
         # 上下文分桶：块草稿稠密路径的缓冲宽度、以及传给分页注意力算子的上下文上界，
         # 都按本批实际长度选桶。直接传整卡 max_model_len 会让 1.2K 的请求也按 32768 宽
         # 做 cat/repeat_interleave/softmax（实测每轮 516ms，2K 配置同样负载只要 170ms）。
         self._df_ctx_active = None
         self._df_ctx_width = 0
+        self._df_profile_enabled = (config.spec_is_block_draft and
+                                    os.environ.get("FLASHENGINE_SPEC_PROFILE", "0") == "1")
+        self._df_profile_events = None
+        self._df_graph_events = {}
+        self._df_profile_stats = {}
+        self._prefill_profile_stats = {}
+        self._df_meta_profile_stats = {}
+        self._readback_profile_stats = {}
         self._df_ctx_pools: dict = {}
         self._df_ctx_buckets: list[int] = []
         if (config.spec_is_block_draft and not config.use_paged_draft
                 and os.environ.get("FLASHENGINE_DFLASH_CTX_BUCKETS", "1") != "0"):
             full_ctx = int(config.max_model_len)
-            ladder = os.environ.get("FLASHENGINE_DFLASH_CTX_LADDER", "2048")
-            widths = sorted({int(x) for x in ladder.split(",") if x.strip()})
-            self._df_ctx_buckets = [w for w in widths if 0 < w < full_ctx] + [full_ctx]
+            from flashengine.speculative.graph_policy import context_buckets
+            ladder = os.environ.get("FLASHENGINE_DFLASH_CTX_LADDER")
+            if ladder is None:
+                ladder = self._verify_policy.context_ladder
+            self._df_ctx_buckets = context_buckets(
+                full_ctx, self.backend.name, self._df_ring is not None, ladder)
+        from flashengine.speculative.graph_policy import capture_full_context
+        self._df_capture_full = capture_full_context(
+            self._df_ctx_buckets, self.backend.name,
+            os.environ.get("FLASHENGINE_DFLASH_CTX_FULL"))
         self.paged_context_attn = self.backend.supports_paged_context_attn
         draft_rows = (
             config.spec_num_tokens
@@ -269,19 +316,15 @@ class ModelRunner:
              ('ctx_cu', M + 1), ('bt', M * W), ('topks', M)],
             [('temperatures', M), ('top_ps', M)], device=self.device)
 
-        self.backend.set_device(config.device_ids[rank])
-        self._owns_process_group = False
-        if dist.is_initialized():
-            raise RuntimeError("每个引擎必须在独立进程中拥有自己的分布式进程组")
-        if self.world_size == 1:
-            self._store_dir = tempfile.TemporaryDirectory(prefix="flashengine-dist-")
-            rendezvous = (Path(self._store_dir.name) / "store").as_uri()
-        else:
-            rendezvous = f"tcp://localhost:{config.hccl_port}"
-        dist.init_process_group(self.backend.dist_name, rendezvous,
-                                world_size=self.world_size, rank=rank)
-        self._owns_process_group = True
-        self._memory_baseline = self.backend.memory_stats()["allocated_bytes.all.current"]
+        stats = self.backend.memory_stats()
+        self._memory_baseline = stats["allocated_bytes.all.current"]
+        self._reserved_baseline = stats.get("reserved_bytes.all.current", self._memory_baseline)
+        self._overlap_host = None
+        self._overlap_pending = None
+        self._readback_host = {}
+        self._readback_event = None
+        self._host_profile_enabled = os.environ.get("FLASHENGINE_SPEC_PROFILE", "0") == "1"
+        self._call_profile = {}
         self.memory_stages = {}
         default_dtype = torch.get_default_dtype()
         if self.backend.default_dtype is not None and self.backend.default_dtype != config.model_config.dtype:
@@ -295,10 +338,32 @@ class ModelRunner:
         torch.set_default_device(self.device)
         model_load_t0 = time.perf_counter()
         self.target_adapter = config.target_adapter
+        build_t0 = time.perf_counter()
         self.model = self.target_adapter.build(hf_config)
+        self.startup_stats["model_build_s"] = time.perf_counter() - build_t0
+        target_load_t0 = time.perf_counter()
         self.target_adapter.load_weights(
             self.model, config.model,
             dequant=config.dequant_int8_weights, dtype=self.dtype)
+        self.startup_stats["target_load_s"] = time.perf_counter() - target_load_t0
+        # Ascend 310P: 目标权重 NZ 转换异步下发，提前到草稿装载之前排队，让 NPU
+        # 在 CPU 读取/转换草稿权重期间完成目标 NZ cast（隐藏进 pre-HCCL 等待）。
+        # 草稿构造只共享目标 embed_tokens 与 lm_head.weight（ParallelLMHead 只
+        # 附加 weight_nz，不改 weight 数据），因此可提前。
+        early_target_optimize = (
+            self.backend.name == "ascend310p"
+            and os.environ.get("FLASHENGINE_EARLY_TARGET_OPTIMIZE", "1").strip().lower()
+            not in ("0", "false", "no", "off"))
+        weight_nz_count = 0
+        target_opt_s = 0.0
+        if early_target_optimize:
+            target_opt_t0 = time.perf_counter()
+            weight_nz_count += self.backend.optimize_model_weights(
+                self.model, decode_roles=True)
+            if self.config.is_moe:
+                weight_nz_count += self.backend.optimize_moe_weights(self.model)
+            target_opt_s = time.perf_counter() - target_opt_t0
+        draft_init_t0 = time.perf_counter()
         self.state_runtime = self.target_adapter.create_state_runtime(self.model, config)
         if self.spec_enabled:
             self.model.model.aux_hidden_state_layers = tuple(config.spec_aux_layers)
@@ -310,32 +375,69 @@ class ModelRunner:
             if config.spec_is_block_draft:
                 d = self.draft_config
                 self.draft_model.use_paged_kv = self.dflash_paged
-                self.draft_model._build_fused_kv_buffers()
+                self.draft_model.draft_ring = self._df_ring
+                # _build_fused_kv_buffers() 会跑一次 embed_tokens 前向（TP>1
+                # all_reduce），必须等 HCCL 进程组初始化后再调用（见下方）。
                 hd = getattr(d, "head_dim", d.hidden_size // d.num_attention_heads)
                 if not self.dflash_paged:
-                    ctx_shape = (config.max_num_seqs + 1, config.max_model_len,
-                                 d.num_hidden_layers, d.num_key_value_heads, hd)
+                    capacity = (self._df_ring.capacity if self._df_ring is not None
+                                else config.max_model_len)
+                    ctx_shape = (config.max_num_seqs + 1, capacity,
+                                 d.num_hidden_layers, d.num_key_value_heads // self.world_size, hd)
                     self.draft_model.ctx_k_cache = torch.zeros(ctx_shape, dtype=self.dtype)
                     self.draft_model.ctx_v_cache = torch.zeros(ctx_shape, dtype=self.dtype)
+                if self.dflash_paged and self._df_ring is not None:
+                    # Allocate the independent pool before target memory planning,
+                    # so its resident bytes are included in the memory budget.
+                    draft_attns = [layer.self_attn for layer in self.draft_model.layers]
+                    ring_layers = self.backend.allocate_kv_layers(
+                        num_layers=len(draft_attns),
+                        num_blocks=(config.max_num_seqs + 1) * self._df_ring.pages,
+                        block_size=self.block_size,
+                        num_kv_heads=d.num_key_value_heads // self.world_size,
+                        head_dim=hd, dtype=self.dtype, device=self.device,
+                    )
+                    if ring_layers is None or len(ring_layers) != len(draft_attns):
+                        raise RuntimeError("Backend cannot allocate independent paged draft KV")
+                    for attn, (key, value) in zip(draft_attns, ring_layers):
+                        attn.k_cache, attn.v_cache = key, value
+                if not self.dflash_paged or self._df_ring is not None:
                     self._df_prefix_snapshots = OrderedDict()
                     self._df_prefix_snapshot_limit = 1 << 30  # 1 GiB host RAM
+                self._df_prefix_partial = {}
+                self._df_prefix_hash_cursor = {}
                 self._df_pad_ctx_slot = config.max_num_seqs
                 self.draft_ctx_slots: dict[int, int] = {}
                 self._df_ctx_free = set(range(config.max_num_seqs))
                 self._df_prefix_restored: set[int] = set()
                 self.spec_ctx_pending: dict[int, torch.Tensor | None] = {}
+                self._df_pending_buffers = {}
+        self.startup_stats["draft_init_s"] = time.perf_counter() - draft_init_t0
         # decode_roles=True 让后端按模块用途给 LinearBase 打标（供 selective 线性算子），
         # 默认后端忽略该形参，行为与主项目现状一致。
-        weight_nz_count = self.backend.optimize_model_weights(self.model, decode_roles=True)
-        if self.config.is_moe:
-            # MoE 专家权重不走 LinearBase 路径（stacked [E,...] 参数），单独后处理。
-            weight_nz_count += self.backend.optimize_moe_weights(self.model)
+        if not early_target_optimize:
+            target_opt_t0 = time.perf_counter()
+            weight_nz_count = self.backend.optimize_model_weights(
+                self.model, decode_roles=True)
+            if self.config.is_moe:
+                # MoE 专家权重不走 LinearBase 路径（stacked [E,...] 参数），单独后处理。
+                weight_nz_count += self.backend.optimize_moe_weights(self.model)
+            target_opt_s = time.perf_counter() - target_opt_t0
+        draft_opt_t0 = time.perf_counter()
         if self.spec_enabled:
             weight_nz_count += self.backend.optimize_model_weights(self.draft_model)
             if self.config.spec_is_block_draft:
                 weight_nz_count += self.backend.optimize_block_draft_weights(
                     self.draft_model, self.model.lm_head
                 )
+        self.startup_stats["weight_optimize_s"] = (
+            target_opt_s + (time.perf_counter() - draft_opt_t0))
+        models = [("target", self.model)]
+        if self.spec_enabled:
+            models.append(("draft", self.draft_model))
+        audit_t0 = time.perf_counter()
+        self.weight_storage_audit = audit_weight_storage(*models)
+        self.startup_stats["weight_audit_s"] = time.perf_counter() - audit_t0
         self.startup_stats["weight_layout_conversions"] = float(weight_nz_count)
         self.startup_stats["model_load_s"] = time.perf_counter() - model_load_t0
         # ---- 多 LoRA：基座权重就位后再挂适配器栈 ----
@@ -372,6 +474,14 @@ class ModelRunner:
                 )
         self.precision_audit = self._audit_precision(config)
         self.sampler = Sampler(device_rng=self.backend.supports_device_sampling_rng)
+        self._verify_sampler = os.getenv("FLASHENGINE_CUDA_VERIFY_SAMPLER", "torch")
+        if self._verify_sampler not in ("torch", "flashinfer"):
+            raise ValueError("FLASHENGINE_CUDA_VERIFY_SAMPLER must be torch/flashinfer")
+        if self.backend.name == "cuda" and self._verify_sampler == "flashinfer":
+            from flashinfer.sampling import top_k_top_p_sampling_from_logits
+            self.sampler.verify_native_op = top_k_top_p_sampling_from_logits
+        else:
+            self._verify_sampler = "torch"
         self.path_constraints_enabled = bool(config.enable_path_constraints)
         self._path_bitmask = None
         self._path_bitmask_rows = 0
@@ -391,6 +501,21 @@ class ModelRunner:
                 device=self.device, dtype=self.dtype)
             self._constraint_next = self.word_filter.next_state_table(
                 device=self.device)
+        # 两 rank 各自先完成目标/草稿权重装载，再共同加入 HCCL。rank0 可在
+        # rank1 导入期间直接开载，避免两 rank 同时缺页读同一批文件造成磁盘争用。
+        sync_t0 = time.perf_counter()
+        self.backend.synchronize()
+        self.startup_stats["pre_hccl_sync_s"] = time.perf_counter() - sync_t0
+        parallel_t0 = time.perf_counter()
+        self.parallel = ParallelContext.start(config, rank)
+        clear_parallel_override()
+        self.startup_stats["parallel_context_s"] = time.perf_counter() - parallel_t0
+        self._store_dir = self.parallel.store_dir
+        self._owns_process_group = self.parallel.owns_group
+        if (self.spec_enabled and self.config.spec_is_block_draft
+                and hasattr(self.draft_model, "_build_fused_kv_buffers")
+                and not hasattr(self.draft_model, "_fused_kv_weight")):
+            self.draft_model._build_fused_kv_buffers()
         warmup_t0 = time.perf_counter()
         self.warmup_model()
         self.startup_stats["model_warmup_s"] = time.perf_counter() - warmup_t0
@@ -399,6 +524,7 @@ class ModelRunner:
                                      - stats["allocated_bytes.all.current"])
         self._record_memory("weights_states_warmup")
         # 先物化静态缓冲，再按实际常驻量规划 KV；临时 padding 在分配后重置。
+        static_t0 = time.perf_counter()
         requested_blocks = config.num_kvcache_blocks
         config.num_kvcache_blocks = 2
         self._dblob.device_i64()
@@ -409,14 +535,16 @@ class ModelRunner:
             M, W = self._pin_M, self._pin_W
             df_segments = ([('df_l1', M), ('df_c', M), ('df_ctxslot', M),
                              ('df_ctx_pos', rows * M), ('df_ctx_phys_slots', rows * M),
-                            ('df_total_lens', M)]
+                            ('df_total_lens', M), ('df_query_slots', rows * M)]
                            if self.config.spec_is_block_draft else [])
+            chain_segments = ([] if self.config.spec_is_block_draft else
+                              [('chain_pos', k * M), ('chain_ctxlen', k * M), ('chain_slots', k * M)])
             self._sblob = MetaBlob(
-                [('chain_tokens', M), ('chain_pos', k * M), ('chain_ctxlen', k * M),
-                 ('chain_slots', k * M), ('v_pos', rows * M), ('v_slots', rows * M),
-                 ('v_cu_k', M + 1), ('ctopks', M), ('v_topks', rows * M), ('btables', M * W),
-                 ('v_ctx_lens', rows * M), ('v_btables_exp', rows * M * W)]
-                + df_segments + [('chain_cu_k', k * (M + 1))],
+                [('chain_tokens', M)] + chain_segments
+                + [('v_pos', rows * M), ('v_slots', rows * M),
+                   ('v_cu_k', M + 1), ('ctopks', M), ('v_topks', rows * M), ('btables', M * W),
+                   ('v_ctx_lens', rows * M), ('v_btables_exp', rows * M * W if self._host_expanded_verify_tables() else 0)]
+                + df_segments + ([] if self.config.spec_is_block_draft else [('chain_cu_k', k * (M + 1))]),
                 [('ctemps', M), ('ctopps', M), ('v_temps', rows * M), ('v_topps', rows * M)], device=self.device)
             self._sg = self._alloc_spec_graph_vars(self._graph_max_bs, rows, k)
             if self.config.spec_is_block_draft:
@@ -424,27 +552,34 @@ class ModelRunner:
             self._sblob.device_i64()
             self._sblob.device_f32()
         config.num_kvcache_blocks = requested_blocks
+        self.startup_stats["static_buffer_s"] = time.perf_counter() - static_t0
         self._record_memory("static_buffers")
         kv_t0 = time.perf_counter()
         self.allocate_kv_cache()
         self.startup_stats["kv_cache_allocation_s"] = time.perf_counter() - kv_t0
         if self.spec_enabled:
-            for name in ("chain_btables", "v_btables", "v_btables_exp"):
+            for name in ("v_btables", "v_btables_exp"):
                 self._sg[name].fill_(self._graph_pad_block())
             for name in ("chain_slots", "v_slots", "df_ctx_slots"):
                 if name in self._sg:
                     self._sg[name].fill_(self._graph_pad_slot())
+        self.backend.synchronize()
+        self.backend.empty_cache()
+        self.backend.reset_peak_memory_stats()
         self._record_memory("kv_cache")
         # 图捕获前的算子数值守卫：后端用保留的 dummy 块跑单行 decode 对比候选算子，
         # 未启用候选算子的后端返回 {"checked": False}，与主项目现状一致。
+        validate_t0 = time.perf_counter()
         self.linear_validation = self.backend.validate_model_decode(self.model, config)
+        self.startup_stats["linear_validation_s"] = time.perf_counter() - validate_t0
         self.spec_graphs = None
         # LoRA + 投机整轮图：每个桶一份静态路由张量（bs*(k+1) 行），回放前 copy_。
         self._spec_lora_mask: dict[int, torch.Tensor] = {}
         self._spec_lora_host_buf: dict[int, torch.Tensor] = {}
         self.spec_greedy_graphs = {}
+        self.spec_path_graphs = {}
         self._spec_capture_greedy = False
-        self._spec_batch_greedy = False
+        self._spec_batch_greedy = self.world_size > 1 and self.spec_enabled
         self.spec_graph_pool = None
         self._spec_graph_active = 0
         self.spec_graph_stats = {
@@ -459,6 +594,7 @@ class ModelRunner:
             "context_limited_rounds": 0,
             "draft_page_limit_rounds": 0,
             "constrained_rounds": 0,
+            "constrained_graph_replays": 0,
             "bucket_hits": {},
         }
         self.spec_accept_stats = {
@@ -525,21 +661,37 @@ class ModelRunner:
                         self.decode_graph_stats["capture_failure"] = 1
             else:
                 _env_spec = os.environ.get("FLASHENGINE_SPEC_GRAPH")
-                if (self.world_size == 1 and self.backend.supports_spec_graph
+                if ((self.world_size == 1 or config.spec_method == "dflash")
+                        and self.backend.supports_spec_graph
                         and (_env_spec != "0" if _env_spec is not None
                              else self.backend.spec_graph_try_default)):
                     self.graph_capture_attempted = True
                     self.spec_runtime.capture_graph()
+        if self.require_native_decode_graph and not self._graph_runner_available():
+            raise RuntimeError("Ordinary Ascend310P decode graph did not capture")
         self.startup_stats["graph_capture_s"] = time.perf_counter() - graph_t0
+        self.backend.synchronize()
         self._record_memory("graphs")
+        self.graph_memory = graph_memory_delta(self.memory_stages["kv_cache"], self.memory_stages["graphs"])
         for key in self.prefill_cache_stats:
             self.prefill_cache_stats[key] = 0
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
         self.startup_stats["model_runner_total_s"] = time.perf_counter() - startup_t0
+        if os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1":
+            stats = ", ".join(
+                f"{key}={value:.2f}"
+                for key, value in sorted(self.startup_stats.items())
+                if key.endswith("_s")
+            )
+            print(f"[FlashEngine][rank{self.rank}] startup stats: {stats}", flush=True)
 
         if self.world_size > 1:
-            if rank == 0:
+            if self.backend.parallel_policy.transport == "socket":
+                dist.barrier()
+                if rank != 0:
+                    self._tp_socket_loop()
+            elif rank == 0:
                 self.shm = SharedMemory(name=config.shm_name, create=True, size=2**20)
                 dist.barrier()
             else:
@@ -575,11 +727,17 @@ class ModelRunner:
     def reset_measurement_stats(self):
         if self.graph_runner is not None:
             self.graph_runner.reset()
+        self._df_profile_stats.clear()
+        self._call_profile.clear()
+        self._prefill_profile_stats.clear()
+        self._df_meta_profile_stats.clear()
+        self._readback_profile_stats.clear()
         for stats, keys in (
             (self.decode_graph_stats, ("replay", "fallback", "bucket_hits", "greedy_replays")),
             (self.spec_graph_stats,
              ("replay", "eager_rounds", "sampling_fallbacks", "bucket_hits", "ctx_fallbacks",
-              "context_limited_rounds", "draft_page_limit_rounds", "greedy_replays")),
+              "context_limited_rounds", "draft_page_limit_rounds", "greedy_replays",
+              "constrained_rounds", "constrained_graph_replays")),
             (self.prefill_cache_stats, tuple(self.prefill_cache_stats)),
         ):
             for key in keys:
@@ -632,7 +790,42 @@ class ModelRunner:
                 "enabled": self.spec_enabled,
                 "method": self.config.spec_method,
                 "num_tokens": self.config.spec_num_tokens if self.spec_enabled else 0,
+                "draft_window_size": self._df_ring.window if self._df_ring is not None else 0,
+                "draft_ring_capacity": self._df_ring.capacity if self._df_ring is not None else 0,
+                "target_verify_multiquery": self._spec_multiquery_verify,
+                "target_verify_kernel": self._verify_policy.kernel,
+                "target_verify_metadata": "query" if self._verify_policy.per_query else "request",
+                "target_verify_device_expand": self._spec_device_expand_verify,
+                "target_graph_max_tokens": min(self.config.max_model_len,
+                    self._df_target_graph_pages * self.block_size),
                 **spec,
+            },
+            "spec_profile": {
+                "enabled": self._df_profile_enabled,
+                "backend": self.backend.name,
+                "graph_timing_supported": self.backend.name == "cuda",
+                "host_timing_supported": True,
+                "host_calls": {
+                    name: {"count": row[0], "mean_ms": row[1] / row[0],
+                           "max_ms": row[2]}
+                    for name, row in self._call_profile.items() if row[0]
+                },
+                "paths": {path: {"rounds": row["rounds"],
+                                  "mean_ms": {k: v / row["rounds"]
+                                              for k, v in row.items() if k != "rounds"}}
+                          for path, row in self._df_profile_stats.items() if row["rounds"]},
+                "prefill": {name: {"batches": row[0], "mean_ms": row[1] / row[0],
+                                   "total_ms": row[1]}
+                            for name, row in self._prefill_profile_stats.items()
+                            if row[0]},
+                "graph_meta": {name: {"rounds": row[0], "mean_ms": row[1] / row[0],
+                                      "total_ms": row[1]}
+                               for name, row in self._df_meta_profile_stats.items()
+                               if row[0]},
+                "readback": {name: {"calls": row[0], "mean_ms": row[1] / row[0],
+                                    "total_ms": row[1]}
+                             for name, row in self._readback_profile_stats.items()
+                             if row[0]},
             },
             "draft_prefix": {
                 **self.df_prefix_snapshot_stats,
@@ -660,6 +853,33 @@ class ModelRunner:
 
     def prefix_cache_validator(self):
         return self.spec_runtime.prefix_cache_validator() if self.spec_runtime else None
+
+    def tp_prefix_block_valid(self, block_id, block_hash):
+        check = self.prefix_cache_validator()
+        return bool(check(block_id, block_hash)) if check is not None else True
+
+    def tp_prefix_state_valid(self, block_id, block_hash):
+        return bool(self.state_runtime.has_prefix(block_id, block_hash)) if self.state_runtime else True
+
+    def tp_prefix_tail_mask(self, candidates):
+        from flashengine.parallel.state import local_tail_mask
+        ring = self._df_ring
+        if ring is None:
+            raise RuntimeError("No draft ring for prefix-tail validation")
+        required = (ring.window + ring.page_size - 1) // ring.page_size
+        hits = [self.has_dflash_prefix_snapshot(block_id, h) for block_id, h in candidates]
+        states = [self.tp_prefix_state_valid(block_id, h) for block_id, h in candidates]
+        return local_tail_mask(hits, required, states)
+
+    def tp_pin_prefix(self, block_id, block_hash, expiry):
+        if self.state_runtime:
+            self.state_runtime.pin(block_id, block_hash, expiry)
+
+    def tp_pin_prefix_many(self, items):
+        if self.state_runtime:
+            pin = self.state_runtime.pin
+            for block_id, block_hash, expiry in items:
+                pin(block_id, block_hash, expiry)
 
     def after_spec_prefill(self, seqs):
         self.spec_runtime.after_prefill(seqs)
@@ -726,7 +946,12 @@ class ModelRunner:
         stats = self.backend.memory_stats()
         current = max(0, stats["allocated_bytes.all.current"] - self._memory_baseline)
         peak = max(0, stats["allocated_bytes.all.peak"] - self._memory_baseline)
-        self.memory_stages[stage] = {"resident_bytes": current, "peak_bytes": peak}
+        free, total = self.backend.mem_get_info()
+        reserved = max(0, stats.get("reserved_bytes.all.current",
+                                  stats["allocated_bytes.all.current"]) - self._reserved_baseline)
+        self.memory_stages[stage] = {"resident_bytes": current, "peak_bytes": peak,
+                                     "reserved_bytes": reserved, "free_bytes": free,
+                                     "total_bytes": total}
         if self.config.memory_budget_bytes and peak > self.config.memory_budget_bytes:
             raise MemoryBudgetError(
                 f"{stage} 显存峰值 {peak} 超过引擎预算 {self.config.memory_budget_bytes}")
@@ -736,6 +961,12 @@ class ModelRunner:
         return {"plan": self.memory_plan.snapshot(), "stages": dict(self.memory_stages),
                 "allocated_bytes": max(0, stats["allocated_bytes.all.current"] - self._memory_baseline),
                 "peak_bytes": max(0, stats["allocated_bytes.all.peak"] - self._memory_baseline),
+                "graph_memory": getattr(self, "graph_memory", {}),
+                "warmup_workspace_bytes": self._warmup_workspace,
+                "graph_reserve_observed_bytes": max(
+                    self.graph_memory.get("reserved_bytes",0),
+                    self.graph_memory.get("peak_extra_bytes",0)),
+                "weight_storage": self.weight_storage_audit,
                 "device": self.device}
 
     def loop(self):
@@ -757,26 +988,61 @@ class ModelRunner:
         assert self.world_size > 1 and self.rank == 0
         data = pickle.dumps([method_name, *args])
         n = len(data)
+        if n > len(self.shm.buf) - 4:
+            raise ValueError("TP command exceeds shared-memory capacity")
+        # Do not overwrite a command before every worker has deserialized it.
+        deadline = time.monotonic() + 120
+        while any(event.is_set() for event in self.event):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("TP worker did not acknowledge the previous command")
+            time.sleep(0.0001)
         self.shm.buf[0:4] = n.to_bytes(4, "little")
         self.shm.buf[4:n+4] = data
         for event in self.event:
             event.set()
 
+    def _tp_socket_loop(self):
+        from flashengine.parallel.worker import socket_loop
+        socket_loop(self.event, self)
+
     def call(self, method_name, *args):
-        if self.world_size > 1 and self.rank == 0:
-            self.write_shm(method_name, *args)
-        method = getattr(self, method_name, None)
-        return method(*args)
+        profile = self._host_profile_enabled
+        call_t0 = time.perf_counter() if profile else 0.0
+        try:
+            if self.world_size > 1 and self.rank == 0:
+                if self.backend.parallel_policy.transport == "socket":
+                    from flashengine.parallel.worker import dispatch_socket, validate_committed_tokens
+                    from flashengine.parallel.state import prefix_result_reducer
+                    return dispatch_socket(self.event, method_name, args, getattr(self, method_name),
+                                           validate_committed_tokens, reduce_result=prefix_result_reducer(method_name))
+                self.write_shm(method_name, *args)
+            method = getattr(self, method_name, None)
+            return method(*args)
+        finally:
+            if profile:
+                elapsed = (time.perf_counter() - call_t0) * 1000.0
+                row = self._call_profile.setdefault(method_name, [0, 0.0, 0.0])
+                row[0] += 1
+                row[1] += elapsed
+                if elapsed > row[2]:
+                    row[2] = elapsed
 
     def warmup_model(self):
         self.backend.empty_cache()
         self.backend.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
         seq_len = min(max_num_batched_tokens, max_model_len)
-        num_seqs = min(max_num_batched_tokens // seq_len, self.config.max_num_seqs)
+        # 预热长度上限（默认 4096：覆盖常规请求并省去 16K 形状的长编译/前向；
+        # 设 FLASHENGINE_WARMUP_TOKENS=0 回退历史 16K 全量预热）。
+        warmup_tokens = int(os.environ.get("FLASHENGINE_WARMUP_TOKENS", "4096") or 0)
+        if warmup_tokens > 0:
+            seq_len = min(seq_len, warmup_tokens)
+        num_seqs = min(max_num_batched_tokens // max(seq_len, 1), self.config.max_num_seqs)
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
+            if self.world_size > 1 and self.spec_enabled:
+                seq.temperature = 0.0
         if self.spec_enabled:
             self.run_prefill_spec(seqs)
             self.spec_hidden.clear()
@@ -788,7 +1054,10 @@ class ModelRunner:
         if self.config.spec_is_block_draft:
             # Reclaim draft context slots held by warmup-only sequences.
             self.spec_ctx_pending.clear()
+            self._df_pending_buffers.clear()
             self._df_prefix_restored.clear()
+            self._df_prefix_partial.clear()
+            self._df_prefix_hash_cursor.clear()
             self.draft_ctx_slots.clear()
             self._df_ctx_free = set(range(self.config.max_num_seqs))
 
@@ -800,7 +1069,7 @@ class ModelRunner:
         head_dim = getattr(tc, "head_dim", tc.hidden_size // tc.num_attention_heads)
         block_bytes = 2 * num_attn_layers * self.block_size * num_kv_heads * head_dim * self.dtype.itemsize
         if self.spec_enabled and (
-                not self.config.spec_is_block_draft or self.dflash_paged):
+                not self.config.spec_is_block_draft or (self.dflash_paged and self._df_ring is None)):
             d = self.draft_config
             draft_kv_heads = d.num_key_value_heads // self.world_size
             draft_head_dim = getattr(d, "head_dim", d.hidden_size // d.num_attention_heads)
@@ -810,13 +1079,18 @@ class ModelRunner:
             block_bytes += (2 * draft_layers * self.block_size * draft_kv_heads
                             * draft_head_dim * self.dtype.itemsize)
         requested = config.num_kvcache_blocks
+        self.backend.synchronize()
+        self.backend.empty_cache()
         for _ in range(6):
             free, total = self.backend.mem_get_info()
             stats = self.backend.memory_stats()
             current = stats["allocated_bytes.all.current"]
+            reserved = stats.get("reserved_bytes.all.current", current)
+            resident = max(0, current - self._memory_baseline,
+                           reserved - self._reserved_baseline)
             try:
                 self.memory_plan = plan_kv_memory(
-                    total=total, free=free, resident=max(0, current - self._memory_baseline),
+                    total=total, free=free, resident=resident,
                     workspace=max(config.memory_workspace_bytes, self._warmup_workspace),
                     block_bytes=block_bytes, utilization=config.gpu_memory_utilization,
                     budget_bytes=config.memory_budget_bytes,
@@ -830,6 +1104,12 @@ class ModelRunner:
                 if requested > 0 or config.memory_budget_bytes or _ == 5:
                     raise
             time.sleep(5)
+        if self.world_size > 1:
+            # All ranks must reserve the same logical pages and dummy page ID.
+            from dataclasses import replace
+            from flashengine.parallel.collectives import min_int
+            config.num_kvcache_blocks = min_int(config.num_kvcache_blocks, self.device, self.world_size)
+            self.memory_plan = replace(self.memory_plan, num_blocks=config.num_kvcache_blocks)
         layers = self.backend.allocate_kv_layers(
             num_layers=num_attn_layers,
             num_blocks=config.num_kvcache_blocks,
@@ -848,7 +1128,7 @@ class ModelRunner:
                 module.k_cache = k_cache
                 module.v_cache = v_cache
             if self.spec_enabled and (
-                    not self.config.spec_is_block_draft or self.dflash_paged):
+                    not self.config.spec_is_block_draft or (self.dflash_paged and self._df_ring is None)):
                 d = self.draft_config
                 draft_attns = [m for m in self.draft_model.modules()
                                 if hasattr(m, "k_cache") and hasattr(m, "v_cache")]
@@ -1010,6 +1290,10 @@ class ModelRunner:
         prefix_reused_tokens = sum(seq.num_cached_tokens for seq in seqs)
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache / prior chunk
             block_tables = self.prepare_block_tables(seqs)
+            from flashengine.parallel.prefix import canonical_prefix_enabled
+            if canonical_prefix_enabled(self.config):
+                width = (max_seqlen_k + self.block_size - 1) // self.block_size
+                block_tables = block_tables[:, :width].contiguous()
         for seq in seqs:
             seq._prefix_cache_hit_pending = 0
         paged_context = bool(
@@ -1301,7 +1585,7 @@ class ModelRunner:
                     raise RuntimeError("图执行器返回了未经约束掩码处理的 token")
                 if self.rank == 0:
                     if sampled:
-                        token_ids = result.tolist()
+                        token_ids = self._readback_tokens(result)
                     else:
                         # greedy 批不必准备采样参数，采样入口内部直接走后端 argmax。
                         token_ids = self._sample_logits(result, seqs)
@@ -1310,6 +1594,8 @@ class ModelRunner:
                 reset_context()
                 clear_active_mask()
                 return token_ids
+        if not is_prefill and self.require_native_decode_graph:
+            raise RuntimeError("Ordinary Ascend310P decode graph unavailable for this batch; eager fallback disabled")
         audio_embeds = audio_slots = None
         if is_prefill:
             input_ids, positions = self.prepare_prefill(seqs)
@@ -1332,7 +1618,7 @@ class ModelRunner:
                 self.state_runtime.finish_prefill()
             self._record_prefill_cache_state(seqs)
         if self.rank == 0:
-            token_ids = (result.tolist() if sampled
+            token_ids = (self._readback_tokens(result) if sampled
                          else self._sample_logits(result, seqs, is_prefill, sample))
         else:
             token_ids = None
@@ -1504,20 +1790,18 @@ class ModelRunner:
         constrained = any(
             getattr(seq, "path_constraint", None) is not None for seq in seqs)
         try:
+            sampling_compatible = self.graph_sample or self._spec_batch_greedy
             if constrained:
-                # 整轮 spec 图把采样也捕获了，动态语法掩码塞不进去；约束请求走 eager 轮：
-                # verify logits 出图后按「已提交前缀 + 草稿」的多行位图落掩码，再采样/接受，
-                # 等价 vLLM 的「图只包前向、采样与 bitmask 都在图外」。
-                if self.spec_runtime.block_draft:
-                    result = self._df_round_eager(seqs)
-                else:
-                    result = self._spec_round_eager(seqs)
                 self.spec_graph_stats["constrained_rounds"] += 1
+                bucket = self._bucket_for_spec(len(seqs)) if self.spec_path_graphs else None
+                if (sampling_compatible and bucket is not None
+                        and (self.spec_runtime.block_draft or not any(seq.spec_cold for seq in seqs))):
+                    execute = self._df_round_graph if self.spec_runtime.block_draft else self._spec_round_graph
+                    result = execute(seqs, bucket, constrained=True)
+                else:
+                    execute = self._df_round_eager if self.spec_runtime.block_draft else self._spec_round_eager
+                    result = execute(seqs)
             else:
-                sampling_compatible = (
-                    self.graph_sample
-                    or self._spec_batch_greedy
-                )
                 result = self.spec_runtime.round(seqs, sampling_compatible)
         finally:
             clear_active_mask()
@@ -1540,16 +1824,18 @@ class ModelRunner:
     @torch.inference_mode()
     def context_limited_spec_round(self, seqs):
         # 固定宽度 verify 不应越过窗口；剩余不足一整轮时只消费当前 anchor。
-        self._set_lora_indices(seqs, False, len(seqs))
-        ids, positions = self.prepare_decode(seqs)
-        if self.state_runtime:
-            get_context().gdn_host_slots = tuple(self.state_runtime.get_slot(seq) for seq in seqs)
         try:
+            self._set_lora_indices(seqs, False, len(seqs))
+            ids, positions = self.prepare_decode(seqs)
+            if self.state_runtime:
+                get_context().gdn_host_slots = tuple(
+                    self.state_runtime.get_slot(seq) for seq in seqs)
             hidden, _ = self.model(ids, positions)
             logits = self.model.compute_logits(hidden)
             tokens = self._sample_logits(logits, seqs)
         finally:
             reset_context()
+            clear_active_mask()
         result = [[token] for token in tokens]
         within_draft_limit = [tokens for seq, tokens in zip(seqs, result)
                               if not getattr(seq, "draft_page_limit_reached", False)]
@@ -1559,67 +1845,63 @@ class ModelRunner:
         self.spec_graph_stats["draft_page_limit_rounds"] += len(result) - len(within_draft_limit)
         return result
 
-    def _fill_spec_meta(self, seqs: list[Sequence]) -> int:
-        k = self.config.spec_num_tokens
-        rows = k + 1
-        n = len(seqs)
-        lens = [len(seq) for seq in seqs]
+    def _fill_spec_meta(self, seqs):
+        # The host blob is CPU/pinned memory. NumPy views avoid a tiny torch
+        # dispatch per scalar while preserving the same backing addresses.
         blob = self._sblob
-        M, W = self._pin_M, self._pin_W
-        draft_vocab = self.draft_config.draft_vocab_size
-        vocab = self.config.model_config.vocab_size
-        chain_tokens = blob.view_i64('chain_tokens')
-        ctopks = blob.view_i64('ctopks')
-        ctemps = blob.view_f32('ctemps')
-        ctopps = blob.view_f32('ctopps')
-        cp = blob.view_i64('chain_pos', (k, M))
-        cc = blob.view_i64('chain_ctxlen', (k, M))
-        cs = blob.view_i64('chain_slots', (k, M))
-        vp = blob.view_i64('v_pos', (M, rows))
-        vs = blob.view_i64('v_slots', (M, rows))
-        vt = blob.view_f32('v_temps', (M, rows))
-        vpp = blob.view_f32('v_topps', (M, rows))
-        cu_k = blob.view_i64('v_cu_k')
-        v_topks = blob.view_i64('v_topks')
-        bt = blob.view_i64('btables', (M, W))
-
+        rows, M, W = self.config.spec_num_tokens + 1, self._pin_M, self._pin_W
+        n = len(seqs)
+        def iv(name, shape=None):
+            return blob.view_i64(name, shape).numpy()
+        def fv(name, shape=None):
+            return blob.view_f32(name, shape).numpy()
+        tokens, topks = iv("chain_tokens"), iv("ctopks")
+        temps, topps = fv("ctemps"), fv("ctopps")
+        pos, slots = iv("v_pos", (M, rows)), iv("v_slots", (M, rows))
+        vtemps, vtopps = fv("v_temps", (M, rows)), fv("v_topps", (M, rows))
+        vtopks = iv("v_topks", (M, rows))
+        cu, ctx = iv("v_cu_k"), iv("v_ctx_lens", (M, rows))
+        tables = iv("btables", (M, W))
+        expanded = iv("v_btables_exp", (M, rows, W)) if self._host_expanded_verify_tables() else None
+        vocab, dvocab = self.config.model_config.vocab_size, self.draft_config.draft_vocab_size
+        pad = self._graph_pad_block()
+        chain = None
+        if not self.config.spec_is_block_draft:
+            k = rows - 1
+            chain = [iv(name, (k, M)) for name in
+                     ("chain_pos", "chain_ctxlen", "chain_slots")]
+        total = 0
+        cu[0] = 0
         for i, seq in enumerate(seqs):
-            chain_tokens[i] = seq.last_token
-            ctopks[i] = seq.top_k if 0 < seq.top_k < draft_vocab else draft_vocab
-            ctemps[i] = seq.temperature
-            ctopps[i] = seq.top_p
+            length = len(seq)
+            tokens[i] = seq.last_token
+            topks[i] = seq.top_k if 0 < seq.top_k < dvocab else dvocab
+            temps[i] = seq.temperature
+            topps[i] = seq.top_p
+            positions = range(length - 1, length - 1 + rows)
+            pos[i] = list(positions)
+            slots[i] = [self._slot_of(seq, p) for p in positions]
+            vtemps[i].fill(seq.temperature)
+            vtopps[i].fill(seq.top_p)
+            vtopks[i].fill(seq.top_k if seq.top_k > 0 else vocab)
+            ctx[i] = list(range(length, length + rows))
+            if chain is not None:
+                cp, cc, cs = chain
+                for step in range(1, rows - 1):
+                    p = length + step - 2
+                    cp[step, i], cc[step, i] = p, p + 1
+                    cs[step, i] = self._slot_of(seq, p)
+            total += length + rows - 1
+            cu[i + 1] = total
+            table = seq.block_table
+            tables[i, :len(table)] = table
+            tables[i, len(table):].fill(pad)
+            if expanded is not None:
+                expanded[i] = tables[i]
         if self.word_filter is not None:
-            # 每轮开始时把各序列的自动机状态送进图内缓冲（bs 个整数，可忽略的开销）。
-            g = self._sg
-            g['cstate'][:n].copy_(torch.tensor(
+            self._sg['cstate'][:n].copy_(torch.tensor(
                 [getattr(seq, "constraint_state", 0) for seq in seqs],
                 dtype=torch.int64, device=self.device))
-        for i in range(1, k):
-            for j, (seq, l) in enumerate(zip(seqs, lens)):
-                p = l + i - 2
-                cp[i, j] = p
-                cc[i, j] = l + i - 1
-                cs[i, j] = self._slot_of(seq, p)
-        cu_k[0] = 0
-        acc = 0
-        for i, (seq, l) in enumerate(zip(seqs, lens)):
-            for j in range(rows):
-                p = l - 1 + j
-                vp[i, j] = p
-                vs[i, j] = self._slot_of(seq, p)
-                vt[i, j] = seq.temperature
-                vpp[i, j] = seq.top_p
-                v_topks[i * rows + j] = seq.top_k if seq.top_k > 0 else vocab
-            acc += l + k
-            cu_k[i + 1] = acc
-        for i, seq in enumerate(seqs):
-            self._fill_bt_row(bt, i, seq.block_table)
-        v_ctx = blob.view_i64('v_ctx_lens', (M, rows))
-        v_bte = blob.view_i64('v_btables_exp', (M, rows, W))
-        for i, l in enumerate(lens):
-            for j in range(rows):
-                v_ctx[i, j] = max(l + j, 1)
-                v_bte[i, j, :] = bt[i]
         return n
 
     def _load_spec_carry(self, seqs: list[Sequence], n: int):
@@ -1632,26 +1914,126 @@ class ModelRunner:
         # 链式 decode 的累计长度在 host 展开，图内仅复制固定形状元数据。
         blob = self._sblob
         k, M = self.config.spec_num_tokens, self._pin_M
-        lengths = blob.view_i64('chain_ctxlen', (k, M))
-        cumulative = blob.view_i64('chain_cu_k', (k, M + 1))
-        cumulative[:, 0] = 0
-        torch.cumsum(lengths, dim=1, out=cumulative[:, 1:])
+        if not self.config.spec_is_block_draft:
+            lengths = blob.view_i64('chain_ctxlen', (k, M))
+            cumulative = blob.view_i64('chain_cu_k', (k, M + 1))
+            cumulative[:, 0] = 0
+            torch.cumsum(lengths, dim=1, out=cumulative[:, 1:])
         self._sblob.h2d()
+
+    def _profile_add(self, stats, name, elapsed_ms):
+        row = stats.setdefault(name, [0, 0.0])
+        row[0] += 1
+        row[1] += elapsed_ms
+
+    def _readback_tokens(self, tokens):
+        """Overlap immutable host preparation with the already enqueued round.
+
+        Never allow a new graph replay or KV mutation before this readback
+        completes. The event and pinned buffer are shared only by the runner
+        thread, and only reused after the previous event has completed.
+        """
+        profile = self._host_profile_enabled
+        if self._overlap_pending is None or not self._overlap_pending():
+            if not profile:
+                return tokens.tolist()
+            t0 = time.perf_counter()
+            self.backend.synchronize()
+            t1 = time.perf_counter()
+            out = tokens.tolist()
+            t2 = time.perf_counter()
+            self._profile_add(self._readback_profile_stats, "device_wait", (t1 - t0) * 1000)
+            self._profile_add(self._readback_profile_stats, "tolist", (t2 - t1) * 1000)
+            return out
+        if not _PIN_MEMORY:
+            if not profile:
+                self._overlap_host()
+                return tokens.tolist()
+            t0 = time.perf_counter()
+            self._overlap_host()
+            t1 = time.perf_counter()
+            self.backend.synchronize()
+            t2 = time.perf_counter()
+            out = tokens.tolist()
+            t3 = time.perf_counter()
+            self._profile_add(self._readback_profile_stats, "overlap_host", (t1 - t0) * 1000)
+            self._profile_add(self._readback_profile_stats, "device_wait", (t2 - t1) * 1000)
+            self._profile_add(self._readback_profile_stats, "tolist", (t3 - t2) * 1000)
+            return out
+        key = (tuple(tokens.shape), tokens.dtype)
+        host = self._readback_host.get(key)
+        if host is None:
+            host = torch.empty(tokens.shape, dtype=tokens.dtype,
+                               device="cpu", pin_memory=True)
+            self._readback_host[key] = host
+        if self._readback_event is None:
+            self._readback_event = self.backend.new_readback_event()
+        if not profile:
+            host.copy_(tokens, non_blocking=True)
+            self._readback_event.record()
+            try:
+                self._overlap_host()
+            finally:
+                self._readback_event.synchronize()
+            return host.tolist()
+        t0 = time.perf_counter()
+        host.copy_(tokens, non_blocking=True)
+        self._readback_event.record()
+        t1 = time.perf_counter()
+        self._overlap_host()
+        t2 = time.perf_counter()
+        self._readback_event.synchronize()
+        t3 = time.perf_counter()
+        out = host.tolist()
+        t4 = time.perf_counter()
+        self._profile_add(self._readback_profile_stats, "queue_copy", (t1 - t0) * 1000)
+        self._profile_add(self._readback_profile_stats, "overlap_host", (t2 - t1) * 1000)
+        self._profile_add(self._readback_profile_stats, "device_wait", (t3 - t2) * 1000)
+        self._profile_add(self._readback_profile_stats, "tolist", (t4 - t3) * 1000)
+        return out
 
     def _readback_spec_commit(self, seqs: list[Sequence]) -> list[list[int]]:
         g = self._sg
         rows = self.config.spec_num_tokens + 1
-        n = len(seqs)
-        rows_out = g['commit_buf'][:n].tolist()
+        block_draft = self.config.spec_is_block_draft
         results = []
-        for i, seq in enumerate(seqs):
-            row = rows_out[i]
-            results.append(row[:row[rows]])
-            self.spec_carry[seq.seq_id] = (g['carry_seed'][i:i + 1].clone(),
-                                           row[rows + 1])
-            base = i * rows + row[rows] - 1
-            self.spec_hidden[seq.seq_id] = g['v_aux'][base:base + 1].clone()
+        profile = self._host_profile_enabled
+        t_start = time.perf_counter() if profile else 0.0
+        # Stable per-request staging is queued before the token readback,
+        # so host commit never launches a fresh variable-size device clone.
+        if block_draft:
+            for i, seq in enumerate(seqs):
+                source = g['v_aux'][i * rows:(i + 1) * rows]
+                buf = self._df_pending_buffers.get(seq.seq_id)
+                if buf is None:
+                    buf = torch.empty_like(source)
+                    self._df_pending_buffers[seq.seq_id] = buf
+                buf.copy_(source)
+        if profile:
+            t_stage = time.perf_counter()
+            self._profile_add(self._readback_profile_stats, "stage_copy",
+                              (t_stage - t_start) * 1000)
+            t_read0 = time.perf_counter()
+        row_list = self._readback_tokens(g['commit_buf'][:len(seqs)])
+        if profile:
+            t_read1 = time.perf_counter()
+        for i, (seq, row) in enumerate(zip(seqs, row_list)):
+            count = row[rows]
+            seq._verified_end = len(seq) - 1 + count
+            seq._verified_row = i
+            results.append(row[:count])
+            base = i * rows
+            if block_draft:
+                self.spec_ctx_pending[seq.seq_id] = self._df_pending_buffers[seq.seq_id][:count]
+            else:
+                self.spec_carry[seq.seq_id] = (g['carry_seed'][i:i + 1].clone(), row[rows + 1])
+                self.spec_hidden[seq.seq_id] = g['v_aux'][base + count - 1:base + count].clone()
             seq.num_scheduled_tokens = 0
+        if block_draft and self.state_runtime and not self.state_runtime.device_commit:
+            self.state_runtime.commit_verify(seqs, [len(tokens) for tokens in results])
+        if profile:
+            self._profile_add(self._readback_profile_stats, "commit_host",
+                              (time.perf_counter() - t_read1) * 1000)
         return results
 
     @torch.inference_mode()
@@ -1740,6 +2122,164 @@ class ModelRunner:
             self.draft_ctx_slots[seq.seq_id] = slot
         return slot
 
+    def draft_prefix_tail_validator(self):
+        if self._df_ring is not None and self.config.enable_prefix_cache:
+            return self._longest_draft_prefix
+        return None
+
+    def _longest_draft_prefix(self, candidates, state_validator=None):
+        return self._df_ring.longest_restorable_prefix(
+            candidates, self.has_dflash_prefix_snapshot, state_validator)
+
+    def _save_ring_prefix_block(self, block_id, block_hash, aux):
+        size = aux.numel() * aux.element_size()
+        if self.has_dflash_prefix_snapshot(block_id, block_hash):
+            return
+        old = self._df_prefix_snapshots.pop(block_id, None)
+        if old is not None:
+            self._df_prefix_snapshot_bytes -= old[3]
+        if size > self._df_prefix_snapshot_limit:
+            return
+        while self._df_prefix_snapshot_bytes + size > self._df_prefix_snapshot_limit:
+            _, evicted = self._df_prefix_snapshots.popitem(last=False)
+            self._df_prefix_snapshot_bytes -= evicted[3]
+            self.df_prefix_snapshot_stats["evicted"] += 1
+        # Publish an event-backed host snapshot. Readers wait for this copy
+        # before touching its data. No device-wide synchronization on commit.
+        event = None
+        if (aux.is_cuda and getattr(getattr(self, "backend", None),
+                                    "supports_async_prefix_snapshots", False)):
+            host = torch.empty(aux.shape, dtype=aux.dtype, device="cpu", pin_memory=True)
+            host.copy_(aux.detach(), non_blocking=True)
+            event = self.backend.new_readback_event()
+            event.record()
+        else:
+            host = aux.detach().to("cpu", copy=True)
+        self._df_prefix_snapshots[block_id] = (block_hash, host, event, size)
+        self._df_prefix_snapshot_bytes += size
+        self.df_prefix_snapshot_stats["saved"] += 1
+
+    @torch.inference_mode()
+    def _save_ring_prefix_aux(self, seq, aux, start=None):
+        if not self.config.enable_prefix_cache or not seq.block_table or getattr(seq, "skip_prefix_cache", False):
+            return
+        start = seq.num_cached_tokens if start is None else start
+        end = start + aux.size(0)
+        page = self.block_size
+        first = max(0, self._df_ring.prefix_start(end) - page)
+        partial = self._df_prefix_partial.pop(seq.seq_id, None)
+        count, h = self._df_prefix_hash_cursor.get(seq.seq_id, (0, -1))
+        if end // page > start // page:
+            if count != start // page:
+                h = -1
+                for i in range(start // page):
+                    h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
+                count = start // page
+            for i in range(count, end // page):
+                h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
+                begin, stop = i * page, (i + 1) * page
+                if begin < first or stop <= start:
+                    continue
+                if begin < start:
+                    if partial is None or partial[0] != begin or partial[1] != start - begin:
+                        continue
+                    buf = partial[2]
+                    buf[start - begin:].copy_(aux[:stop - start])
+                    piece = buf
+                else:
+                    piece = aux[begin - start:stop - start]
+                self._save_ring_prefix_block(seq.block_table[i], h, piece)
+            self._df_prefix_hash_cursor[seq.seq_id] = (end // page, h)
+        tail_begin = end // page * page
+        if tail_begin < end:
+            lo = max(start, tail_begin)
+            if tail_begin < start:
+                if partial is None or partial[0] != tail_begin or partial[1] != start - tail_begin:
+                    return
+                buf = partial[2]
+            else:
+                buf = aux.new_empty((page, *aux.shape[1:]))
+            buf[lo - tail_begin:end - tail_begin].copy_(aux[lo - start:])
+            self._df_prefix_partial[seq.seq_id] = (tail_begin, end - tail_begin, buf)
+
+    @torch.inference_mode()
+    def tp_commit_spec_prefix(self, seq, start, end):
+        self.commit_spec_prefix(seq, start, end)
+        self.backend.synchronize()
+
+    @torch.inference_mode()
+    def commit_spec_prefix(self, seq, start, end):
+        if not self.config.enable_prefix_cache or seq.skip_prefix_cache:
+            return
+        if not self.config.spec_is_block_draft:
+            return
+        pending = self.spec_ctx_pending.get(seq.seq_id)
+        if pending is not None:
+            if self._df_ring is not None:
+                self._save_ring_prefix_aux(seq, pending[:end - start], start)
+            elif end // self.block_size > start // self.block_size:
+                # Accepted auxiliary rows must become draft KV before the
+                # shared physical page can be published to another request.
+                positions = torch.arange(start, end, dtype=torch.int64, device=self.device)
+                slot = self.draft_ctx_slots[seq.seq_id]
+                if self.dflash_paged:
+                    slots = torch.tensor([self._slot_of(seq, i) for i in range(start, end)],
+                                         dtype=self.backend.graph_slot_mapping_dtype(), device=self.device)
+                else:
+                    slots = torch.full((end - start,), slot, dtype=torch.int64, device=self.device)
+                self.draft_model.project_context_kv(pending[:end - start], positions, slots)
+                if not self.dflash_paged:
+                    old = seq.num_scheduled_tokens
+                    seq.num_scheduled_tokens = end - start
+                    try:
+                        self.save_dflash_prefix_snapshots([seq])
+                    finally:
+                        seq.num_scheduled_tokens = old
+        # GDN checkpoints must be taken from the exact accepted row, before
+        # another verify batch overwrites scratch. See commit_verify_prefix.
+        if self.state_runtime is not None:
+            self.state_runtime.commit_verify_prefix(seq, start, end)
+
+    def _project_ring_context(self, aux, positions, slot, start):
+        if not aux.size(0):
+            return
+        if self.dflash_paged:
+            slots = torch.tensor(
+                [self._df_ring.physical_slot(slot, pos)
+                 for pos in range(start, start + aux.size(0))],
+                dtype=self.backend.graph_slot_mapping_dtype(), device="cpu",
+                pin_memory=_PIN_MEMORY,
+            ).to(self.device, non_blocking=True)
+        else:
+            slots = torch.full((aux.size(0),), slot, dtype=torch.int64, device=self.device)
+        self.draft_model.project_context_kv(aux, positions, slots)
+
+    def _restore_ring_prefix(self, seq, slot):
+        end = seq.num_cached_tokens
+        if not end:
+            return
+        begin = self._df_ring.prefix_start(end)
+        h = -1
+        chunks = []
+        for i in range(end // self.block_size):
+            h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
+            if i * self.block_size < begin:
+                continue
+            block_id = seq.block_table[i]
+            if not self.has_dflash_prefix_snapshot(block_id, h):
+                raise RuntimeError("Draft ring prefix missing after cache admission")
+            _, snapshot, ready, _ = self._df_prefix_snapshots[block_id]
+            if ready is not None:
+                ready.synchronize()
+            chunks.append(snapshot)
+            self._df_prefix_snapshots.move_to_end(block_id)
+            self.df_prefix_snapshot_stats["restored"] += 1
+        self._df_prefix_hash_cursor[seq.seq_id] = (end // self.block_size, h)
+        if chunks:
+            aux = torch.cat(chunks, dim=0).to(self.device)
+            positions = torch.arange(begin, end, dtype=torch.int64, device=self.device)
+            self._project_ring_context(aux, positions, slot, begin)
+
     def has_dflash_prefix_snapshot(self, block_id: int, block_hash: int) -> bool:
         snapshot = self._df_prefix_snapshots.get(block_id)
         return snapshot is not None and snapshot[0] == block_hash
@@ -1779,6 +2319,9 @@ class ModelRunner:
                 self.df_prefix_snapshot_stats["saved"] += 1
 
     def _restore_dflash_prefix(self, seq: Sequence, slot: int) -> None:
+        if self._df_ring is not None:
+            self._restore_ring_prefix(seq, slot)
+            return
         if not seq.num_cached_tokens or self.dflash_paged:
             return
         block_hash = -1
@@ -1796,18 +2339,50 @@ class ModelRunner:
             self.draft_model.ctx_v_cache[slot, begin:end].copy_(v)
             self.df_prefix_snapshot_stats["restored"] += 1
 
+    def _prefill_profile_mark(self, name, start):
+        self.backend.synchronize()
+        elapsed = (time.perf_counter() - start) * 1000.0
+        row = self._prefill_profile_stats.setdefault(name, [0, 0.0])
+        row[0] += 1
+        row[1] += elapsed
+        return time.perf_counter()
+
     @torch.inference_mode()
     def _run_prefill_spec_block_draft(self, seqs: list[Sequence]) -> list[int]:
-        assert self.rank == 0
+        assert self.rank == 0 or (self.world_size > 1 and self.config.spec_method == "dflash")
+        profile = self._host_profile_enabled
+        mark_t = time.perf_counter() if profile else 0.0
         input_ids, positions = self.prepare_prefill(seqs)
+        if profile:
+            mark_t = self._prefill_profile_mark("prepare_prefill", mark_t)
         hidden, aux = self.model(input_ids, positions)
+        if profile:
+            mark_t = self._prefill_profile_mark("target_forward", mark_t)
         if self.state_runtime:
             self.state_runtime.finish_prefill()
+        if profile:
+            mark_t = self._prefill_profile_mark("finish_prefill", mark_t)
         logits = self.model.compute_logits(hidden)
         token_ids = self._sample_logits(logits, seqs, True)
+        if profile:
+            mark_t = self._prefill_profile_mark("logits_sample", mark_t)
         self._record_prefill_cache_state(seqs)
         reset_context()
+        if profile:
+            mark_t = self._prefill_profile_mark("prefill_meta", mark_t)
         offsets = list(accumulate([0] + [seq.num_scheduled_tokens for seq in seqs]))
+        if self._df_ring is not None:
+            # Restore all admitted prefixes before inserting any new snapshots.
+            # Otherwise a large prefill for the first request can evict a
+            # snapshot already promised to another request in this batch.
+            for seq in seqs:
+                if seq.seq_id in self._df_prefix_restored:
+                    continue
+                if self.dflash_paged and not seq.block_table:
+                    continue
+                slot = self._df_ctx_get_or_alloc(seq)
+                self._restore_dflash_prefix(seq, slot)
+                self._df_prefix_restored.add(seq.seq_id)
         for i, seq in enumerate(seqs):
             if (self.dflash_paged
                     and (not seq.block_table
@@ -1819,6 +2394,18 @@ class ModelRunner:
                 self._restore_dflash_prefix(seq, slot)
                 self._df_prefix_restored.add(seq.seq_id)
             p0, p1 = offsets[i], offsets[i + 1]
+            if self._df_ring is not None:
+                start = seq.num_cached_tokens
+                end = start + p1 - p0
+                self._save_ring_prefix_aux(seq, aux[p0:p1])
+                # Project only the tail that can still be observed after this
+                # chunk. No duplicate modulo destinations even for long prefill.
+                trim = max(0, self._df_ring.prefix_start(end) - start)
+                self._project_ring_context(aux[p0 + trim:p1], positions[p0 + trim:p1],
+                                           slot, start + trim)
+                if end == seq.num_tokens:
+                    self.spec_ctx_pending[seq.seq_id] = None
+                continue
             if self.dflash_paged:
                 start = seq.num_cached_tokens
                 context_slots = torch.tensor(
@@ -1836,6 +2423,8 @@ class ModelRunner:
                 context_slots)
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 self.spec_ctx_pending[seq.seq_id] = None
+        if profile:
+            self._prefill_profile_mark("draft_project", mark_t)
         return token_ids
 
     def _df_sample_from_anchor(self) -> bool:
@@ -1844,53 +2433,126 @@ class ModelRunner:
     def _df_query_rows(self) -> int:
         return self.draft_model.query_rows(self.config.spec_num_tokens)
 
-    def _df_readback_commit(self, seqs: list[Sequence]) -> list[list[int]]:
-        prof = _DF_PROF and not self._capturing_spec_graph
-        t0 = time.perf_counter()
-        rows = self.config.spec_num_tokens + 1
-        rows_out = self._sg['commit_buf'][:len(seqs)].tolist()
-        t1 = time.perf_counter()
-        results = []
-        for i, (seq, row) in enumerate(zip(seqs, rows_out)):
-            count = row[rows]
-            results.append(row[:count])
-            self.spec_ctx_pending[seq.seq_id] = self._sg['v_aux'][
-                i * rows:i * rows + count].clone()
-            seq.num_scheduled_tokens = 0
-        t2 = time.perf_counter()
-        if self.state_runtime and not self.state_runtime.device_commit:
-            self.state_runtime.commit_verify(seqs, [len(tokens) for tokens in results])
-        if prof:
-            t3 = time.perf_counter()
-            span = (t3 - t0) * 1000.0
-            if span > 200.0:
-                print(f"[df_prof2] readback n={len(seqs)} total={span:.1f} "
-                      f"tolist={(t1 - t0) * 1000.0:.1f} clone={(t2 - t1) * 1000.0:.1f} "
-                      f"commit={(t3 - t2) * 1000.0:.1f}", flush=True)
-        return results
+    def _df_new_events(self, graph=False):
+        if not self._df_profile_enabled or self.backend.name != "cuda":
+            return None
+        try:
+            events = tuple(torch.cuda.Event(enable_timing=True, external=True)
+                           if graph else torch.cuda.Event(enable_timing=True)
+                           for _ in range(9))
+        except TypeError:
+            if graph:
+                return None
+            raise
+        if graph:
+            # Event handles must be materialized before entering capture.
+            for event in events:
+                event.record()
+            self.backend.synchronize()
+        return events
+
+    def _df_phase_mark(self, index):
+        if self._df_profile_events is not None:
+            self._df_profile_events[index].record()
+
+    def _df_profile_collect(self, path, events, metadata_ms, readback_ms,
+                            replay_host_ms=0.0, exec_host_ms=0.0):
+        if not self._df_profile_enabled:
+            return
+        row = self._df_profile_stats.setdefault(path, {
+            "rounds": 0, "metadata_host": 0., "scatter": 0.,
+            "context_kv": 0., "draft": 0., "verify": 0.,
+            "accept_commit": 0., "readback_host": 0.,
+            "replay_host": 0., "exec_host": 0.})
+        row["rounds"] += 1
+        row["metadata_host"] += metadata_ms
+        row["readback_host"] += readback_ms
+        row["replay_host"] += replay_host_ms
+        row["exec_host"] += exec_host_ms
+        if events is None:
+            return
+        events[5].synchronize()
+        for i, name in enumerate(("scatter", "context_kv", "draft", "verify", "accept_commit")):
+            row[name] += events[i].elapsed_time(events[i + 1])
+        if len(events) == 9:
+            for name, a, b in (("verify_model", 6, 7), ("verify_lm_head", 7, 8),
+                               ("verify_sampling", 8, 4)):
+                row[name] = row.get(name, 0.) + events[a].elapsed_time(events[b])
+
+    def _capture_spec_body(self, graph, body, bs, pool):
+        events = self._df_new_events(graph=True)
+        self._df_profile_events = events
+        try:
+            with self.backend.graph_ctx(graph, pool=pool):
+                body(bs)
+        finally:
+            self._df_profile_events = None
+        if events is not None:
+            self._df_graph_events[id(graph)] = events
 
     @torch.inference_mode()
     def _df_round_eager(self, seqs: list[Sequence]) -> list[list[int]]:
         if not seqs:
             return []
         # 图外轮同样按上下文分桶：稠密草稿缓冲只需覆盖本批最长序列 + 本轮 k+1 行。
-        round_rows = int(self.config.spec_num_tokens) + (
-            0 if self.config.spec_sample_from_anchor else 1)
-        self._df_ctx_active = self._select_ctx_width(
-            max(len(seq) for seq in seqs) + round_rows + 1)
+        need = max(len(seq) for seq in seqs) + self.config.spec_num_tokens
+        self._df_ctx_active = (need if self.backend.name in ("cuda", "corex", "ascend310p")
+                               else self._select_ctx_width(need))
         self._df_ctx_width = int(self._df_ctx_active or 0)
         self.spec_graph_stats['eager_rounds'] += 1
+        profile = self._df_profile_enabled
+        start = time.perf_counter() if profile else 0.
         size = self._fill_spec_meta(seqs)
         self._fill_df_meta(seqs)
         self._prepare_df_paged_windows(size, self._graph_pad_block(), graph=False)
         self._df_load_ctx_aux(seqs, size)
         self._push_spec_meta()
-        self._df_round_body(size, use_cuda_graph=False, seqs=seqs)
-        return self._df_readback_commit(seqs)
+        metadata_ms = (time.perf_counter() - start) * 1000 if profile else 0.
+        events = self._df_new_events()
+        self._df_profile_events = events
+        exec_t0 = time.perf_counter() if profile else 0.0
+        try:
+            self._sg_round(size, use_cuda_graph=False, seqs=seqs)
+        finally:
+            self._df_profile_events = None
+        exec_ms = (time.perf_counter() - exec_t0) * 1000 if profile else 0.0
+        start = time.perf_counter() if profile else 0.
+        result = self._readback_spec_commit(seqs)
+        self._df_profile_collect("eager", events, metadata_ms,
+                                 (time.perf_counter() - start) * 1000 if profile else 0.,
+                                 exec_host_ms=exec_ms)
+        return result
+    def _expanded_verify_tables(self):
+        return not getattr(self, "_spec_multiquery_verify", not self.paged_context_attn)
+
+    def _host_expanded_verify_tables(self):
+        return self._expanded_verify_tables() and not getattr(self, "_spec_device_expand_verify", False)
+
     def _verify_block_tables(self, g, bs: int, rows: int):
-        if self.paged_context_attn:
+        if self._host_expanded_verify_tables():
             return g['v_btables_exp'][:bs * rows]
         return g['v_btables'][:bs]
+
+    def _prepare_spec_verify_tables(self, g, bs, rows, use_graph, seqs):
+        tables = self._verify_block_tables(g, bs, rows)
+        if getattr(self, "_spec_device_expand_verify", False):
+            if use_graph:
+                result = g['v_btables_graph'][:bs * rows]
+                width = result.shape[1]
+                result.view(bs, rows, width).copy_(
+                    tables[:, None, :width].expand(bs, rows, width))
+                return result
+            width = ((max(map(len, seqs)) + rows - 1 + self.block_size - 1)
+                     // self.block_size) if seqs else tables.shape[1]
+            return tables[:, None, :width].expand(bs, rows, width).contiguous().view(bs * rows, width)
+        if use_graph and 'v_btables_graph' in g:
+            result = g['v_btables_graph'][:tables.shape[0]]
+            result.copy_(tables[:, :result.shape[1]])
+            return result
+        if not use_graph and seqs and self._verify_policy.compact_eager_tables:
+            width = (max(map(len, seqs)) + rows - 1 + self.block_size - 1) // self.block_size
+            return tables[:, :width].contiguous()
+        return tables
 
     def _alloc_df_graph_vars(self, max_bs: int, rows: int) -> dict:
         aux_width = self.config.model_config.hidden_size * len(self.config.spec_aux_layers)
@@ -1908,15 +2570,16 @@ class ModelRunner:
         if self.state_runtime:
             self.state_runtime.prepare_verify(seqs)
         blob = self._sblob
-        l1 = blob.view_i64('df_l1')
-        c = blob.view_i64('df_c')
-        cs = blob.view_i64('df_ctxslot')
+        l1 = blob.view_i64('df_l1').numpy()
+        c = blob.view_i64('df_c').numpy()
+        cs = blob.view_i64('df_ctxslot').numpy()
         rows = self.config.spec_num_tokens + 1
         query_rows = self._df_query_rows()
         M = self._pin_M
-        ctx_pos = blob.view_i64('df_ctx_pos', (M, rows))
-        ctx_phys = blob.view_i64('df_ctx_phys_slots', (M, rows))
-        total_lens = blob.view_i64('df_total_lens')
+        ctx_pos = blob.view_i64('df_ctx_pos', (M, rows)).numpy()
+        ctx_phys = blob.view_i64('df_ctx_phys_slots', (M, rows)).numpy()
+        total_lens = blob.view_i64('df_total_lens').numpy()
+        query_slots = blob.view_i64('df_query_slots', (M, rows)).numpy()
         for i, seq in enumerate(seqs):
             l1_value = len(seq) - 1
             l1[i] = l1_value
@@ -1929,18 +2592,27 @@ class ModelRunner:
             for j in range(rows):
                 pos = start + j
                 ctx_pos[i, j] = pos
-                ctx_phys[i, j] = (
-                    self._slot_of(seq, pos) if self.dflash_paged else int(cs[i])
-                )
+                if self.dflash_paged and self._df_ring is not None:
+                    ctx_phys[i, j] = self._df_ring.physical_slot(int(cs[i]), pos)
+                    query_slots[i, j] = self._df_ring.physical_slot(int(cs[i]), l1_value + j)
+                else:
+                    ctx_phys[i, j] = (
+                        self._slot_of(seq, pos) if self.dflash_paged else int(cs[i])
+                    )
 
     def _df_exceeds_page_limit(self, seq, *, graph=False):
         rows = self._df_query_rows()
         total = len(seq) - 1 + rows
         if graph and 'v_btables_graph' in self._sg:
             verify_total = len(seq) + self.config.spec_num_tokens
-            if verify_total > self._df_legacy_graph_pages * self.block_size:
+            if verify_total > self._df_target_graph_pages * self.block_size:
                 return True
         for (_, window), limit in self._df_legacy_limits.items():
+            if self._df_ring is not None:
+                from flashengine.speculative.draft_ring import window_page_count
+                if window_page_count(len(seq) - 1, rows, self.block_size, window) > limit:
+                    return True
+                continue
             start = 0 if window is None else max(0, total - rows - window + 1) // self.block_size
             needed = (total + self.block_size - 1) // self.block_size - start
             if needed > (min(limit, self._df_legacy_graph_pages) if graph else limit):
@@ -1966,13 +2638,31 @@ class ModelRunner:
         blob = self._sblob
         tables = blob.view_i64('btables', (self._pin_M, self._pin_W))[:bs]
         lengths = blob.view_i64('df_total_lens')[:bs]
+        if self._df_ring is not None:
+            ring = self._df_ring
+            pad_block = self._df_pad_ctx_slot * ring.pages
+            buffers = self._df_ring_host_buffers.get(bs)
+            if buffers is None:
+                buffers = (torch.empty((bs, ring.pages), dtype=torch.int64, device="cpu"),
+                           torch.empty(bs, dtype=torch.int64, device="cpu"))
+                self._df_ring_host_buffers[bs] = buffers
+            tables, lengths = buffers
+            tables.fill_(pad_block)
+            ends = blob.view_i64('df_l1')[:bs]
+            slots = blob.view_i64('df_ctxslot')[:bs]
+            for i, (end, slot) in enumerate(zip(ends.tolist(), slots.tolist())):
+                table, relative = ring.page_table(slot, end, self._df_query_rows())
+                tables[i, :len(table)] = torch.tensor(table, dtype=torch.int64, device="cpu")
+                lengths[i] = relative
         windows = self._df_paged_graph_buffers.setdefault(bs, {}) if graph else {}
         for (causal, window), limit in self._df_legacy_limits.items():
             key = causal, window
             windows[key] = self.backend.prepare_dflash_paged_window(
                 tables, lengths, self._df_query_rows(), self.block_size, pad_block,
                 causal, window, self.device, buffers=windows.get(key),
-                graph_pages=min(limit, self._df_legacy_graph_pages) if graph else None,
+                graph_pages=(min(limit, self._df_ring.pages) if self._df_ring is not None
+                             else min(limit, self._df_legacy_graph_pages, tables.size(1)))
+                            if graph else None,
             )
         if not graph:
             self._df_paged_windows = windows
@@ -2017,16 +2707,21 @@ class ModelRunner:
         block_pos = g['v_positions'][:bs * rows].view(bs, rows)[:, :query_rows]
         query_slots = None
         if self.dflash_paged:
-            query_slots = (g['v_slots'][:bs * rows].view(bs, rows)[:, :query_rows]
-                           .contiguous().reshape(-1))
+            if self._df_ring is not None:
+                slots = blob.device_view_i64('df_query_slots', (self._pin_M, rows))[:bs]
+                query_slots = slots[:, :query_rows].contiguous().reshape(-1).to(g['v_slots'].dtype)
+            else:
+                query_slots = (g['v_slots'][:bs * rows].view(bs, rows)[:, :query_rows]
+                               .contiguous().reshape(-1))
         logits = self.draft_model.forward_block(
             g['chain_tokens'][:bs], block_pos,
             blob.device_view_i64('df_ctxslot')[:bs], l1,
-            self._ctx_bound(), query_rows,
+            self._draft_ctx_bound(), query_rows,
             query_slots=query_slots,
-            block_tables=(g['v_btables'][:bs] if self.dflash_paged else None),
+            block_tables=(g['v_btables'][:bs]
+                          if self.dflash_paged and self._df_ring is None else None),
             total_lens=(g['df_total_lens'][:bs]
-                        if self.dflash_paged else None),
+                        if self.dflash_paged and self._df_ring is None else None),
             sample_from_anchor=self._df_sample_from_anchor(),
             paged_windows=(self._df_paged_graph_buffers.get(bs) if use_cuda_graph
                            else self._df_paged_windows))
@@ -2044,23 +2739,6 @@ class ModelRunner:
         if self.draft_model.reduced_vocab:
             ids = self.draft_model.map_to_target_ids(ids)
         g['drafted_ids'][:k, :bs] = ids.t()
-
-    def _df_round_body(self, bs: int, use_cuda_graph: bool = True, seqs=None):
-        g = self._sg
-        k = self.config.spec_num_tokens
-        rows = k + 1
-        self._sg_scatter(bs)
-        self._df_scatter(bs)
-        self._df_append_context_graph(bs)
-        self._df_draft_block_graph(bs, use_cuda_graph)
-        v = g['v_input_ids'][:bs * rows].view(bs, rows)
-        v[:, 0] = g['chain_tokens'][:bs]
-        v[:, 1:].copy_(g['drafted_ids'][:k, :bs].t())
-        self._spec_constraint_rows(bs)
-        self._sg_verify(bs, use_cuda_graph, seqs)
-        self._sg_acceptance(bs)
-        if self.state_runtime:
-            self.state_runtime.commit_verify_device(g['commit_buf'], bs)
 
     def _prepare_spec_lora(self, bs: int):
         """把该桶的静态路由掩码绑定成当前 LoRA 上下文（捕获与回放共用）。"""
@@ -2098,20 +2776,27 @@ class ModelRunner:
         buf.copy_(host, non_blocking=True)
 
     def _capture_spec_graphs(self, prepare, body, label):
-        self.spec_graph_bs = _graph_buckets(self._graph_max_bs)
+        from flashengine.parallel.graph import select_spec_capture_buckets
+        self.spec_graph_bs = select_spec_capture_buckets(
+            self.backend.parallel_policy, self._graph_max_bs,
+            self.config.spec_num_tokens, self.world_size, _graph_buckets)
         self.spec_graphs = {}
         self.spec_greedy_graphs = {}
+        self.spec_path_graphs = {}
         if self.lora is not None:
             # 图内不能出现 torch.nonzero / 动态形状：LoRA 增量必须走掩码定长路径。
             self.lora.set_static(True)
         self._capturing_spec_graph = True
         try:
             prepare()
+            if self._verify_policy.kernel == "legacy_grouped":
+                if self.lora is not None or self.path_constraints_enabled:
+                    raise ValueError("legacy_grouped does not support LoRA or path constraints")
+                self.backend.prepare_legacy_grouped_verify(
+                    self._df_target_graph_pages, self.block_size, self._graph_pad_block(), self.device)
             self._push_spec_meta()
-            # 有窄桶且未显式要求整宽图时，整宽图只占显存不会更慢也更少用（实测 1.2K 上下文
-            # 整宽图每轮 516ms、窄桶 385ms、eager 142ms），故默认不捕整宽图，超桶走 eager 轮。
-            capture_full = bool(not self._df_ctx_buckets[:-1]
-                                or os.environ.get("FLASHENGINE_DFLASH_CTX_FULL", "0") == "1")
+            # Target graph coverage is independent of draft ring capacity.
+            capture_full = self._df_capture_full
             for bs in reversed(self.spec_graph_bs) if capture_full else ():
                 self._prepare_spec_lora(bs)
                 self._sg['v_cu_k'][:bs + 1] = self._sg['v_cu_q'][:bs + 1]
@@ -2120,8 +2805,7 @@ class ModelRunner:
                     reset_context()
                     self.backend.synchronize()
                 graph = self.backend.new_graph()
-                with self.backend.graph_ctx(graph, pool=self.spec_graph_pool):
-                    body(bs)
+                self._capture_spec_body(graph, body, bs, self.spec_graph_pool)
                 if self.backend.share_spec_graph_pool and self.spec_graph_pool is None:
                     self.spec_graph_pool = self.backend.graph_pool(graph)
                 self.spec_graphs[bs] = graph
@@ -2134,14 +2818,15 @@ class ModelRunner:
             for width in self._df_ctx_buckets[:-1]:
                 self._df_ctx_active = width
                 for bs in reversed(self.spec_graph_bs):
+                    self._prepare_spec_lora(bs)
+                    self._sg['v_cu_k'][:bs + 1] = self._sg['v_cu_q'][:bs + 1]
                     for _ in range(self.backend.graph_warmup_iters()):
                         body(bs)
                         reset_context()
                         self.backend.synchronize()
                     graph = self.backend.new_graph()
                     pool = self._df_ctx_pools.get((width, bs))
-                    with self.backend.graph_ctx(graph, pool=pool):
-                        body(bs)
+                    self._capture_spec_body(graph, body, bs, pool)
                     if pool is None:
                         self._df_ctx_pools[(width, bs)] = self.backend.graph_pool(graph)
                     self.spec_graphs[(bs, width)] = graph
@@ -2152,33 +2837,73 @@ class ModelRunner:
                     self.spec_graph_stats['capture_success'] += 1
             self._df_ctx_active = None
             # 保留原随机采样图；另捕获纯 argmax 图，不在 replay 中读取设备标量。
-            if (capture_full and self.graph_sample
-                    and self.backend.supports_greedy_graph_variants
+            if (self.graph_sample and self.backend.supports_greedy_graph_variants
                     and os.getenv("FLASHENGINE_SPEC_GREEDY_GRAPH", "1") != "0"):
-                for bs in reversed(self.spec_graph_bs):
+                # Match the sampling graph's context bound and batch bucket.
+                # Greedy short-context requests must not pay sampling overhead.
+                for key in self.spec_graphs:
+                    bs, width = key if isinstance(key, tuple) else (key, 0)
+                    if width and not self._verify_policy.greedy_buckets:
+                        continue
+                    self._df_ctx_active = width or None
+                    pool = (self._df_ctx_pools.get((width, bs)) if width
+                            else self.spec_graph_pool)
                     try:
                         self._spec_capture_greedy = True
+                        self._prepare_spec_lora(bs)
                         for _ in range(self.backend.graph_warmup_iters()):
                             body(bs)
                             reset_context()
                             self.backend.synchronize()
                         graph = self.backend.new_graph()
-                        with self.backend.graph_ctx(graph, pool=self.spec_graph_pool):
-                            body(bs)
+                        self._capture_spec_body(graph, body, bs, pool)
                         reset_context()
                         graph.replay()
                         self.backend.synchronize()
-                        self.spec_greedy_graphs[bs] = graph
+                        self.spec_greedy_graphs[key] = graph
                         self.spec_graph_stats["greedy_capture_success"] += 1
                     except Exception as exc:
-                        print(f"[FlashEngine] Greedy spec graph bucket {bs} unavailable; "
+                        print(f"[FlashEngine] Greedy spec graph bucket {key} unavailable; "
                               f"using sampling graph: {type(exc).__name__}: {exc}", flush=True)
                         reset_context()
                     finally:
                         self._spec_capture_greedy = False
+                        self._df_ctx_active = None
+            if self.path_constraints_enabled:
+                try:
+                    for key in self.spec_graphs:
+                        bs, width = key if isinstance(key, tuple) else (key, 0)
+                        self._df_ctx_active = width or None
+                        self._prepare_spec_lora(bs)
+                        forward = lambda n: self._sg_round(n, forward_only=True)
+                        for _ in range(self.backend.graph_warmup_iters()):
+                            forward(bs)
+                            reset_context()
+                            self.backend.synchronize()
+                        graph = self.backend.new_graph()
+                        # A separate pool is required because the mask and sampler
+                        # execute between replay and acceptance.
+                        with self.backend.graph_ctx(graph, pool=None):
+                            forward(bs)
+                        reset_context()
+                        graph.replay()
+                        self.backend.synchronize()
+                        self.spec_path_graphs[key] = graph
+                    self._df_ctx_active = None
+                except Exception as exc:
+                    reset_context()
+                    self.backend.synchronize()
+                    self.spec_path_graphs.clear()
+                    print(f"[FlashEngine] Structured forward graph unavailable: {exc}", flush=True)
+                finally:
+                    self._df_ctx_active = None
         except Exception as e:
             self.spec_graph_stats["capture_failure"] += 1
             reset_context()
+            if self.world_size > 1:
+                # Never silently run different graph/eager collective sequences
+                # on different ranks.
+                raise RuntimeError("TP speculative graph capture failed; use explicit --eager for diagnosis") from e
             try:
                 self.backend.synchronize()
             except Exception as sync_error:
@@ -2191,7 +2916,11 @@ class ModelRunner:
             traceback.print_exc()
             self.spec_graphs = None
             self.spec_greedy_graphs.clear()
+            self.spec_path_graphs.clear()
+            self._df_graph_events.clear()
             self.spec_graph_pool = None
+            self._df_ctx_active = None
+            self._df_ctx_width = 0
             try:
                 self.backend.empty_cache()
             except Exception:
@@ -2216,16 +2945,25 @@ class ModelRunner:
             blob.view_i64('v_slots', (M, rows))[:] = pad_slots
             blob.view_i64('v_pos', (M, rows))[:] = pad_positions
             blob.view_i64('v_ctx_lens', (M, rows))[:] = pad_context_lens
-            blob.view_i64('v_btables_exp', (M, rows, W)).fill_(pad_block)
+            blob.view_i64('v_cu_k')[:] = torch.arange(M + 1, dtype=torch.int64, device="cpu") * rows
+            if self._host_expanded_verify_tables():
+                blob.view_i64('v_btables_exp', (M, rows, W)).fill_(pad_block)
             blob.view_i64('df_ctx_pos', (M, rows))[:] = pad_positions
+            if self._df_ring is not None:
+                blob.view_i64('df_l1').zero_()
+                blob.view_i64('df_ctxslot').fill_(self._df_pad_ctx_slot)
             if self.dflash_paged:
-                blob.view_i64('df_ctx_phys_slots', (M, rows))[:] = pad_slots
+                draft_pad_slots = pad_slots
+                if self._df_ring is not None:
+                    draft_pad_slots = pad_positions + self._df_pad_ctx_slot * self._df_ring.capacity
+                    blob.view_i64('df_query_slots', (M, rows))[:] = draft_pad_slots
+                blob.view_i64('df_ctx_phys_slots', (M, rows))[:] = draft_pad_slots
             else:
                 blob.view_i64('df_ctx_phys_slots', (M, rows)).fill_(self._df_pad_ctx_slot)
             blob.view_i64('df_total_lens').fill_(self._df_query_rows())
             for bs in self.spec_graph_bs:
                 self._prepare_df_paged_windows(bs, pad_block, graph=True)
-        self._capture_spec_graphs(prepare, self._df_round_body,
+        self._capture_spec_graphs(prepare, self._sg_round,
                                   "Block-draft speculative")
 
     @torch.inference_mode()
@@ -2250,7 +2988,11 @@ class ModelRunner:
             blob.view_i64('v_pos', (M, rows))[n:] = positions
             blob.view_i64('df_ctx_pos', (M, rows))[n:] = positions
             if self.dflash_paged:
-                blob.view_i64('df_ctx_phys_slots', (M, rows))[n:] = pad_slots
+                draft_pad_slots = pad_slots
+                if self._df_ring is not None:
+                    draft_pad_slots = positions + self._df_pad_ctx_slot * self._df_ring.capacity
+                    blob.view_i64('df_query_slots', (M, rows))[n:] = draft_pad_slots
+                blob.view_i64('df_ctx_phys_slots', (M, rows))[n:] = draft_pad_slots
             else:
                 blob.view_i64('df_ctx_phys_slots', (M, rows))[n:].fill_(self._df_pad_ctx_slot)
             blob.view_i64('df_l1')[n:].zero_()
@@ -2261,13 +3003,23 @@ class ModelRunner:
             slots[n:].fill_(pad_slot)
             contexts[n:].fill_(self._graph_pad_ctx())
         cu_k = blob.view_i64('v_cu_k')
-        cu_k[n + 1:] = cu_k[n]
+        if block_draft and self._verify_policy.pad_cumulative:
+            cu_k[n + 1:] = cu_k[n] + torch.arange(
+                1, M - n + 1, dtype=torch.int64, device="cpu") * rows
+        else:
+            cu_k[n + 1:] = cu_k[n]
         blob.view_i64('btables', (M, W))[n:].fill_(pad_block)
-        blob.view_i64('v_btables_exp', (M, rows, W))[n:].fill_(pad_block)
+        if self._host_expanded_verify_tables():
+            blob.view_i64('v_btables_exp', (M, rows, W))[n:].fill_(pad_block)
 
     def _ctx_bound(self) -> int:
         """本批生效的上下文上界：优先用上下文桶宽度，否则整卡 max_model_len。"""
         return self._df_ctx_active or int(self.config.max_model_len)
+
+    def _draft_ctx_bound(self) -> int:
+        if self._df_ring is not None:
+            return self._df_ring.capacity if self.dflash_paged else self._df_ring.window
+        return self._ctx_bound()
 
     def _select_ctx_width(self, need: int) -> int | None:
         """按本批最长上下文选最小桶；None 表示用整卡宽度（不进窄桶）。"""
@@ -2279,78 +3031,116 @@ class ModelRunner:
                 return None if width >= full_ctx else width
         return None
 
+    def _replay_path_graph(self, seqs, bucket, key):
+        self._push_spec_meta()
+        graph = self.spec_path_graphs[key]
+        graph.replay()
+        g = self._sg
+        n = len(seqs)
+        k = self.config.spec_num_tokens
+        rows = k + 1
+        drafts = g['drafted_ids'][:k, :n].t().contiguous().tolist()
+        logits = self._apply_spec_path_masks(g['path_logits'][:n * rows], seqs, drafts)
+        g['v_token_ids'][:n * rows] = self._sg_sample(
+            logits, g['v_temps'][:n * rows], g['v_topps'][:n * rows],
+            g['v_topks'][:n * rows], False)
+        self._sg_finish_round(n, False)
+        stats = self.spec_graph_stats
+        stats["replay"] += 1
+        stats["constrained_graph_replays"] += 1
+        stats["bucket_hits"][bucket] = stats["bucket_hits"].get(bucket, 0) + 1
+        return self._readback_spec_commit(seqs)
+
     def _replay_spec_graph(self, bucket: int):
         self._spec_graph_active = bucket
         self._push_spec_meta()
         width = int(self._df_ctx_width or 0)
         narrow = width > 0 and (bucket, width) in self.spec_graphs
-        greedy = (self._spec_batch_greedy and not narrow
-                  and bucket in self.spec_greedy_graphs)
         key = (bucket, width) if narrow else bucket
+        greedy = self._spec_batch_greedy and key in self.spec_greedy_graphs
         graphs = self.spec_greedy_graphs if greedy else self.spec_graphs
-        graphs[key].replay()
+        graph = graphs[key]
+        graph.replay()
         if greedy:
             self.spec_graph_stats["greedy_replays"] += 1
         self.spec_graph_stats["replay"] += 1
         hits = self.spec_graph_stats["bucket_hits"]
         hits[bucket] = hits.get(bucket, 0) + 1
+        return graph
 
     @torch.inference_mode()
-    def _df_round_graph(self, seqs: list[Sequence], bucket: int) -> list[list[int]]:
-        if self._df_legacy_limits and any(
+    def _df_round_graph(self, seqs: list[Sequence], bucket: int, constrained=False) -> list[list[int]]:
+        if (self._df_legacy_limits or 'v_btables_graph' in self._sg) and any(
                 self._df_exceeds_page_limit(seq, graph=True) for seq in seqs):
             self.spec_graph_stats['ctx_fallbacks'] = self.spec_graph_stats.get('ctx_fallbacks', 0) + 1
             for seq in seqs:
                 seq.draft_graph_limit_fallback = True
             return self._df_round_eager(seqs)
         # 上下文分桶：按本批最长序列（含本轮 k+1 行）选最小桶，宽度与算子上界一起收窄。
-        round_rows = int(self.config.spec_num_tokens) + (
-            0 if self.config.spec_sample_from_anchor else 1)
-        need = max(len(seq) for seq in seqs) + round_rows + 1
-        self._df_ctx_active = self._select_ctx_width(need)
-        self._df_ctx_width = int(self._df_ctx_active or 0)
-        key = (bucket, self._df_ctx_width) if self._df_ctx_width else bucket
-        if key not in self.spec_graphs:
+        need = max(len(seq) for seq in seqs) + self.config.spec_num_tokens
+        from flashengine.speculative.graph_policy import select_captured_context
+        selected = select_captured_context(
+            self.spec_path_graphs if constrained else self.spec_graphs,
+            bucket, need, int(self.config.max_model_len))
+        if selected is None:
             # 本批上下文超出已捕获的桶：走 eager 轮（实测比整宽整轮图快 2-3 倍）。
             self._df_ctx_active = None
             self._df_ctx_width = 0
             self.spec_graph_stats["ctx_fallbacks"] = (
                 self.spec_graph_stats.get("ctx_fallbacks", 0) + 1)
             return self._df_round_eager(seqs)
-        prof = _DF_PROF and not self._capturing_spec_graph
-        marks = []
-        clock = time.perf_counter()
+        self._df_ctx_active = selected or None
+        self._df_ctx_width = selected
 
-        def _mark(label):
-            nonlocal clock
-            self.backend.synchronize()
-            now = time.perf_counter()
-            marks.append((label, (now - clock) * 1000.0))
-            clock = now
 
+        profile = self._df_profile_enabled
+        host_start = time.perf_counter() if profile else 0.
         n = self._fill_spec_meta(seqs)
+        if profile:
+            t_m = time.perf_counter()
+            self._profile_add(self._df_meta_profile_stats, "fill_spec_meta", (t_m - host_start) * 1000)
+            t0 = t_m
         self._fill_df_meta(seqs)
+        if profile:
+            t_m = time.perf_counter()
+            self._profile_add(self._df_meta_profile_stats, "fill_df_meta", (t_m - t0) * 1000)
+            t0 = t_m
         self._reset_spec_padding(n, bucket, True)
+        if profile:
+            t_m = time.perf_counter()
+            self._profile_add(self._df_meta_profile_stats, "reset_padding", (t_m - t0) * 1000)
+            t0 = t_m
         self._prepare_df_paged_windows(bucket, self._graph_pad_block(), graph=True)
-        if prof:
-            _mark("meta")
+        if profile:
+            t_m = time.perf_counter()
+            self._profile_add(self._df_meta_profile_stats, "paged_windows", (t_m - t0) * 1000)
+            t0 = t_m
         self._df_load_ctx_aux(seqs, bucket)
-        if prof:
-            _mark("ctx_aux")
+        if profile:
+            t_m = time.perf_counter()
+            self._profile_add(self._df_meta_profile_stats, "load_ctx_aux", (t_m - t0) * 1000)
+            t0 = t_m
         self._fill_spec_lora(seqs, bucket)
-        if prof:
-            _mark("lora")
-        self._replay_spec_graph(bucket)
-        if prof:
-            _mark("replay")
-        out = self._df_readback_commit(seqs)
-        if prof:
-            _mark("readback")
-            total = sum(ms for _, ms in marks)
-            if total > 800.0:
-                detail = " ".join(f"{label}={ms:.1f}" for label, ms in marks)
-                print(f"[df_prof] bucket={bucket} n={n} total={total:.1f} {detail}",
-                      flush=True)
+        metadata_ms = (time.perf_counter() - host_start) * 1000 if profile else 0.
+        if profile:
+            t_m = time.perf_counter()
+            self._profile_add(self._df_meta_profile_stats, "fill_lora", (t_m - t0) * 1000)
+        if constrained:
+            key = (bucket, selected) if selected else bucket
+            return self._replay_path_graph(seqs, bucket, key)
+        if self._verify_policy.kernel == "legacy_grouped":
+            if bucket != 1 or len(seqs) != 1 or not self._spec_batch_greedy:
+                raise ValueError("legacy_grouped requires one greedy sequence")
+            self.backend.prepare_legacy_grouped_verify(
+                self._df_target_graph_pages, self.block_size, self._graph_pad_block(), self.device, seqs[0])
+        replay_t0 = time.perf_counter() if profile else 0.0
+        graph = self._replay_spec_graph(bucket)
+        replay_ms = (time.perf_counter() - replay_t0) * 1000 if profile else 0.0
+        host_start = time.perf_counter() if profile else 0.
+        out = self._readback_spec_commit(seqs)
+        self._df_profile_collect("graph", self._df_graph_events.get(id(graph)), metadata_ms,
+                                 (time.perf_counter() - host_start) * 1000 if profile else 0.,
+                                 replay_host_ms=replay_ms)
         return out
 
 
@@ -2363,15 +3153,8 @@ class ModelRunner:
         pad_block = self._graph_pad_block()
         pad_slot = self._graph_pad_slot()
         buffers = dict(
-            carry_seed=torch.zeros(max_bs, tc.hidden_size, dtype=self.dtype),
             chain_tokens=torch.zeros(max_bs, dtype=torch.int64),
             drafted_ids=torch.zeros(k, max_bs, dtype=torch.int64),
-            chain_pos=torch.zeros(k, max_bs, dtype=torch.int64),
-            chain_slots=torch.full((k, max_bs), pad_slot, dtype=slot_dtype),
-            chain_ctxlen=torch.full((k, max_bs), self._graph_pad_ctx(), dtype=torch.int32),
-            chain_cu_q=torch.arange(max_bs + 1, dtype=torch.int32),
-            chain_cu_k=torch.zeros(k, max_bs + 1, dtype=torch.int32),
-            chain_btables=torch.full((max_bs, max_num_blocks), pad_block, dtype=torch.int32),
             chain_temps=torch.ones(max_bs, dtype=torch.float32),
             chain_topps=torch.ones(max_bs, dtype=torch.float32),
             chain_topks=torch.full((max_bs,), draft_vocab, dtype=torch.int64),
@@ -2382,7 +3165,7 @@ class ModelRunner:
             v_slots=torch.full((max_bs * rows,), pad_slot, dtype=slot_dtype),
             v_btables=torch.full((max_bs, max_num_blocks), pad_block, dtype=torch.int32),
             v_ctx_lens=torch.full((max_bs * rows,), self._graph_pad_ctx(), dtype=torch.int32),
-            v_btables_exp=torch.full((max_bs * rows, max_num_blocks), pad_block, dtype=torch.int32),
+            v_btables_exp=torch.full((max_bs * rows, max_num_blocks if self._host_expanded_verify_tables() else 0), pad_block, dtype=torch.int32),
             v_temps=torch.ones(max_bs * rows, dtype=torch.float32),
             v_topps=torch.ones(max_bs * rows, dtype=torch.float32),
             v_topks=torch.full((max_bs * rows,), vocab, dtype=torch.int64),
@@ -2394,17 +3177,30 @@ class ModelRunner:
             d_pad=torch.zeros(max_bs, rows, dtype=torch.int64),
             neg1_tok=torch.full((max_bs, rows), -1, dtype=torch.int64),
             accept_m=torch.zeros(max_bs, dtype=torch.int64),
-            v_shift_idx=torch.cat([
-                torch.arange(1, k + 1, dtype=torch.int64),
-                torch.tensor([k], dtype=torch.int64)]),
             # 禁词约束：每序列当前状态、verify 每行状态（掩码用 bias 表 gather）。
             cstate=torch.zeros(max_bs, dtype=torch.int64),
             row_state=torch.zeros(max_bs * rows, dtype=torch.int64),
         )
-        if (self.paged_context_attn and (False, None) in self._df_legacy_limits
-                and self._df_legacy_graph_pages < max_num_blocks):
+        if self.path_constraints_enabled and not self.config.enforce_eager:
+            buffers['path_logits'] = torch.empty((max_bs * rows, vocab), dtype=self.dtype)
+        if not self.config.spec_is_block_draft:
+            buffers.update(
+                carry_seed=torch.zeros(max_bs, tc.hidden_size, dtype=self.dtype),
+                chain_pos=torch.zeros(k, max_bs, dtype=torch.int64),
+                chain_slots=torch.full((k, max_bs), pad_slot, dtype=slot_dtype),
+                chain_ctxlen=torch.full((k, max_bs), self._graph_pad_ctx(), dtype=torch.int32),
+                chain_cu_q=torch.arange(max_bs + 1, dtype=torch.int32),
+                chain_cu_k=torch.zeros(k, max_bs + 1, dtype=torch.int32),
+                v_shift_idx=torch.cat([
+                    torch.arange(1, k + 1, dtype=torch.int64),
+                    torch.tensor([k], dtype=torch.int64)]),
+            )
+        if (self._verify_policy.graph_pages is not None
+                and (self._df_target_graph_pages < max_num_blocks
+                     or self._spec_device_expand_verify)):
+            table_rows = max_bs * rows if self._expanded_verify_tables() else max_bs
             buffers['v_btables_graph'] = torch.full(
-                (max_bs * rows, self._df_legacy_graph_pages), pad_block, dtype=torch.int32)
+                (table_rows, self._df_target_graph_pages), pad_block, dtype=torch.int32)
         return buffers
 
     def _sg_sample(self, logits, temps, topps, topks, use_cuda_graph: bool):
@@ -2422,27 +3218,28 @@ class ModelRunner:
         blob = self._sblob
         M, W = self._pin_M, self._pin_W
         g['chain_tokens'][:bs].copy_(blob.device_view_i64('chain_tokens')[:bs])
-        cp = blob.device_view_i64('chain_pos', (k, M))
-        cc = blob.device_view_i64('chain_ctxlen', (k, M))
-        cs = blob.device_view_i64('chain_slots', (k, M))
-        for i in range(k):
-            g['chain_pos'][i][:bs].copy_(cp[i, :bs])
-            g['chain_ctxlen'][i][:bs].copy_(cc[i, :bs])
-            g['chain_slots'][i][:bs].copy_(cs[i, :bs])
-            g['chain_cu_k'][i, :bs + 1].copy_(
-                blob.device_view_i64('chain_cu_k', (k, M + 1))[i, :bs + 1])
+        if not self.config.spec_is_block_draft:
+            cp = blob.device_view_i64('chain_pos', (k, M))
+            cc = blob.device_view_i64('chain_ctxlen', (k, M))
+            cs = blob.device_view_i64('chain_slots', (k, M))
+            for i in range(k):
+                g['chain_pos'][i][:bs].copy_(cp[i, :bs])
+                g['chain_ctxlen'][i][:bs].copy_(cc[i, :bs])
+                g['chain_slots'][i][:bs].copy_(cs[i, :bs])
+                g['chain_cu_k'][i, :bs + 1].copy_(
+                    blob.device_view_i64('chain_cu_k', (k, M + 1))[i, :bs + 1])
         g['v_positions'][:bs * rows].copy_(blob.device_view_i64('v_pos')[:bs * rows])
         g['v_slots'][:bs * rows].copy_(blob.device_view_i64('v_slots')[:bs * rows])
         g['v_cu_k'][:bs + 1].copy_(blob.device_view_i64('v_cu_k')[:bs + 1])
         g['chain_topks'][:bs].copy_(blob.device_view_i64('ctopks')[:bs])
         g['v_topks'][:bs * rows].copy_(blob.device_view_i64('v_topks')[:bs * rows])
         bt = blob.device_view_i64('btables', (M, W))
-        g['chain_btables'][:bs].copy_(bt[:bs])
         g['v_btables'][:bs].copy_(bt[:bs])
         g['v_ctx_lens'][:bs * rows].copy_(
             blob.device_view_i64('v_ctx_lens')[:bs * rows])
-        g['v_btables_exp'][:bs * rows].copy_(
-            blob.device_view_i64('v_btables_exp', (M * rows, W))[:bs * rows])
+        if self._host_expanded_verify_tables():
+            g['v_btables_exp'][:bs * rows].copy_(
+                blob.device_view_i64('v_btables_exp', (M * rows, W))[:bs * rows])
         g['chain_temps'][:bs].copy_(blob.device_view_f32('ctemps')[:bs])
         g['chain_topps'][:bs].copy_(blob.device_view_f32('ctopps')[:bs])
         g['v_temps'][:bs * rows].copy_(blob.device_view_f32('v_temps')[:bs * rows])
@@ -2456,7 +3253,7 @@ class ModelRunner:
             set_context(False,
                         slot_mapping=g['chain_slots'][i][:bs],
                         context_lens=g['chain_ctxlen'][i][:bs],
-                        block_tables=g['chain_btables'][:bs],
+                        block_tables=g['v_btables'][:bs],
                         cu_seqlens_q=g['chain_cu_q'][:bs + 1],
                         cu_seqlens_k=g['chain_cu_k'][i, :bs + 1],
                         max_context_len=self._ctx_bound(),
@@ -2491,40 +3288,50 @@ class ModelRunner:
             current = torch.where(advanced >= 0, advanced.to(torch.int64), current)
             view[:, step + 1] = current
 
-    def _sg_verify(self, bs: int, use_cuda_graph: bool = True, seqs=None):
+    def _sg_verify(self, bs: int, use_cuda_graph: bool = True, seqs=None, forward_only=False):
         g = self._sg
         rows = self.config.spec_num_tokens + 1
-        block_tables = self._verify_block_tables(g, bs, rows)
-        if use_cuda_graph and 'v_btables_graph' in g:
-            # Keep the target PA graph on a contiguous table whose width covers
-            # every replay accepted by the global legacy draft graph.
-            graph_tables = g['v_btables_graph'][:bs * rows]
-            graph_tables.copy_(block_tables[:, :graph_tables.shape[1]])
-            block_tables = graph_tables
-        elif not use_cuda_graph and seqs and 'v_btables_graph' in g:
-            verify_len = max(map(len, seqs)) + rows - 1
-            width = (verify_len + self.block_size - 1) // self.block_size
-            block_tables = block_tables[:, :width].contiguous()
+        block_tables = self._prepare_spec_verify_tables(g, bs, rows, use_cuda_graph, seqs)
+        multiquery = getattr(self, "_spec_multiquery_verify", False)
+        verify_lens = g['v_ctx_lens'][:bs * rows]
+        if multiquery:
+            verify_lens = verify_lens.view(bs, rows)[:, -1].contiguous()
         set_context(True,
                     cu_seqlens_q=g['v_cu_q'][:bs + 1],
                     cu_seqlens_k=g['v_cu_k'][:bs + 1],
                     max_seqlen_q=rows,
                     max_seqlen_k=self._ctx_bound(),
                     slot_mapping=g['v_slots'][:bs * rows],
-                    context_lens=g['v_ctx_lens'][:bs * rows],
+                    context_lens=verify_lens,
                     block_tables=block_tables,
-                    block_size=self.block_size)
+                    block_size=self.block_size,
+                    spec_verify_rows=rows,
+                    spec_verify_kernel=self._verify_policy.kernel,
+                    spec_verify_graph=use_cuda_graph)
         if self.state_runtime:
             self.state_runtime.bind_verify(get_context(), bs)
+        self._df_phase_mark(6)
         hidden, aux = self.model(g['v_input_ids'][:bs * rows], g['v_positions'][:bs * rows])
+        self._df_phase_mark(7)
         logits = self.backend.linear(
             hidden, getattr(self.model.lm_head, "weight_nz", self.model.lm_head.weight))
+        if self.world_size > 1:
+            from flashengine.layers.embed_head import gather_vocab_logits
+            logits = gather_vocab_logits(logits)
         if self.word_filter is not None:
             # 采样前加偏置：gather 一次 [bs*rows, 词表]，图内完成，不经主机。
             logits = logits + self._constraint_bias.index_select(
                 0, g['row_state'][:bs * rows])
-        if (not use_cuda_graph and self.path_constraints_enabled
-                and seqs is not None):
+        g['v_aux'][:bs * rows].copy_(aux)
+        self._df_phase_mark(8)
+        if forward_only:
+            if g['path_logits'].dtype != logits.dtype:
+                raise RuntimeError('Structured graph logits dtype mismatch')
+            g['path_logits'][:bs * rows].copy_(logits)
+            return
+        constrained = seqs is not None and any(
+            getattr(seq, "path_constraint", None) is not None for seq in seqs[:bs])
+        if not use_cuda_graph and constrained:
             # 多行语法掩码：每行状态 = 已提交前缀 + 前面已"乐观接受"的草稿 token。
             # 草稿 token 在设备侧产生，这里只回拷 k 个整数，代价可忽略。
             ck = self.config.spec_num_tokens
@@ -2532,10 +3339,14 @@ class ModelRunner:
             drafts_per_seq = [[draft_rows[step][i] for step in range(ck)]
                               for i in range(bs)]
             logits = self._apply_spec_path_masks(logits, seqs[:bs], drafts_per_seq)
-        g['v_token_ids'][:bs * rows] = self._sg_sample(
+        greedy = ((use_cuda_graph and (self._spec_capture_greedy or not self.graph_sample))
+                  or (not use_cuda_graph and self._spec_batch_greedy))
+        sample = self._sg_sample
+        if not greedy and self._verify_sampler == "flashinfer":
+            sample = lambda logits, t, p, k, graph: self.sampler.forward_verify_native(logits,t,p,k)
+        g['v_token_ids'][:bs * rows] = sample(
             logits, g['v_temps'][:bs * rows], g['v_topps'][:bs * rows], g['v_topks'][:bs * rows],
             use_cuda_graph)
-        g['v_aux'][:bs * rows].copy_(aux)
 
     def _sg_acceptance(self, bs: int):
         g = self._sg
@@ -2589,19 +3400,42 @@ class ModelRunner:
         g['carry_seed'][:bs] = h_m
         g['commit_buf'][:bs, rows + 1] = g['drafted_ids'][0][:bs]
 
-    def _sg_round(self, bs: int, use_cuda_graph: bool, seqs=None):
+    def _sg_round(self, bs: int, use_cuda_graph: bool = True, seqs=None, forward_only=False):
         g = self._sg
         k = self.config.spec_num_tokens
         rows = k + 1
+        block_draft = self.config.spec_is_block_draft
+        self._df_phase_mark(0)
         self._sg_scatter(bs)
-        self._sg_draft_chain(bs, use_cuda_graph)
-        self._spec_constraint_rows(bs)
+        if block_draft:
+            self._df_scatter(bs)
+            self._df_phase_mark(1)
+            self._df_append_context_graph(bs)
+            self._df_phase_mark(2)
+            self._df_draft_block_graph(bs, use_cuda_graph)
+            self._df_phase_mark(3)
+        else:
+            self._sg_draft_chain(bs, use_cuda_graph)
         v = g['v_input_ids'][:bs * rows].view(bs, rows)
         v[:, 0] = g['chain_tokens'][:bs]
         v[:, 1:].copy_(g['drafted_ids'][:k, :bs].t())
-        self._sg_verify(bs, use_cuda_graph, seqs)
+        self._spec_constraint_rows(bs)
+        self._sg_verify(bs, use_cuda_graph, seqs, forward_only)
+        self._df_phase_mark(4)
+        if forward_only:
+            return
+        self._sg_finish_round(bs, use_cuda_graph)
+
+    def _sg_finish_round(self, bs, use_cuda_graph):
+        g = self._sg
+        block_draft = self.config.spec_is_block_draft
         self._sg_acceptance(bs)
-        self._sg_refill(bs, use_cuda_graph)
+        if block_draft:
+            if self.state_runtime:
+                self.state_runtime.commit_verify_device(g['commit_buf'], bs)
+        else:
+            self._sg_refill(bs, use_cuda_graph)
+        self._df_phase_mark(5)
 
     @torch.inference_mode()
     def capture_spec_cudagraph(self):
@@ -2615,13 +3449,16 @@ class ModelRunner:
             blob.view_i64('btables', (M, W)).fill_(self._graph_pad_block())
             blob.view_i64('v_slots', (M, rows)).fill_(self._graph_pad_slot())
             blob.view_i64('v_ctx_lens').fill_(1)
-            blob.view_i64('v_btables_exp', (M, rows, W)).fill_(self._graph_pad_block())
+            if self._host_expanded_verify_tables():
+                blob.view_i64('v_btables_exp', (M, rows, W)).fill_(self._graph_pad_block())
         self._capture_spec_graphs(
-            prepare, lambda bs: self._sg_round(bs, use_cuda_graph=True),
+            prepare, self._sg_round,
             "Speculative")
 
     @torch.inference_mode()
-    def _spec_round_graph(self, seqs: list[Sequence], bucket: int) -> list[list[int]]:
+    def _spec_round_graph(self, seqs: list[Sequence], bucket: int, constrained=False) -> list[list[int]]:
+        if constrained and bucket not in self.spec_path_graphs:
+            return self._spec_round_eager(seqs)
         n = self._fill_spec_meta(seqs)
         self._reset_spec_padding(n, bucket, False)
         if n < bucket:
@@ -2632,6 +3469,8 @@ class ModelRunner:
             blob.view_i64('chain_ctxlen', (k, M))[:, n:].fill_(self._graph_pad_ctx())
             blob.view_i64('chain_slots', (k, M))[:, n:].fill_(self._graph_pad_slot())
         self._load_spec_carry(seqs, n)
+        if constrained:
+            return self._replay_path_graph(seqs, bucket, bucket)
         self._replay_spec_graph(bucket)
         return self._readback_spec_commit(seqs)
 

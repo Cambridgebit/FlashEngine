@@ -45,11 +45,29 @@ class EngineRequests:
                 or not math.isfinite(sp.top_p) or not 0 < sp.top_p <= 1
                 or isinstance(sp.top_k, bool) or not isinstance(sp.top_k, int) or sp.top_k < 0):
             raise ValueError("采样参数或 max_tokens 无效")
+        if (self.config.tensor_parallel_size > 1 and self.config.spec_model
+                and sp.temperature > 1e-10):
+            raise ValueError("Experimental TP+DFlash requires greedy temperature=0")
         if len(prompt) + sp.max_tokens > self.config.max_model_len:
             raise ValueError("prompt + max_tokens 超过 max_model_len；请显式调整请求")
         capacity = len(self.scheduler.block_manager.blocks) * self.config.kvcache_block_size
         if len(prompt) + sp.max_tokens > capacity:
             raise RequestCapacityError("单请求超出实际 KV 容量；请减少上下文或输出长度")
+        # Fixed-width speculative verification can temporarily write beyond
+        # the requested completion budget. Reject impossible requests at
+        # admission rather than preempting/re-prefilling them forever.
+        if getattr(self.config, "spec_model", "") and sp.max_tokens > 1:
+            width = self.config.spec_num_tokens + 1
+            last_anchor = min(len(prompt) + sp.max_tokens - 1,
+                              self.config.max_model_len - width)
+            limit = getattr(self.config, "dflash_max_spec_context", 0)
+            if limit and getattr(self.config, "spec_method", "") in ("dflash", "dspark"):
+                last_anchor = min(last_anchor, limit - 1)
+            if last_anchor >= len(prompt) + 1 and last_anchor + width - 1 > capacity:
+                raise RequestCapacityError(
+                    "Insufficient KV capacity for a full speculative round; "
+                    "reduce context/output length or increase KV capacity."
+                )
         if len(self.scheduler.waiting) + len(self.scheduler.running) >= self.config.max_pending_requests:
             raise RequestCapacityError("请求队列已满")
         if audio is not None:

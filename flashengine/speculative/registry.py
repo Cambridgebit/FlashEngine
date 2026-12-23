@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+import time
+from flashengine.parallel.sharding import BLOCK_DRAFT_PLAN, EAGLE_DRAFT_PLAN
 from importlib import import_module
 from typing import Any
 
@@ -14,7 +17,7 @@ def _identity_num_tokens(draft_config: Any, requested: int) -> int:
     return requested
 
 
-def block_draft_attention(config: Any) -> tuple[tuple[bool, int | None], ...]:
+def block_draft_attention(config: Any, *, apply_window_cap: bool = True) -> tuple[tuple[bool, int | None], ...]:
     """逐层解析官方 DFlash 因果/窗口语义；窗口包含当前位置。"""
     count = int(config.num_hidden_layers)
     kinds = getattr(config, "layer_types", None) or ["full_attention"] * count
@@ -27,6 +30,9 @@ def block_draft_attention(config: Any) -> tuple[tuple[bool, int | None], ...]:
         window = getattr(config, "sliding_window", None) if sliding else None
         if sliding and (not isinstance(window, int) or isinstance(window, bool) or window < 1):
             raise ValueError("DFlash sliding_attention 需要正整数 sliding_window")
+        cap = getattr(config, "_flashengine_draft_window_size", 0)
+        if cap and apply_window_cap:
+            window = min(window, cap) if window is not None else cap
         result.append((sliding if override is None else bool(override), window))
     return tuple(result)
 
@@ -167,6 +173,8 @@ class SpecMethodAdapter:
     normalizer: Any
     num_tokens_resolver: Any
     can_sample_from_anchor: bool = False
+    tp_shard_plan: Any = None
+    tp_candidate_plan: Any = None
 
     def build_runtime(self, runner):
         runtime = import_module("flashengine.speculative.runtime")
@@ -194,6 +202,8 @@ class SpecMethodAdapter:
         cls = getattr(module, self.class_name)
         loader = getattr(module, self.loader_name)
         draft_config = config.draft_config
+        profile = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
+        t0 = time.perf_counter()
         if self.block_draft:
             model = cls(
                 draft_config,
@@ -203,7 +213,14 @@ class SpecMethodAdapter:
             )
         else:
             model = cls(draft_config, target_model.model.embed_tokens)
+        t1 = time.perf_counter()
         loader(model, config.spec_model)
+        if profile:
+            print(
+                "[FlashEngine] draft build profile: "
+                f"construct={t1 - t0:.2f}s load={time.perf_counter() - t1:.2f}s",
+                flush=True,
+            )
         return model
 
 
@@ -257,6 +274,7 @@ def registered_spec_methods() -> tuple[str, ...]:
 register_spec_method(
     SpecMethodAdapter(
         name="eagle3",
+        tp_candidate_plan=EAGLE_DRAFT_PLAN,
         architectures=("Eagle", "EAGLE"),
         block_draft=False,
         module="flashengine.models.eagle3",
@@ -269,6 +287,7 @@ register_spec_method(
 register_spec_method(
     SpecMethodAdapter(
         name="dflash",
+        tp_shard_plan=BLOCK_DRAFT_PLAN,
         architectures=("DFlash",),
         block_draft=True,
         module="flashengine.models.dflash",
@@ -281,6 +300,7 @@ register_spec_method(
 register_spec_method(
     SpecMethodAdapter(
         name="dspark",
+        tp_candidate_plan=BLOCK_DRAFT_PLAN,
         architectures=("DSpark",),
         block_draft=True,
         module="flashengine.models.dspark",

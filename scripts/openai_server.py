@@ -1,12 +1,16 @@
 import argparse
+import hmac
 import json
 import math
 import os
 import pathlib
 import signal
+import select
+import socket
 import sys
 import threading
 import time
+from collections import deque
 from email import policy as _email_policy
 from email.parser import BytesParser
 from urllib.parse import urlsplit
@@ -18,6 +22,7 @@ from flashengine.engine.observer import EngineObserver
 from flashengine.lora import LoRARequest
 from flashengine.protocol import (
     PROTOCOLS,
+    ParsedOutput,
     normalize_messages,
     parse_output,
     render_chat,
@@ -30,6 +35,9 @@ from flashengine.version import SERVICE_NAME, VERSION
 engine = None
 _tokenizer = None
 _eos = None
+_eos_ids = frozenset()
+_max_body_bytes = 32 * 1024 * 1024
+_socket_timeout = 60.0
 _model_name = "flashengine"
 _api_key = None
 _default_temperature = 0.0
@@ -39,6 +47,11 @@ _max_model_len = 4096
 # 多 LoRA：{适配器名: 槽位}，由启动参数 --lora-module 填充；基座用 _model_name。
 _lora_modules: list[tuple[str, str]] = []
 _lora_slots: dict[str, int] = {}
+
+def _is_eos_token(token) -> bool:
+    if _eos_ids:
+        return token in _eos_ids
+    return _eos is not None and token == _eos
 
 _default_thinking = None
 _default_reserve = 512
@@ -169,6 +182,8 @@ def _log_raw(st, output, ct, reason):
         "thinking": st.thinking,
         "prompt_tokens": st.prompt_tokens,
         "completion_tokens": ct,
+        "prompt_build_ms": (round(st.prompt_build_ms, 2)
+                            if getattr(st, "prompt_build_ms", None) is not None else None),
         "finish": reason,
         "execution_path": st.execution_path,
         "e": round(st.spec_committed / st.spec_rounds, 3) if st.spec_rounds else None,
@@ -278,6 +293,7 @@ class _Request:
         self.t_started = None              # 首次被引擎调度（开始处理）时刻
         self.t_first = None                # 首个 token 产出时刻（driver 写入）
         self.t_done = None                 # 完成时刻
+        self.prompt_build_ms = None        # 模板渲染 + tokenize 计时（服务器入口到入队前）
         self.cached_prompt_tokens = 0
         self.tokens = deque()        # driver 追加已生成的 token（eos 已剔除）
         self.recent_tokens = deque(maxlen=256)
@@ -285,6 +301,7 @@ class _Request:
         self.n_seen = 0
         self.event = threading.Event()
         self.finished = False
+        self.cancel_requested = False   # async cancel flag: see _cancel_http / _reap_cancelled_locked
         self.finish_reason = None
         self.error = None
         self.spec_rounds = 0
@@ -377,6 +394,8 @@ def _metrics_values():
         values["flashengine_draft_prefix_snapshot_bytes"] = draft_prefix["bytes"]
         if graph_kind and graph is not None:
             values[f"flashengine_{graph_kind}_graph_replays_total"] = graph.get("replay", 0)
+            if graph_kind == "spec":
+                values["flashengine_spec_constrained_graph_replays_total"] = graph.get("constrained_graph_replays", 0)
             values[f"flashengine_{graph_kind}_graph_fallbacks_total"] = graph.get(
                 "eager_rounds", graph.get("fallback", 0))
     return values
@@ -655,9 +674,8 @@ def _roll_auto_context(st):
         new_seq.path_committed = 0
 
     scheduler = engine.scheduler
-    if scheduler.on_preempt is not None:
-        scheduler.on_preempt(old_seq)
-    scheduler.block_manager.deallocate(old_seq)
+    # old_seq 已在 step 的 postprocess/commit 中完成资源回收与状态释放，
+    # 这里只清理调度队列并登记新序列。
     try:
         scheduler.running.remove(old_seq)
     except ValueError:
@@ -692,6 +710,7 @@ def _engine_loop():
     global _engine_failure
     while not _shutdown.is_set():
         with engine_lock:
+            _reap_cancelled_locked()
             if _active and not engine.is_finished():
                 try:
                     step_t0 = time.perf_counter()
@@ -701,7 +720,19 @@ def _engine_loop():
                 except Exception as exc:    # 引擎异常：让所有存活请求报错退出
                     # 记录致命异常：/ready 与 /healthy 据此返回 503，托管脚本不会
                     # 把「HTTP 端口还在、引擎已死」的服务当成就绪。
+                    first_failure = _engine_failure is None
                     _engine_failure = str(exc)
+                    try:
+                        tb = exc.__traceback__
+                        frames = []
+                        while tb is not None:
+                            frames.append((tb.tb_frame.f_code.co_name[:80], tb.tb_lineno))
+                            tb = tb.tb_next
+                        print("[FE_ENGINE_DIAG]", {"t": time.time(), "first": first_failure,
+                              "error_type": type(exc).__name__[:80], "frames": frames[-7:],
+                              "active": len(_active)}, file=sys.stderr, flush=True)
+                    except (OSError, ValueError):
+                        pass
                     with _gen_lock:
                         _metrics_total["request_errors"] += len(_active)
                     for st in list(_active.values()):
@@ -715,11 +746,19 @@ def _engine_loop():
                 step_new_tokens = 0
                 for st in list(_active.values()):
                     seq = st.seq
+                    error = getattr(seq, "output_error", None)
+                    if error is not None:
+                        _abort(seq)
+                        st.error = str(error)
+                        st.finished = True
+                        st.event.set()
+                        done.append(seq.seq_id)
+                        continue
                     n_comp = seq.num_tokens - seq.num_prompt_tokens
                     if n_comp > st.n_seen:
                         new_tokens = [t for t in seq.token_ids[
                             seq.num_prompt_tokens + st.n_seen: seq.num_tokens]
-                            if t != _eos]
+                            if not _is_eos_token(t)]
                         if not st.auto_continue:
                             remaining = st.max_tokens - st.generated_tokens
                             new_tokens = new_tokens[:max(remaining, 0)]
@@ -737,7 +776,8 @@ def _engine_loop():
                                 and st.generated_tokens >= st.max_tokens):
                             _abort(seq)
                             st.t_done = time.perf_counter()
-                            st.finish_reason = "length"
+                            st.finish_reason = ("stop" if _is_eos_token(seq.last_token)
+                                                else "length")
                             st.finished = True
                             st.event.set()
                             done.append(seq.seq_id)
@@ -756,18 +796,13 @@ def _engine_loop():
                             continue
                     if seq.is_finished:
                         if (st.auto_continue and
-                                (not _eos or seq.last_token != _eos) and
+                                (not _is_eos_token(seq.last_token)) and
                                 seq.num_tokens >= _max_model_len):
                             if _roll_auto_context(st):
                                 continue
                         st.t_done = time.perf_counter()
-                        if st.auto_continue:
-                            st.finish_reason = "stop" if _eos and seq.last_token == _eos else "length"
-                        else:
-                            st.finish_reason = (
-                                "length" if seq.num_completion_tokens >= st.max_tokens
-                                else "stop"
-                            )
+                        st.finish_reason = ("stop" if _is_eos_token(seq.last_token)
+                                            else "length")
                         st.finished = True
                         st.event.set()
                         done.append(seq.seq_id)
@@ -776,8 +811,19 @@ def _engine_loop():
                 for seq_id in done:
                     _active.pop(seq_id, None)
                 continue
-            done = [seq_id for seq_id, st in _active.items() if st.seq.is_finished]
-            for seq_id in done:
+            for seq_id, st in list(_active.items()):
+                if not st.seq.is_finished:
+                    continue
+                error = getattr(st.seq, "output_error", None)
+                if error is not None:
+                    st.error = str(error)
+                else:
+                    if st.t_done is None:
+                        st.t_done = time.perf_counter()
+                        st.finish_reason = ("stop" if _is_eos_token(st.seq.last_token)
+                                            else "length")
+                st.finished = True
+                st.event.set()
                 _active.pop(seq_id, None)
         _wakeup.wait(timeout=0.05)   # 仅空转时等待唤醒
         _wakeup.clear()
@@ -860,105 +906,120 @@ def _final_generated_text(st, tokens, constrained):
         return _constraint_output(tokens, final=True)
     if getattr(st, "protocol_aware", False):
         return _decode_protocol_aware(tokens)
-    return _tokenizer.decode(tokens, skip_special_tokens=True)
+    return _tokenizer.decode(tokens, skip_special_tokens=True,
+                             clean_up_tokenization_spaces=False)
+
+
+def _client_closed(connection):
+    try:
+        readable, _, _ = select.select([connection], [], [], 0)
+        return bool(readable and connection.recv(1, socket.MSG_PEEK) == b"")
+    except (ConnectionResetError, BrokenPipeError, OSError):
+        return True
+
+
+def _cancel_http(st):
+    # 非阻塞取消：HTTP 线程命中 stop / 客户端断开时，驱动线程通常正持 engine_lock
+    # 在 engine.step() 里跑整轮 NPU 前向。旧实现直接抢锁会被饿到序列自然 EOS，
+    # stop 之后的续写全部白算（业务日志实测占总 decode 33.6%）。这里只置标志并唤醒
+    # 驱动线程，由 _reap_cancelled_locked 在下一轮调度前统一 cancel。
+    st.cancel_requested = True
+    st.finished = True
+    st.event.set()
+    _wakeup.set()
+
+
+def _reap_cancelled_locked():
+    """回收 _cancel_http 标记的请求；调用者必须已持有 engine_lock。"""
+    for seq_id in [sid for sid, st in _active.items() if st.cancel_requested]:
+        st = _active.pop(seq_id, None)
+        if st is None:
+            continue
+        if engine is not None:
+            engine.cancel_request(st.seq)
+        if st.t_done is None:
+            st.t_done = time.perf_counter()
+        st.event.set()
 
 
 def _run_llm(st, stop, emit):
+    from flashengine.streaming import IncrementalText, StopStream
     constrained = bool(getattr(engine.config, "enable_constraints", False))
+    def wait():
+        if not st.finished and getattr(st, "connection", None) is not None and _client_closed(st.connection):
+            _cancel_http(st)
+            raise BrokenPipeError("client disconnected")
+        if st.event.wait(timeout=0.05):
+            st.event.clear()
     if emit is None and not stop:
         while not st.finished:
-            if st.event.wait(timeout=0.05):
-                st.event.clear()
+            wait()
         gen = _drain(st.tokens)
         if st.error:
             raise RuntimeError(st.error)
-        text = _final_generated_text(st, gen, constrained)
-        return text, st.finish_reason or "stop", len(gen)
+        return _final_generated_text(st, gen, constrained), st.finish_reason or "stop", len(gen)
 
-    if emit is None:    # non-streaming with stop strings still needs incremental checks
-        emit = lambda _delta: None
+    emit = emit or (lambda _: None)
+    protocol = bool(getattr(st, "protocol_aware", False)) and not constrained
+    # DecodeStream handles token boundaries, including split UTF-8, without
+    # re-decoding the entire generated history at every speculative commit.
+    decoder = IncrementalText(_tokenizer, strip=_strip_special_texts if protocol else (),
+                              skip_special=not protocol)
+    stopper = StopStream(stop)
     gen = []
-    pending = []        # 尚不能安全解码的 token 尾部（UTF-8 多字节边界残留）
-    prev_text = ""
-    reason = "stop"
-    dead = False
+    sent = []
+    checked_tail = ""
+    words = tuple(getattr(engine.config, "banned_words", ())) if constrained else ()
+    ignore_spaces = bool(constrained and getattr(engine.config, "constraint_ignore_spaces", False))
+    spaces = {ord(c): None for c in " \t\n\r"}
+    if ignore_spaces:
+        words = tuple(w.translate(spaces) for w in words)
+    max_word = max(map(len, words), default=0)
 
-    def send(delta_text):
-        nonlocal dead
-        if delta_text and not dead:
-            try:
-                emit(delta_text)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                dead = True
+    def send(text):
+        if not text:
+            return
+        try:
+            emit(text)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            _cancel_http(st)
+            raise
+        sent.append(text)
 
-    while True:
-        if st.finished:
-            gen.extend(_drain(st.tokens))
-            if st.error:
-                raise RuntimeError(st.error)
-            text = _final_generated_text(st, gen, constrained)
-            final, _ = _apply_stop(text, stop)
-            if (constrained or getattr(st, "incremental_protocol", False)) and not final.startswith(prev_text):
-                raise RuntimeError("输出改写了已发送的文本前缀")
-            reason = st.finish_reason or "stop"
-            send(final[len(prev_text):])
-            prev_text = final
-            break
-        if st.event.wait(timeout=0.05):
-            st.event.clear()
+    def checked(text):
+        nonlocal checked_tail
+        if not constrained:
+            return text
+        value = text.translate(spaces) if ignore_spaces else text
+        probe = checked_tail + value
+        if any(w and w in probe for w in words):
+            _cancel_http(st)
+            raise RuntimeError("Banned word in constrained output")
+        checked_tail = probe[-max_word:] if max_word else ""
+        return text
+
+    while not st.finished:
+        wait()
         new = _drain(st.tokens)
         if not new:
-            continue    # 无新 token：跳过解码（上一轮文本已推送）
+            continue
         gen.extend(new)
-        if constrained:
-            full = _constraint_output(gen)
-            final, hit = _apply_stop(full, stop)
-            if not final.startswith(prev_text):
-                raise RuntimeError("约束输出改写了已发送的文本前缀")
-            if hit:
-                _abort(st.seq)
-                st.finished = True
-                reason = "stop"
-            send(final[len(prev_text):])
-            prev_text = final
-            if hit:
-                break
-            continue
-        if getattr(st, "incremental_protocol", False):
-            full = _decode_protocol_aware(gen).rstrip("\ufffd")
-            if not full.startswith(prev_text):
-                raise RuntimeError("协议输出改写了已发送的文本前缀")
-            send(full[len(prev_text):])
-            prev_text = full
-            continue
-        pending.extend(new)
-        piece = ""
-        keep = len(pending)
-        while keep > 0:
-            text = _tokenizer.decode(pending[:keep], skip_special_tokens=True)
-            if text.endswith("\ufffd"):
-                keep -= 1    # 末尾 token 疑似跨字节字符的前半，回退
-                continue
-            piece = text
-            break
-        if not piece:
-            continue    # 全部残留：本轮无可安全推送的文本
-        del pending[:keep]
-        full = prev_text + piece
-        final, hit = _apply_stop(full, stop)
+        delta, hit = stopper.feed(checked(decoder.feed(new)))
+        send(delta)
         if hit:
-            _abort(st.seq)
-            st.finished = True
-            reason = "stop"
-            send(final[len(prev_text):])
-            prev_text = final
-            break
-        send(final[len(prev_text):])
-        prev_text = final
-
+            _cancel_http(st)
+            return "".join(sent), "stop", len(gen)
+    gen.extend(_drain(st.tokens))
     if st.error:
         raise RuntimeError(st.error)
-    return prev_text, reason, len(gen)
+    final = _final_generated_text(st, gen, constrained)
+    final, hit = _apply_stop(final, stop)
+    prefix = "".join(sent)
+    if not final.startswith(prefix):
+        raise RuntimeError("Incremental decoder changed already emitted text")
+    send(final[len(prefix):])
+    return final, "stop" if hit else st.finish_reason or "stop", len(gen)
+
 
 
 # ---------------------------------------------------------------------------
@@ -1101,7 +1162,9 @@ def _request_tool_fields(body, mode):
 
 def _chat_template_kwargs(body):
     """``chat_template_kwargs`` 必须原样透传给模板；这里只做类型校验。"""
-    kwargs = body.get("chat_template_kwargs") or {}
+    kwargs = body.get("chat_template_kwargs")
+    if kwargs is None:
+        return {}
     if not isinstance(kwargs, dict):
         raise ValueError("'chat_template_kwargs' 必须是对象")
     return dict(kwargs)
@@ -1138,7 +1201,10 @@ def _resolve_enable_thinking(body, template_kwargs, constrained):
         if not isinstance(explicit, bool):
             raise ValueError("chat_template_kwargs.enable_thinking 必须是布尔值")
     elif body.get("enable_thinking") is not None:
-        explicit = bool(body["enable_thinking"])
+        value = body["enable_thinking"]
+        if not isinstance(value, bool):
+            raise ValueError("'enable_thinking' 必须是布尔值")
+        explicit = value
     if constrained:
         if explicit is True:
             raise ValueError(
@@ -1194,7 +1260,7 @@ def _truncate_last(messages, enable_thinking, prompt_cap, tools=None,
 
 
 def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
-                         template_kwargs=None):
+                         template_kwargs=None, full_ids=None):
     """把 chat 请求裁进 ``prompt_cap``：保 system + 首条提问 + 最近若干条消息。
 
     多轮 agent 会话超窗口时，两种朴素做法都会出事：只留尾部最新消息，模型看不到
@@ -1213,7 +1279,7 @@ def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
                              template_kwargs=template_kwargs,
                              enable_thinking=enable_thinking)
 
-    ids = render(convo)
+    ids = render(convo) if full_ids is None else full_ids
     if len(ids) <= prompt_cap:
         return ids, 0
 
@@ -1222,6 +1288,7 @@ def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
         return msg.get("role") == "user" and not text.startswith("<tool_response>")
 
     head = next((m for m in convo if is_query(m)), None)
+    newest = convo[-1] if convo else None
     tail = []
     for msg in reversed(convo):
         if msg is head:
@@ -1231,6 +1298,10 @@ def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
             break
         tail.insert(0, msg)
     keep = ([head] if head is not None else []) + tail
+    if not tail and newest is not None and newest is not head:
+        # 最新一条消息单独就装不下：保留它并交给 _truncate_last 截正文，
+        # 不能只留 head 而静默丢掉最新提问/工具结果。
+        keep = ([head] if head is not None else []) + [newest]
     if not keep:
         keep = convo[-1:]
     ids = render(keep)
@@ -1248,8 +1319,12 @@ def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
                 f"客户端自带的系统提示（pi 约 3.4 万 token）加上工具说明后装不进当前窗口，"
                 f"请增大 --max-model-len，或换用更短的客户端系统提示")
         # 尾部最新消息本身过长：压它的正文尾部，system 必须保留。
-        keep, ids = _truncate_last(system + keep, enable_thinking, prompt_cap,
-                                   tools=tools, template_kwargs=template_kwargs)
+        _, ids = _truncate_last(system + keep, enable_thinking, prompt_cap,
+                                tools=tools, template_kwargs=template_kwargs)
+        if (len(ids) > prompt_cap and head is not None and newest is not None
+                and newest is not head and keep != [newest]):
+            _, ids = _truncate_last(system + [newest], enable_thinking, prompt_cap,
+                                    tools=tools, template_kwargs=template_kwargs)
     if len(ids) > prompt_cap:
         raise ValueError(
             f"上下文窗口不足：system + 最新提问裁剪后仍需 {len(ids)} token，可用 "
@@ -1345,8 +1420,10 @@ def _chunk(req_id, model, mode, delta_text="", finish_reason=None, role=False,
 
 
 def _parse_result(text, tools=None, response_format=None):
-    """工具/结构化请求才解析协议；普通请求返回 None（完全保持原行为与开销）。"""
-    if tools is None and response_format is None:
+    """工具请求才解析协议；普通请求返回 None，response_format 保留原始 JSON 文本。"""
+    if response_format is not None:
+        return ParsedOutput(content=text)
+    if tools is None:
         return None
     return parse_output(text, _resolved_protocol, tools=tools)
 
@@ -1470,7 +1547,10 @@ def _parse_multipart_form(content_type, raw):
             files[name] = payload
         else:
             charset = part.get_content_charset() or "utf-8"
-            fields[name] = payload.decode(charset, "replace").strip()
+            try:
+                fields[name] = payload.decode(charset, "replace").strip()
+            except LookupError:
+                fields[name] = payload.decode("utf-8", "replace").strip()
     return fields, files
 
 
@@ -1492,6 +1572,12 @@ class Handler(BaseHTTPRequestHandler):
         self._n0 = 0
         self._status = 200
         self._rid = None
+        self._headers_sent = False
+        self._sse_started = False
+        try:
+            self.connection.settimeout(_socket_timeout)
+        except OSError:
+            pass
 
     def log_message(self, fmt, *args):
         pass    # 默认访问日志由 [HTTP] 行取代
@@ -1499,6 +1585,10 @@ class Handler(BaseHTTPRequestHandler):
     def send_response(self, code, message=None):
         self._status = code
         super().send_response(code, message)
+
+    def end_headers(self):
+        super().end_headers()
+        self._headers_sent = True
 
     def _http_begin(self):
         self._t0 = time.perf_counter()
@@ -1554,20 +1644,58 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _error(self, message, code=500):
+        kind = ("rate_limit_error" if code == 429 else
+                "server_error" if code >= 500 else "invalid_request_error")
         self._json(
-            {"error": {"message": message, "type": "invalid_request_error"}}, code)
+            {"error": {"message": message, "type": kind}}, code)
+
+    def _reply_error(self, message, code=500):
+        """头已发出后绝不重发 HTTP 状态行；SSE 已开始时只写错误事件。"""
+        if self._sse_started:
+            try:
+                self._write_sse({"error": {
+                    "message": message,
+                    "type": "server_error" if code >= 500 else "invalid_request_error",
+                }})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (OSError, ValueError):
+                pass
+            return
+        if not self._headers_sent:
+            self._error(message, code)
 
     def _read_body(self):
-        n = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(n) if n else b"{}"
-        self._raw_request_body = raw.decode("utf-8")
-        return json.loads(self._raw_request_body)
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            raise ValueError("Content-Length is required")
+        try:
+            n = int(raw_len)
+        except (TypeError, ValueError):
+            raise ValueError("invalid Content-Length") from None
+        if n < 0:
+            raise ValueError("invalid Content-Length")
+        if n > _max_body_bytes:
+            raise OverflowError(
+                f"request body too large: {n} bytes > {_max_body_bytes}")
+        raw = self.rfile.read(n) if n else b""
+        if len(raw) != n:
+            raise ValueError("incomplete request body")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("request body must be valid UTF-8") from None
+        self._raw_request_body = text
+        return json.loads(text)
 
     def _check_auth(self):
         if not _api_key:
             return True
         auth = self.headers.get("Authorization", "")
-        return auth == f"Bearer {_api_key}"
+        return hmac.compare_digest(
+            auth.encode("utf-8", "surrogateescape"),
+            f"Bearer {_api_key}".encode("utf-8"),
+        )
 
 
     def do_GET(self):
@@ -1576,7 +1704,7 @@ class Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             # 健康/就绪探针不鉴权：托管脚本与编排系统要先能问「能不能接流量」，
             # 而且它们不返回任何请求数据。其余 /v1/* 仍按 --api-key 校验。
-            if path in ("/healthy", "/healthz"):
+            if path in ("/healthy", "/healthz", "/health", "/v1/health"):
                 ready = _is_ready()
                 self._bytes(b"OK" if ready else b"NOT_READY", "text/plain",
                             200 if ready else 503)
@@ -1587,7 +1715,8 @@ class Handler(BaseHTTPRequestHandler):
                             "service": SERVICE_NAME, "version": VERSION},
                            200 if ready else 503)
                 return
-            if path.startswith("/v1/") and not self._check_auth():
+            if ((path.startswith("/v1/") or path in ("/stats", "/models"))
+                    and not self._check_auth()):
                 self._error("invalid api key", 401)
                 return
             if path == "/v1/runtime":
@@ -1627,9 +1756,6 @@ class Handler(BaseHTTPRequestHandler):
                     })
                 self._json({"object": "list", "data": data})
                 return
-            if path in ("/health", "/v1/health"):
-                self._bytes(b"OK", "text/plain")
-                return
             if path in ("/metrics", "/v1/metrics"):
                 self._bytes(_prometheus_metrics(),
                             "text/plain; version=0.0.4; charset=utf-8")
@@ -1649,19 +1775,29 @@ class Handler(BaseHTTPRequestHandler):
             if not self._check_auth():
                 self._error("invalid api key", 401)
                 return
+            if not _is_ready():
+                self._error("engine is not ready", 503)
+                return
             if path == "/v1/audio/transcriptions":
                 # 音频端点吃 multipart/form-data，不能走 _read_body 的 JSON 解析。
                 self._transcribe()
                 return
             try:
                 body = self._read_body()
-            except Exception:
-                self._error("invalid json body", 400)
+            except OverflowError as exc:
+                self._error(str(exc), 413)
+                return
+            except ValueError as exc:
+                self._error(f"invalid json body: {exc}", 400)
                 return
             self._raw_request_id = f"raw-{time.time_ns()}-{threading.get_ident()}"
             _log_raw_input(self._raw_request_id, path, self._raw_request_body)
             mode = "chat" if path == "/v1/chat/completions" else "completion"
-            self._generate(body, mode)
+            try:
+                self._generate(body, mode)
+            except Exception as exc:
+                _log("ERROR", f"unhandled request error: {exc}")
+                self._reply_error(f"request failed: {exc}", 500)
         finally:
             self._http_end()
 
@@ -1671,7 +1807,7 @@ class Handler(BaseHTTPRequestHandler):
     def _transcribe_error(self, message, code=400):
         with _gen_lock:
             _metrics_total["transcription_errors"] += 1
-        self._error(message, code)
+        self._reply_error(message, code)
 
     def _read_multipart(self):
         """读取 multipart 请求体并解析；超限/格式错误抛 ValueError。"""
@@ -1722,7 +1858,7 @@ class Handler(BaseHTTPRequestHandler):
         language = fields.get("language") or None
         requested_model = fields.get("model") or ""
 
-        from scripts.asr_benchmark import audio_kwargs, decode_audio_bytes
+        from flashengine.asr_processor import audio_kwargs, decode_audio_bytes
 
         try:
             waveform = decode_audio_bytes(audio_bytes)
@@ -1755,6 +1891,7 @@ class Handler(BaseHTTPRequestHandler):
             with engine_lock:
                 seq = engine.add_request(prompt_ids, sampling, audio=audio)
                 st = _Request(seq, max_tokens, rid, t_http=self._t0)
+                st.connection = self.connection
                 st.endpoint = self.path
                 st.stream = False
                 st.client = self.client_address[0]
@@ -1773,7 +1910,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             text, reason, ct = _run_llm(st, [], None)
             _log_done(st, ct, reason, text)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            _cancel_http(st)
+            return
         except Exception as exc:
+            _cancel_http(st)
             _log("ERROR", f"{rid} transcription failed: {exc}")
             self._transcribe_error(f"transcription failed: {exc}", 500)
             return
@@ -1797,12 +1938,25 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             model = body.get("model", _model_name)
-            stream = bool(body.get("stream", False))
-            n = int(body.get("n", 1))
+            if model is not None and not isinstance(model, str):
+                raise ValueError("'model' must be a string")
+            raw_stream = body.get("stream", False)
+            if not isinstance(raw_stream, bool):
+                raise ValueError("'stream' must be a boolean")
+            stream = raw_stream
+            raw_n = body.get("n", 1)
+            if isinstance(raw_n, bool) or not isinstance(raw_n, int):
+                raise ValueError("'n' must be an integer")
+            n = raw_n
             raw_max_tokens = body.get(
                 "max_tokens", body.get("max_completion_tokens"))
             auto_continue = raw_max_tokens is None
-            requested_max_tokens = None if auto_continue else int(raw_max_tokens)
+            if auto_continue:
+                requested_max_tokens = None
+            else:
+                if isinstance(raw_max_tokens, bool) or not isinstance(raw_max_tokens, int):
+                    raise ValueError("'max_tokens' must be a positive integer")
+                requested_max_tokens = raw_max_tokens
         except (TypeError, ValueError) as exc:
             self._error(f"invalid request parameters: {exc}", 400)
             return
@@ -1823,39 +1977,57 @@ class Handler(BaseHTTPRequestHandler):
                         "omit it for automatic EOS continuation", 400)
             return
         try:
-            temperature = body.get("temperature")
-            if temperature is None:
-                temperature = _default_temperature
+            raw_temperature = body.get("temperature")
+            temperature = (_default_temperature if raw_temperature is None
+                           else raw_temperature)
+            if isinstance(temperature, bool):
+                raise ValueError("temperature 不允许布尔值")
             temperature = float(temperature)
             if not math.isfinite(temperature):
                 raise ValueError("temperature 不允许 NaN 或无穷大")
             temperature = max(temperature, 0.0)    # 0 = greedy
-            top_p = body.get("top_p")
-            if top_p is None:
-                top_p = _default_top_p
+            raw_top_p = body.get("top_p")
+            top_p = _default_top_p if raw_top_p is None else raw_top_p
+            if isinstance(top_p, bool):
+                raise ValueError("top_p 不允许布尔值")
             top_p = float(top_p)
             if not math.isfinite(top_p):
                 raise ValueError("top_p 不允许 NaN 或无穷大")
             top_p = min(max(top_p, 1e-6), 1.0)
-            top_k = body.get("top_k")
-            top_k = max(int(top_k), 0) if top_k is not None else _default_top_k
+            raw_top_k = body.get("top_k")
+            if raw_top_k is None:
+                top_k = _default_top_k
+            else:
+                if isinstance(raw_top_k, bool) or not isinstance(raw_top_k, int):
+                    raise ValueError("top_k 必须是非负整数")
+                top_k = max(raw_top_k, 0)
             # 速度口径：ignore_eos=true 时忽略 EOS、一直生成到 max_tokens，
             # 让不同模型/适配器的输出长度一致，TPS 不被「谁话多」污染。
-            ignore_eos = bool(body.get("ignore_eos", False))
+            raw_ignore_eos = body.get("ignore_eos", False)
+            if not isinstance(raw_ignore_eos, bool):
+                raise ValueError("ignore_eos 必须是布尔值")
+            ignore_eos = raw_ignore_eos
         except (TypeError, ValueError) as exc:
             self._error(f"invalid sampling parameters: {exc}", 400)
             return
         stop = body.get("stop")
-        if isinstance(stop, str):
-            stop = [stop]
-        elif not isinstance(stop, list):
+        if stop is None:
             stop = []
-        stop = [s for s in stop if isinstance(s, str) and s]
+        elif isinstance(stop, str):
+            stop = [stop]
+        elif isinstance(stop, list) and all(isinstance(s, str) for s in stop):
+            stop = [s for s in stop if s]
+        else:
+            self._error("'stop' must be a string or an array of strings", 400)
+            return
         stream_options = body.get("stream_options") or {}
         if not isinstance(stream_options, dict):
             self._error("'stream_options' must be an object", 400)
             return
-        include_usage = bool(stream_options.get("include_usage", False))
+        include_usage = stream_options.get("include_usage", False)
+        if not isinstance(include_usage, bool):
+            self._error("'stream_options.include_usage' must be a boolean", 400)
+            return
 
         # ---- 工具调用 / 结构化输出字段（非法组合一律 400 + 中文可读信息）----
         try:
@@ -1877,6 +2049,7 @@ class Handler(BaseHTTPRequestHandler):
         reserve = min(max(reserve, 1), _max_model_len - 1)
         prompt_cap = _max_model_len - reserve
         dropped = 0
+        prompt_t0 = time.perf_counter()
         try:
             if mode == "chat":
                 if not body.get("messages"):
@@ -1891,9 +2064,13 @@ class Handler(BaseHTTPRequestHandler):
                 if len(full_ids) > prompt_cap and len(full_ids) <= _max_model_len - _floor:
                     reserve = _max_model_len - len(full_ids)
                     prompt_cap = _max_model_len - reserve
-                prompt_ids, dropped = _chat_prompt_ids_fit(
-                    body["messages"], enable_thinking, prompt_cap,
-                    tools=template_tools, template_kwargs=template_kwargs)
+                if len(full_ids) <= prompt_cap:
+                    prompt_ids, dropped = full_ids, 0
+                else:
+                    prompt_ids, dropped = _chat_prompt_ids_fit(
+                        body["messages"], enable_thinking, prompt_cap,
+                        tools=template_tools, template_kwargs=template_kwargs,
+                        full_ids=full_ids)
                 if dropped:
                     _log("WARN", f"context eviction: dropped {dropped} oldest message(s) "
                                  f"(prompt<={prompt_cap}tok reserve={reserve} "
@@ -1919,6 +2096,7 @@ class Handler(BaseHTTPRequestHandler):
         if not prompt_ids:
             self._error("prompt must contain at least one token", 400)
             return
+        prompt_build_ms = (time.perf_counter() - prompt_t0) * 1000.0
 
         remaining = _max_model_len - len(prompt_ids)
         max_tokens = (min(requested_max_tokens, remaining)
@@ -1969,6 +2147,8 @@ class Handler(BaseHTTPRequestHandler):
             if seq is not None:
                 st = _Request(seq, None if auto_continue else max_tokens, rid,
                               t_http=self._t0, auto_continue=auto_continue)
+                st.prompt_build_ms = prompt_build_ms
+                st.connection = self.connection
                 st.endpoint = self.path
                 st.raw_request_id = self._raw_request_id
                 st.stream = stream
@@ -2041,6 +2221,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Accel-Buffering", "no")
             self._cors()
             self.end_headers()
+            self._sse_started = True
 
             if incremental_tools:
                 from flashengine.streaming import HermesTextStream
@@ -2103,14 +2284,12 @@ class Handler(BaseHTTPRequestHandler):
 
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
-        except BrokenPipeError:
-            pass    # 客户端断开：请求已在 _run_llm 内跑完/中止
+        except (BrokenPipeError, ConnectionResetError):
+            _cancel_http(st)  # 客户端断开：请求已在 _run_llm 内跑完/中止
         except Exception as exc:
+            _cancel_http(st)
             _log("ERROR", f"{rid} generation failed: {exc}")
-            try:
-                self._error(f"generation failed: {exc}", 500)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+            self._reply_error(f"generation failed: {exc}", 500)
 
 
 class _ServerObserver(EngineObserver):
@@ -2158,26 +2337,14 @@ def _build_parser():
     （``RuntimeSettings.server_arguments`` 生成的参数必须始终被这个 parser 接受）。
     """
     parser = argparse.ArgumentParser(description="FlashEngine OpenAI-compatible server (TP=1)")
-    parser.add_argument("model")
+    parser.add_argument("model", nargs="?")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--api-key", default=None)
     parser.add_argument("--api-key-env", default="FLASHENGINE_API_KEY",
                         help="从该环境变量读取 API key（优先于 --api-key 之外的空值），"
                              "避免密钥出现在命令行与进程表里")
-    parser.add_argument("--eager", action="store_true")
-    parser.add_argument("--dtype", choices=("float16", "bfloat16"), help="固定实际模型及 Graph planner 类型")
-    parser.add_argument("--backend", default="auto", choices=["auto", "cuda", "corex", "ascend310p"])
-    parser.add_argument("--max-model-len", type=int, default=4096)
-    parser.add_argument("--max-num-seqs", type=int, default=None)
-    parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
-    parser.add_argument("--disable-chunked-prefill", action="store_true")
-    parser.add_argument("--max-num-partial-prefills", type=int, default=1)
-    parser.add_argument("--block-size", type=int, default=None)
     parser.add_argument("--kv-blocks", type=int, default=None, help="固定可分配 KV 页数，默认按显存预算计算")
-    parser.add_argument("--no-prefix-cache", action="store_true", help="关闭前缀 KV 与状态复用")
-    parser.add_argument("--prefix-cache", action="store_true", default=None,
-                        help="显式开启前缀复用（默认开启；与 --no-prefix-cache 互斥）")
     parser.add_argument("--decode-linear-backend", choices=("selective", "functional"),
                         default=None,
                         help="单 token FP16 Linear 的候选与对照开关（仅 ascend310p 生效；"
@@ -2185,36 +2352,16 @@ def _build_parser():
     parser.add_argument("--greedy-backend", choices=("npu", "cpu"), default=None,
                         help="greedy 归约位置（仅 ascend310p 生效；不指定则沿用 "
                              "LITEQ_GREEDY_BACKEND 或后端默认 npu）")
-    from scripts.framework import parse_banned_words
-    parser.add_argument("--enable-constraints", action=argparse.BooleanOptionalAction,
-                        default=False, help="启用禁词约束；默认关闭")
-    parser.add_argument("--banned-words", type=parse_banned_words, default=None, metavar="JSON",
-                        help='禁词 JSON 数组，例如 ["航空", "秘密"]')
-    parser.add_argument("--constraint-ignore-spaces", action=argparse.BooleanOptionalAction,
-                        default=False,
-                        help="禁词匹配忽略空白，可堵住“航 空”式绕过；代价是输出质量下降")
     parser.add_argument("--fp16-only", action="store_true",
                         help="FP16 专用守卫：拒绝量化检查点并把计算参数固定为 FP16")
-    parser.add_argument("--recurrent-prefix-cache-mb", type=int, default=256,
-                        help="recurrent 前缀状态的缓存上限，默认 256 MiB；0 关闭")
     parser.add_argument("--recurrent-snapshot-stride", type=int, default=1,
                         help="每 stride 个 KV 块存一份 GDN 状态快照（默认 1=每个块边界）；"
                              "小页(16)建议 8，否则 256 MiB 只装 5 份、前缀复用基本失效")
-    parser.add_argument("--spec-model", default="")
-    parser.add_argument("--spec-num-tokens", type=int, default=3)
     parser.add_argument(
         "--dflash-max-spec-context", type=int, default=0,
         help="块草稿（DFlash/DSpark）的启用上限：序列长度到此值后只跑主模型单 token 解码；"
              "0 = 不启用（默认）")
     # 多 LoRA：可重复传入；请求体的 model 字段填适配器名即可路由到对应适配器。
-    parser.add_argument("--lora-module", action="append", default=[], metavar="NAME=PATH",
-                        help="注册一个 LoRA 适配器（可重复）；请求 model 字段用 NAME 选择")
-    parser.add_argument("--max-loras", type=int, default=8)
-    parser.add_argument("--max-lora-rank", type=int, default=16)
-    parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--top-p", type=float, default=1.0, help="默认 top-p，请求体可覆盖")
-    parser.add_argument("--top-k", type=int, default=0, help="默认 top-k，请求体可覆盖；0 关闭")
-    parser.add_argument("--no-think", action="store_true")
     parser.add_argument("--reserve-output", type=int, default=512)
     parser.add_argument("--tool-protocol", default="auto", choices=("auto",) + PROTOCOLS,
                         help="模型原生工具调用协议；auto = 按 chat template 探测（默认）")
@@ -2226,7 +2373,6 @@ def _build_parser():
                         help="音频转写默认输出上限，默认 256（Qwen3-ASR 官方推荐；长音频可调大）")
     parser.add_argument("--asr-max-upload-mb", type=int, default=32,
                         help="POST /v1/audio/transcriptions 的请求体上限（MB），默认 32")
-    parser.add_argument("--gpu-mem-util", type=float, default=0.9)
     parser.add_argument("--stats-interval", type=float, default=10.0)
     parser.add_argument("--no-ui", action="store_true")
     parser.add_argument(
@@ -2237,13 +2383,13 @@ def _build_parser():
         "--webui", default=None, metavar="HTML",
         help="Web 控制台 HTML 文件路径（默认 scripts/webui.html；"
              "内置可选 scripts/webui-aero.html）")
-    from scripts.memory_options import add_memory_arguments
-    add_memory_arguments(parser)
+    from scripts import add_engine_arguments
+    add_engine_arguments(parser, server=True)
     return parser
 
 
 def main(argv=None):
-    global engine, _tokenizer, _eos, _model_name, _api_key
+    global engine, _tokenizer, _eos, _eos_ids, _model_name, _api_key
     global SamplingParams, Sequence
     global _default_temperature, _default_top_p, _default_top_k
     global _max_model_len, _default_thinking, _default_reserve
@@ -2252,13 +2398,12 @@ def main(argv=None):
     global _tool_protocol, _resolved_protocol, _enable_path_constraints, _max_tools
 
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    from scripts import parse_args
+    args = parse_args(parser, argv)
 
-    if args.prefix_cache and args.no_prefix_cache:
-        parser.error("--prefix-cache 与 --no-prefix-cache 不能同时使用")
     if args.max_tools < 1:
         parser.error("--max-tools 必须为正整数")
-    enable_prefix_cache = True if args.prefix_cache else not args.no_prefix_cache
+    enable_prefix_cache = not args.no_prefix_cache
     # 310P 算子选择开关必须在后端导入/初始化之前进环境变量。只有显式传参才写：
     # 未传时保留用户导出的 LITEQ_* （后端据此决定，默认 functional/npu）。
     if args.decode_linear_backend is not None:
@@ -2291,56 +2436,24 @@ def main(argv=None):
     _ui_html_path = args.webui or None
     _open_raw_log(args.raw_log)
 
-    kwargs = dict(
-        model=args.model,
-        enforce_eager=args.eager,
-        dtype=args.dtype,
-        tensor_parallel_size=1,       # server 只支持 TP=1（引擎同进程驱动）
-        max_model_len=args.max_model_len,
-        max_num_batched_tokens=args.max_num_batched_tokens,
-        enable_chunked_prefill=not args.disable_chunked_prefill,
-        max_num_partial_prefills=args.max_num_partial_prefills,
-        backend=args.backend,
-        spec_model=args.spec_model,
-        spec_num_tokens=args.spec_num_tokens,
-        dflash_max_spec_context=args.dflash_max_spec_context,
-        gpu_memory_utilization=args.gpu_mem_util,
-        enable_prefix_cache=enable_prefix_cache,
-        enable_constraints=args.enable_constraints,
-        constraint_ignore_spaces=args.constraint_ignore_spaces,
-        # 结构化约束（工具调用 / JSON Schema）默认开启；掩码在主机侧落，图内采样会关掉。
-        enable_path_constraints=_enable_path_constraints,
-        recurrent_prefix_cache_bytes=args.recurrent_prefix_cache_mb * 1024 * 1024,
-        recurrent_snapshot_stride=args.recurrent_snapshot_stride,
-        fp16_only=args.fp16_only,
-    )
-    if args.banned_words is not None:
-        kwargs["banned_words"] = args.banned_words
-    if args.max_num_seqs is not None:
-        kwargs["max_num_seqs"] = args.max_num_seqs
-    else:
-        kwargs["max_num_seqs"] = 8
-    if args.block_size is not None:
-        kwargs["kvcache_block_size"] = args.block_size
+    from scripts import engine_kwargs
+    kwargs, lora_modules = engine_kwargs(args)
+    kwargs.update(model=args.model, enable_prefix_cache=enable_prefix_cache,
+                  dflash_max_spec_context=args.dflash_max_spec_context,
+                  enable_path_constraints=_enable_path_constraints,
+                  recurrent_snapshot_stride=args.recurrent_snapshot_stride,
+                  fp16_only=args.fp16_only)
     if args.kv_blocks is not None:
         kwargs["num_kvcache_blocks"] = args.kv_blocks
-
-    from scripts.memory_options import memory_kwargs
-
-    kwargs.update(memory_kwargs(args))
-    lora_modules = []
-    for item in args.lora_module or []:
-        name, sep, path = item.partition("=")
-        if not sep or not name or not path:
-            raise SystemExit(f"--lora-module 需要 NAME=PATH，收到 {item!r}")
-        lora_modules.append((name, path))
-    if lora_modules:
-        kwargs.update(enable_lora=True, max_loras=args.max_loras,
-                      max_lora_rank=args.max_lora_rank,
-                      lora_modules=tuple(lora_modules))
     engine = LLM(**kwargs)
+    if os.environ.get("FE_DIAG_REQUIRE_PREFIX_CACHE") == "1":
+        assert engine.config.enable_prefix_cache and engine.scheduler.block_manager.enable_prefix_cache, "prefix cache not active"
+        print("[FE_ENGINE_DIAG] prefix_cache_active=True", flush=True)
     _tokenizer = engine.tokenizer
     _eos = engine.scheduler.eos
+    eos_ids = getattr(engine.config, "eos_ids", None) or (
+        [_eos] if _eos is not None else [])
+    _eos_ids = frozenset(eos_ids)
     _max_model_len = engine.config.max_model_len
     _model_name = args.model.rstrip("/").rsplit("/", 1)[-1]
     global _lora_modules, _lora_slots
@@ -2358,6 +2471,12 @@ def main(argv=None):
         _log("WARN", f"工具协议解析失败（{exc}），回退 hermes")
         _resolved_protocol = "hermes"
     _configure_special_stripping(_tokenizer, _resolved_protocol)
+    # 预热 chat template 编译，避免首个请求承担模板首次渲染的约百毫秒开销。
+    try:
+        _template_ids([{"role": "user", "content": "warmup"}],
+                      enable_thinking=False)
+    except Exception:
+        pass
     # 只有音频目标模型才初始化 AsrProcessor；其它模型保持端点存在但返回 400，
     # 这样客户端探测 /v1/audio/transcriptions 时拿到明确错误而不是 404。
     if getattr(engine.config.target_adapter, "audio_input", False):
@@ -2377,7 +2496,8 @@ def main(argv=None):
         stats_thread.start()
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
-    httpd.daemon_threads = True
+    httpd.daemon_threads = False
+    httpd.block_on_close = True
     _log("INFO", f"Starting OpenAI-compatible API server on http://{args.host}:{args.port}/v1")
     _log("INFO", f"Served model: {_model_name} (source={args.model})")
     if _lora_modules:

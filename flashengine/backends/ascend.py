@@ -1,13 +1,14 @@
 
 import os
 import threading
+import time
 from collections import OrderedDict
 from contextlib import contextmanager
 
 import torch
 import torch.nn.functional as F
 
-from .base import BackendBase
+from .base import BackendBase, VerifyAttentionPolicy
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
 
 _npu = None
@@ -207,6 +208,7 @@ class Ascend310PBackend(BackendBase):
 
     name = "ascend310p"
     dist_name = "hccl"
+    from flashengine.parallel.policy import ASCEND_PARALLEL_POLICY as parallel_policy
     supports_spec = True
     supports_spec_graph = True
     supports_prefix_cache_attn = False
@@ -227,14 +229,19 @@ class Ascend310PBackend(BackendBase):
     def gdn_causal_conv1d(self, inputs, weight):
         # 310P 用静态短卷积展开，避免数千组 depthwise Conv1d 的算子约束。
         # fp16→fp32 转换一次做整张（逐抽头 cast 位等，省 kernel-1 次小算子）；
-        # 权重同样一次转 fp32 再逐抽头取列。
+        # 权重同样一次转 fp32 再逐抽头取列。长 prefill 用 addcmul_ 合并乘加，
+        # 短 decode 序列保持原表达式（图内实测更快）；两者数值逐位一致。
         kernel = weight.shape[-1]
         length = inputs.shape[-1] - kernel + 1
         x = inputs.float()
         w = weight[:, 0, :].float()  # [C, K]
         out = x[:, :, :length] * w[:, 0][None, :, None]
-        for offset in range(1, kernel):
-            out = out + x[:, :, offset:offset + length] * w[:, offset][None, :, None]
+        if length >= 128:
+            for offset in range(1, kernel):
+                out.addcmul_(x[:, :, offset:offset + length], w[:, offset][None, :, None])
+        else:
+            for offset in range(1, kernel):
+                out = out + x[:, :, offset:offset + length] * w[:, offset][None, :, None]
         return out.to(inputs.dtype)
 
     def normalize_config(self, config) -> None:
@@ -245,7 +252,7 @@ class Ascend310PBackend(BackendBase):
         # block_size * head_dim <= 16384（NZ 页大小上限）。都满足就尊重调用方
         # 的显式取值——BS=1 的 Agent 负载把页调小（16）能显著减少尾块碎片；
         # 不满足（例如默认 256）才回落到与 head_dim 匹配的 preferred。
-        max_size = 16384 // head_dim if head_dim else 0
+        max_size = min(128, 16384 // head_dim) if head_dim else 0
         if size % 16 == 0 and size <= max_size:
             if size not in (64, 128):
                 print(
@@ -279,19 +286,16 @@ class Ascend310PBackend(BackendBase):
             1, min(int(config.max_num_batched_tokens), int(config.max_model_len)))
 
     def validate_config(self, config) -> None:
-        if config.tensor_parallel_size != 1:
-            raise NotImplementedError(
-                "Ascend 310P tensor parallelism is not implemented; use "
-                "tensor_parallel_size=1."
-            )
         model = config.model_config
+        from flashengine.parallel.sharding import validate_registered_tp
+        validate_registered_tp(config, self.parallel_policy)
         head_dim = getattr(model, "head_dim", None)
         if head_dim is None:
             head_dim = model.hidden_size // model.num_attention_heads
-        if config.kvcache_block_size * head_dim > 128 * 128:
+        if config.kvcache_block_size > 128 or config.kvcache_block_size * head_dim > 128 * 128:
             raise ValueError(
-                "Ascend 310P paged attention requires block_size * head_dim "
-                f"<= 16384; got {config.kvcache_block_size} * {head_dim}."
+                "Ascend 310P paged attention requires block_size in 16..128 and "
+                f"block_size * head_dim <= 16384; got {config.kvcache_block_size} * {head_dim}."
             )
         if config.is_moe and model.hidden_size % 16:
             # npu_moe_init_routing_v2 要求激活末维 16 对齐（对齐 vLLM-Ascend 310P
@@ -302,8 +306,12 @@ class Ascend310PBackend(BackendBase):
             )
 
     def __init__(self):
+        _prof = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
+        _t0 = time.perf_counter()
         tn = _torch_npu()
+        _t1 = time.perf_counter()
         self._setup_runtime()
+        _t2 = time.perf_counter()
         self._nz_mask = OrderedDict()
         self._nd_mask = OrderedDict()
         self._dflash_mask = OrderedDict()
@@ -356,6 +364,15 @@ class Ascend310PBackend(BackendBase):
         self.supports_splitfuse = (
             self._splitfuse_v2 is not None or self._splitfuse_legacy is not None
         )
+        verify_mode = os.getenv("FLASHENGINE_310P_VERIFY_ATTENTION", "auto").lower()
+        if verify_mode not in ("auto", "splitfuse", "pa", "splitkv", "legacy_grouped"):
+            raise ValueError("FLASHENGINE_310P_VERIFY_ATTENTION must be auto/splitfuse/pa/splitkv/legacy_grouped")
+        if verify_mode == "splitfuse" and self._splitfuse_v2 is None:
+            raise RuntimeError("Multi-query verify requires SplitFuse v2")
+        self.spec_verify_attention = verify_mode
+        self.supports_spec_multiquery_verify = (
+            verify_mode == "splitkv" or
+            (verify_mode != "pa" and self._splitfuse_v2 is not None))
         dflash_paged_flag = os.getenv(
             "FLASHENGINE_310P_DFLASH_PAGED", "auto").strip().lower()
         if dflash_paged_flag not in {"auto", "1", "true", "on", "0", "false", "off"}:
@@ -912,26 +929,48 @@ class Ascend310PBackend(BackendBase):
         table = table.masked_fill(~valid_pages, pad_block).to(torch.int32)
         width = width_pages * page_size
         static_mask = not causal and window is None
+        mask_cache = getattr(self, "_draft_window_mask_keys", None)
+        if mask_cache is None:
+            mask_cache = self._draft_window_mask_keys = {}
         if static_mask:
             mask = (buffers[2] if buffers is not None else
                     self._dflash_noncausal_mask(lengths.numel() * rows, width, device))
         else:
-            query_pos = rel_lengths[:, None] - rows + torch.arange(rows, device="cpu")
-            delta = query_pos[:, :, None] - torch.arange(width, device="cpu")
-            visible = delta >= 0 if causal else torch.ones_like(delta, dtype=torch.bool)
-            if window is not None:
-                visible &= (delta < window) if causal else (delta.abs() < window)
-            mask = torch.zeros((lengths.numel() * rows, width), dtype=torch.float16, device="cpu")
-            mask.masked_fill_(~visible.flatten(0, 1), float("-inf"))
-            mask = self._nd_to_nz_spec(mask.to(device))
+            # 滑窗/因果 draft mask 只取决于相对长度；稳态上下文下相对长度仅按
+            # page 周期重复。缓存已 cast 到设备 NZ 的模板，免去每轮 CPU 重建 +
+            # H2D + npu_format_cast（310P 实测占 round host 元数据大头）。
+            mask_key = (causal, window, width, rows, tuple(rel_lengths.tolist()))
+            cached = mask_cache.get(id(buffers[2])) if buffers is not None else None
+            same_mask = cached is not None and cached[0]() is buffers[2] and cached[1] == mask_key
+            if same_mask:
+                mask = buffers[2]
+            else:
+                templates = getattr(self, "_dflash_legacy_mask_templates", None)
+                if templates is None:
+                    templates = self._dflash_legacy_mask_templates = {}
+                mask = templates.get(mask_key)
+                if mask is None:
+                    from flashengine.speculative.draft_ring import legacy_window_mask_nz
+                    mask = self._cast_legacy_mask(
+                        legacy_window_mask_nz(rel_lengths, rows, width, causal, window), device)
+                    if len(templates) >= 64:
+                        templates.clear()
+                    templates[mask_key] = mask
         rel_lengths = rel_lengths.to(torch.int32)
         if buffers is None:
-            return table.to(device), rel_lengths.to(device), mask
+            return table.to(device), rel_lengths.to(device), (
+                mask if static_mask else mask.clone())
         tables_npu, lengths_npu, mask_npu = buffers
         tables_npu.copy_(table)
         lengths_npu.copy_(rel_lengths)
-        if not static_mask:
+        if not static_mask and not same_mask:
             mask_npu.copy_(mask)
+        if not static_mask:
+            import weakref
+            # Drop dead graph buffers rather than retaining a growing id map.
+            for key in [key for key, (ref, _) in mask_cache.items() if ref() is None]:
+                mask_cache.pop(key, None)
+            mask_cache[id(mask_npu)] = (weakref.ref(mask_npu), mask_key)
         return buffers
 
     def dflash_paged_attention(
@@ -948,12 +987,7 @@ class Ascend310PBackend(BackendBase):
     ):
         if not self.supports_dflash_paged:
             raise RuntimeError("310P DFlash paged attention requires SplitFuse")
-        tn = _torch_npu()
         num_reqs = context_lens.numel()
-        query_tokens, num_heads, head_dim = q.shape
-        hidden = k_cache.shape[1] * 16
-        num_kv_heads = hidden // head_dim
-        out = self._get_decode_out(query_tokens, num_heads, head_dim, q.dtype, q.device)
         qlens = getattr(self, "_dflash_qlens", None)
         if qlens is None:
             self._dflash_qlens = {}
@@ -974,39 +1008,36 @@ class Ascend310PBackend(BackendBase):
             raise ValueError("310P DFlash graph metadata must be contiguous")
         use_v2 = mask is None and self._splitfuse_v2 is not None
         if mask is None:
-            mask = self._dflash_noncausal_mask(query_tokens, max_seq_len, q.device)
-        if use_v2:
-            self._splitfuse_v2(
-                query=q,
-                key_cache=k_cache,
-                value_cache=v_cache,
-                mask=mask,
-                block_table=block_tables,
-                seq_len=qlens_cpu,
-                context_lens=context_lens,
-                num_kv_heads=num_kv_heads,
-                num_heads=num_heads,
-                scale_value=scale,
-                mask_type=_MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION,
-                out=out,
-            )
+            mask = self._dflash_noncausal_mask(q.shape[0], max_seq_len, q.device)
+        return self._splitfuse_attention(q, k_cache, v_cache, block_tables,
+                                         context_lens, qlens_cpu, scale, mask, use_v2)
+
+    def _splitfuse_attention(self, q, k_cache, v_cache, tables, lengths, qlens,
+                             scale, mask, compressed):
+        tokens, heads, dim = q.shape
+        out = self._get_decode_out(tokens, heads, dim, q.dtype, q.device)
+        args = dict(query=q, key_cache=k_cache, value_cache=v_cache, mask=mask,
+                    block_table=tables, seq_len=qlens, context_lens=lengths,
+                    num_kv_heads=k_cache.shape[1] * 16 // dim, num_heads=heads,
+                    scale_value=scale, out=out)
+        if compressed:
+            self._splitfuse_v2(**args, mask_type=_MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION)
         else:
-            self._splitfuse_legacy(
-                query=q,
-                key_cache=k_cache,
-                value_cache=v_cache,
-                mask=mask,
-                block_table=block_tables,
-                seq_len=qlens_cpu,
-                context_lens=context_lens,
-                num_kv_heads=num_kv_heads,
-                num_heads=num_heads,
-                scale_value=scale,
-                out=out,
-            )
+            self._splitfuse_legacy(**args)
         return out
 
+        if _prof:
+            print(
+                "[FlashEngine] Ascend backend init breakdown: "
+                f"torch_npu={(_t1 - _t0) * 1000:.1f}ms "
+                f"setup_runtime={(_t2 - _t1) * 1000:.1f}ms "
+                f"total={(time.perf_counter() - _t0) * 1000:.1f}ms",
+                flush=True,
+            )
+
     def _setup_runtime(self):
+        _prof = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
+        _t0 = time.perf_counter()
         npu_config = getattr(torch.npu, "config", None)
         if npu_config is not None and hasattr(npu_config, "allow_internal_format"):
             try:
@@ -1017,12 +1048,17 @@ class Ascend310PBackend(BackendBase):
                 npu_config.allow_internal_format = enabled
             except Exception as exc:
                 print(f"[FlashEngine] 310P: allow_internal_format failed: {exc}", flush=True)
+        _t1 = time.perf_counter()
         set_compile_mode = getattr(torch.npu, "set_compile_mode", None)
         if set_compile_mode is not None:
             try:
+                # 仍需调用 set_compile_mode(false) 下发 ACL_OP_JIT_COMPILE=disable。
+                # 仅设 PTA 的 jitCompileInit 虽让 is_jit_compile_false() 返回 True，
+                # 但 ACL 侧后续 npu_format_cast/算子仍会触发 TBE JIT 编译（卡死）。
                 set_compile_mode(jit_compile=False)
             except Exception as exc:
                 print(f"[FlashEngine] 310P: set_compile_mode failed: {exc}", flush=True)
+        _t2 = time.perf_counter()
         # 不要改 torch.npu.conv/matmul.allow_hf32：310P 驱动（24.1.rc4）只在
         # 默认下发值 "10" 下接受 ACL_ALLOW_HF32，改成 "00"（关 HF32）反而让
         # _npu_init 返回 500001。本机实测：默认值 + 不在设备初始化前做
@@ -1034,6 +1070,15 @@ class Ascend310PBackend(BackendBase):
                 set_option({"NPU_FUZZY_COMPILE_BLACKLIST": "ReduceNansum"})
             except Exception as exc:
                 print(f"[FlashEngine] 310P: set_option failed: {exc}", flush=True)
+        _t3 = time.perf_counter()
+        if _prof:
+            print(
+                "[FlashEngine] Ascend setup breakdown: "
+                f"allow_internal_format={(_t1 - _t0) * 1000:.1f}ms "
+                f"set_compile_mode={(_t2 - _t1) * 1000:.1f}ms "
+                f"set_option={(_t3 - _t2) * 1000:.1f}ms",
+                flush=True,
+            )
 
     def set_device(self, rank):
         # 若 flashengine.npu_bootstrap 已在进程启动时做过一次干净初始化，
@@ -1059,6 +1104,11 @@ class Ascend310PBackend(BackendBase):
                       self._rope_apply_cache, self._rope_full_tables):
             cache.clear()
         self._prefill_out_retired.clear()
+        for name in ("_draft_window_mask_keys", "_spec_verify_qlens",
+                     "_dflash_legacy_mask_templates"):
+            cache = getattr(self, name, None)
+            if cache is not None:
+                cache.clear()
         for pinned in (self._nz_mask_pinned, self._nd_mask_pinned,
                        self._dflash_mask_pinned, self._rope_apply_pinned):
             pinned.clear()
@@ -1084,24 +1134,43 @@ class Ascend310PBackend(BackendBase):
             print(f"[FlashEngine] Warning: NPU runtime shutdown failed: {exc}", flush=True)
 
     def mem_get_info(self):
-        # 310P uses unified (host) memory: torch.npu.mem_get_info() returns
-        # MemFree, which excludes reclaimable page cache, so KV budgeting sees
-        # a bogus "used" and fails. Use MemAvailable instead.
+        mode = os.getenv("FLASHENGINE_310P_MEMORY_SOURCE", "auto")
+        if mode not in ("auto", "device", "host"):
+            raise ValueError("FLASHENGINE_310P_MEMORY_SOURCE must be auto/device/host")
+        device_info = None
+        if mode != "host":
+            try:
+                device_info = torch.npu.mem_get_info()
+            except (RuntimeError, AttributeError, NotImplementedError):
+                if mode == "device":
+                    raise
+        if mode == "device":
+            return device_info
         try:
             info = {}
             with open("/proc/meminfo") as f:
                 for line in f:
                     k, v = line.split(":", 1)
                     info[k.strip()] = int(v.split()[0]) * 1024
-            return info["MemAvailable"], info["MemTotal"]
-        except Exception:
-            return torch.npu.mem_get_info()
+            host_total = info["MemTotal"]
+            # Unified memory reports a total comparable to MemTotal; reclaimable
+            # file cache is usable there. Discrete HBM must use the device quota.
+            if device_info is None or abs(device_info[1]-host_total) <= host_total//10:
+                total = host_total if device_info is None else device_info[1]
+                return min(info["MemAvailable"], total), total
+        except (OSError, KeyError, ValueError):
+            if device_info is None:
+                raise
+        return device_info
 
     def memory_stats(self):
         return torch.npu.memory_stats()
 
     def reset_peak_memory_stats(self):
         torch.npu.reset_peak_memory_stats()
+
+    def new_readback_event(self):
+        return torch.npu.Event()
 
     def new_graph(self):
         return torch.npu.NPUGraph()
@@ -1247,6 +1316,123 @@ class Ascend310PBackend(BackendBase):
             item = scratch[kind] = build()
         return item
 
+    def verify_policy(self, config):
+        from flashengine.speculative.graph_policy import ascend_graph_page_budget
+        block = config.spec_is_block_draft
+        if self.spec_verify_attention == "legacy_grouped":
+            if (self._splitfuse_legacy is None or self._splitfuse_v2 is not None
+                    or self.name != "ascend310p" or config.tensor_parallel_size != 1
+                    or config.max_num_seqs != 1 or config.spec_method != "dflash"
+                    or config.spec_num_tokens != 15 or config.enforce_eager
+                    or getattr(config, "enable_path_constraints", False)
+                    or getattr(config, "enable_constraints", False)
+                    or getattr(config, "enable_lora", False)
+                    or getattr(config, "lora_modules", None)):
+                raise ValueError("legacy_grouped requires legacy-only 310P, TP1, single-sequence DFlash k=15, graph and no constraints/LoRA")
+            pages = ascend_graph_page_budget(
+                config.max_model_len, config.kvcache_block_size, legacy=True,
+                override=os.getenv("FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT"))
+            if pages * config.kvcache_block_size > 65536:
+                raise ValueError("legacy_grouped requires target span <= 65536 tokens")
+            return VerifyAttentionPolicy(kernel="legacy_grouped", per_query=False,
+                                         graph_pages=pages, pad_cumulative=True)
+        splitkv = getattr(self, "spec_verify_attention", "auto") == "splitkv"
+        if splitkv and getattr(config, "spec_model", None) and not block:
+            raise ValueError("310P Split-KV currently requires DFlash/DSpark")
+        splitkv = splitkv and block
+        # Auto 优先使用多 query SplitFuse-v2 验证（TP>1 同样适用：TP 只切 KV
+        # head，各 rank 共享 request 级 block table/context lens，避免 per-query
+        # PA 在长上下文下把 KV 重复读 16 份）。运行时没有 SplitFuse-v2、或显式
+        # 指定 FLASHENGINE_310P_VERIFY_ATTENTION=pa 时，才回退逐 query PA。
+        multi = block and self.supports_spec_multiquery_verify
+        pages = (ascend_graph_page_budget(
+            config.max_model_len, config.kvcache_block_size, legacy=not multi,
+            override=os.getenv("FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT"))
+            if block else None)
+        return VerifyAttentionPolicy(
+            kernel="splitkv" if splitkv else ("splitfuse" if multi else "pa"),
+            per_query=not multi, device_expand=block and not multi,
+            graph_pages=pages, compact_eager_tables=True,
+            pad_cumulative=block,
+        )
+
+    def verify_attention(self, q, k_cache, v_cache, context, scale):
+        if context.spec_verify_kernel == "legacy_grouped":
+            if not context.spec_verify_graph or q.shape[0] != 16:
+                raise RuntimeError("legacy_grouped requires true 16-row graph verification")
+            table, lengths, qlens, mask = self._legacy_grouped_verify_buffers
+            return self._splitfuse_attention(
+                q, k_cache, v_cache, table, lengths, qlens, scale, mask, False)
+        if context.spec_verify_kernel == "splitkv":
+            from .ascend310p.splitkv import attention
+            return attention(q, k_cache, v_cache, context, scale)
+        if context.spec_verify_kernel == "splitfuse":
+            return self._spec_verify_splitfuse(q, k_cache, v_cache, context, scale)
+        # Legacy PA consumes one full-history causal length and page table
+        # per query. Expansion is prepared once per round by the runner.
+        return self._run_paged_attention(
+            q, k_cache, v_cache, context.block_tables,
+            context.context_lens.contiguous(), scale)
+
+    def prepare_legacy_grouped_verify(self, pages, block_size, pad_block, device, seq=None):
+        from flashengine.speculative.draft_ring import (
+            extend_legacy_window_mask_nz, legacy_window_mask_nz,
+        )
+        total = 16 if seq is None else len(seq) + 15
+        used = (total + block_size - 1) // block_size
+        if not 0 < used <= pages or (seq is not None and len(seq.block_table) < used):
+            raise RuntimeError("legacy_grouped cannot represent the complete target KV history")
+        span = (pages * block_size + 1023) // 1024 * 1024
+        host = torch.full((1, pages), pad_block, dtype=torch.int32, device="cpu")
+        if seq is not None:
+            host[0, :used] = torch.tensor(seq.block_table[:used], dtype=torch.int32, device="cpu")
+        lengths = torch.tensor([total], dtype=torch.int32, device="cpu")
+        buffers = getattr(self, "_legacy_grouped_verify_buffers", None)
+        host_mask = getattr(self, "_legacy_grouped_verify_host_mask", None)
+        prev_total = getattr(self, "_legacy_grouped_verify_mask_total", None)
+        prev_span = getattr(self, "_legacy_grouped_verify_mask_span", None)
+        if host_mask is None or prev_total is None or prev_span != span:
+            host_mask = legacy_window_mask_nz(lengths, 16, span, True, None)
+        elif prev_total != total and not extend_legacy_window_mask_nz(
+                host_mask, prev_total, total):
+            host_mask = legacy_window_mask_nz(lengths, 16, span, True, None)
+        self._legacy_grouped_verify_host_mask = host_mask
+        self._legacy_grouped_verify_mask_total = total
+        self._legacy_grouped_verify_mask_span = span
+        if buffers is None:
+            qlens = torch.tensor([16], dtype=torch.int32, device="cpu")
+            self._legacy_grouped_verify_buffers = (
+                host.to(device), lengths.to(device), qlens,
+                self._cast_legacy_mask(host_mask, device),
+            )
+        else:
+            table, context_lens, _, nz = buffers
+            table.copy_(host)
+            context_lens.copy_(lengths)
+            nz.copy_(host_mask)
+
+    def _spec_verify_splitfuse(self, q, k_cache, v_cache, context, scale):
+        # Target Verify is causal and uses full history, never the draft ring.
+        # CPU qlengths are fixed per graph bucket; dynamic KV lengths and
+        # block tables are device tensors with stable graph addresses.
+        rows = context.spec_verify_rows
+        lengths = context.context_lens
+        tables = context.block_tables
+        batch = lengths.numel()
+        if (rows <= 0 or batch * rows != q.shape[0] or tables.shape[0] != batch
+                or lengths.dtype != torch.int32 or tables.dtype != torch.int32
+                or not lengths.is_contiguous() or not tables.is_contiguous()):
+            raise ValueError("Invalid fixed-width 310P target verify metadata")
+        cache = getattr(self, "_spec_verify_qlens", None)
+        if cache is None:
+            cache = self._spec_verify_qlens = {}
+        key = (batch, rows)
+        if key not in cache:
+            cache[key] = torch.full((batch,), rows, dtype=torch.int32, device="cpu")
+        return self._splitfuse_attention(
+            q, k_cache, v_cache, tables, lengths, cache[key], scale,
+            self._compressed_splitfuse_mask(q.device), True)
+
     def paged_context_attention(self, q, k_cache, v_cache, context, scale):
         cl = context.context_lens
         bt = context.block_tables
@@ -1279,48 +1465,15 @@ class Ascend310PBackend(BackendBase):
         return bt.index_select(0, seq_ids).contiguous(), context_lens
 
     def _run_splitfuse(self, q, k_cache, v_cache, context, scale):
-        qlens, context_lens, block_table = self._forward_meta(
+        qlens, lengths, tables = self._forward_meta(
             context, "splitfuse_meta",
             lambda: self._build_splitfuse_meta(context, q.device))
-        _, num_heads, head_dim = q.shape
-        hidden = k_cache.shape[1] * 16
-        num_kv_heads = hidden // head_dim
-        out = self._get_decode_out(q.shape[0], num_heads, head_dim, q.dtype, q.device)
-
-        if self._splitfuse_v2 is not None:
-            self._splitfuse_v2(
-                query=q,
-                key_cache=k_cache,
-                value_cache=v_cache,
-                mask=self._compressed_splitfuse_mask(q.device),
-                block_table=block_table,
-                seq_len=qlens,
-                context_lens=context_lens,
-                num_kv_heads=num_kv_heads,
-                num_heads=num_heads,
-                scale_value=scale,
-                mask_type=_MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION,
-                out=out,
-            )
-            return out
-
-        mask = self._forward_meta(
-            context, "splitfuse_legacy_mask",
-            lambda: self._build_splitfuse_legacy_mask(qlens, context_lens))
-        self._splitfuse_legacy(
-            query=q,
-            key_cache=k_cache,
-            value_cache=v_cache,
-            mask=mask,
-            block_table=block_table,
-            seq_len=qlens,
-            context_lens=context_lens,
-            num_kv_heads=num_kv_heads,
-            num_heads=num_heads,
-            scale_value=scale,
-            out=out,
-        )
-        return out
+        compressed = self._splitfuse_v2 is not None
+        mask = (self._compressed_splitfuse_mask(q.device) if compressed else
+                self._forward_meta(context, "splitfuse_legacy_mask",
+                    lambda: self._build_splitfuse_legacy_mask(qlens, lengths)))
+        return self._splitfuse_attention(q, k_cache, v_cache, tables, lengths,
+                                         qlens, scale, mask, compressed)
 
     def _build_splitfuse_meta(self, context, device):
         qlens = (context.cu_seqlens_q[1:] - context.cu_seqlens_q[:-1]).to(
@@ -1346,16 +1499,13 @@ class Ascend310PBackend(BackendBase):
             for pos in range(context_len - qlen, context_len)
         ], dtype=torch.int32, device="cpu")
         width = _bucket_mask_len(max(context_lens_list))
-        rows = (positions.numel() + 15) // 16 * 16
-        keys = torch.arange(width, dtype=torch.int32, device="cpu").view(-1, 1, 16)
-        # Build only the active query rows directly in the legacy kernel layout.
-        # Tiling the comparison bounds the temporary boolean buffer on shared RAM.
-        mask = torch.zeros((1, width // 16, rows, 16), dtype=torch.float16, device="cpu")
-        for start in range(0, positions.numel(), 128):
-            stop = min(start + 128, positions.numel())
-            mask[0, :, start:stop].masked_fill_(
-                keys > positions[None, start:stop, None], float("-inf"))
-        return _torch_npu().npu_format_cast(mask.to(context_lens.device), _acl_format_nz())
+        from flashengine.speculative.draft_ring import legacy_mask_nz
+        return self._cast_legacy_mask(legacy_mask_nz(positions, width), context_lens.device)
+
+    def _cast_legacy_mask(self, mask, device):
+        if torch.device(device).type == "cpu":
+            return mask.to(device)
+        return _torch_npu().npu_format_cast(mask.to(device), _acl_format_nz())
 
     def _paged_expand_ids(self, n, rows, device):
         cache = getattr(self, '_pa_expand', None)

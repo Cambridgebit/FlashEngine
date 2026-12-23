@@ -21,13 +21,23 @@ def detect_backend():
     return "cuda"
 
 
-def get_backend():
+def validate_backend_identity(requested: str) -> None:
+    if _backend is not None and requested.lower() != _backend.name:
+        raise RuntimeError(
+            f"Backend {_backend.name} is already initialized in this process; "
+            f"cannot switch to {requested}. Start a new process."
+        )
+
+
+def get_backend(requested: str | None = None):
     global _backend
 
+    if requested is not None:
+        validate_backend_identity(requested)
     if _backend is not None:
         return _backend
 
-    name = detect_backend()
+    name = detect_backend() if requested is None else requested.lower()
 
     if name == "cuda":
         from .cuda import CUDABackend

@@ -18,7 +18,7 @@ corex = ["ixformer"]
 ascend = ["torch-npu"]
 
 [project.scripts]
-flashengine = "scripts.framework:main"
+flashengine = "flashengine.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["flashengine*", "scripts*"]

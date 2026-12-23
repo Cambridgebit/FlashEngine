@@ -104,6 +104,68 @@ class BlockEvictionTest(unittest.TestCase):
         # 第三个块在主干之外，不续租。
         self.assertEqual(bm.blocks[seq.block_table[2]].pin_until, 0.0)
 
+    def test_default_trunk_tokens_scale_with_block_size(self):
+        # 小页（Qwen3.5 block16）的默认主干租约应覆盖约 8K token；
+        # 大页 block256 保持历史 64 块行为，并且不超过块池大小。
+        bm16 = BlockManager(4096, 16, lease_ttl=300)
+        self.assertEqual(bm16.lease_trunk_blocks, 512)
+        bm64 = BlockManager(4096, 64, lease_ttl=300)
+        self.assertEqual(bm64.lease_trunk_blocks, 128)
+        bm256 = BlockManager(4096, 256, lease_ttl=300)
+        self.assertEqual(bm256.lease_trunk_blocks, 64)
+        tiny = BlockManager(32, 16, lease_ttl=300)
+        self.assertEqual(tiny.lease_trunk_blocks, 32)
+
+    def test_free_list_remove_preserves_order_and_indexing(self):
+        bm = self.make_manager(num_blocks=8)
+        self.assertEqual(list(bm.free_block_ids), list(range(8)))
+        bm.free_block_ids.remove(3)
+        self.assertEqual(list(bm.free_block_ids), [0, 1, 2, 4, 5, 6, 7])
+        self.assertEqual(bm.free_block_ids[3], 4)
+        bm.free_block_ids.append(3)
+        self.assertEqual(bm.free_block_ids[-1], 3)
+        self.assertEqual(bm.free_block_ids.pop(2), 2)
+        self.assertEqual(list(bm.free_block_ids), [0, 1, 4, 5, 6, 7, 3])
+
+    def test_lease_listener_batch_sent_once(self):
+        Sequence.block_size = 4
+        bm = BlockManager(16, 4, lease_ttl=300, lease_trunk_blocks=2)
+        single = []
+        batch = []
+        bm.lease_listener = lambda *args: single.append(args)
+        bm.lease_listener_batch = lambda items: batch.append(list(items))
+        seq = Sequence(list(range(12)))  # 3 blocks
+        bm.allocate(seq, 0)
+        self.assertEqual(batch, [])
+        seq.num_scheduled_tokens = seq.num_tokens
+        bm.hash_blocks(seq)
+        self.assertEqual(single, [])
+        self.assertEqual(len(batch), 1)
+        self.assertEqual([item[0] for item in batch[0]],
+                         [seq.block_table[0], seq.block_table[1]])
+        bm.deallocate(seq)
+        seq2 = Sequence(list(range(12)))
+        hit = bm.can_allocate(seq2)
+        self.assertEqual(hit, 2)
+        batch.clear()
+        bm.allocate(seq2, hit)
+        self.assertEqual(len(batch), 1)
+        self.assertEqual([item[0] for item in batch[0]],
+                         [seq2.block_table[0], seq2.block_table[1]])
+
+    def test_pick_victim_finds_unprotected_beyond_scan_window(self):
+        bm = BlockManager(700, 4, lease_ttl=300)
+        now = time.monotonic()
+        for i in range(520):
+            bm.blocks[i].pin_until = now + 300
+            bm.blocks[i].last_touch = now - 1
+        for i in range(520, 700):
+            bm.blocks[i].last_touch = now - 5
+        bm.blocks[600].last_touch = now - 100
+        victim = bm._pick_victim()
+        self.assertEqual(bm.evict_stats["lease_broken"], 0)
+        self.assertGreaterEqual(victim, 512)
+
 
 if __name__ == "__main__":
     unittest.main()
