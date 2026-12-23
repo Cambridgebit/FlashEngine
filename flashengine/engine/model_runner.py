@@ -3,8 +3,6 @@ import os
 import pickle
 import time
 import traceback
-import tempfile
-from pathlib import Path
 from collections import OrderedDict
 from itertools import accumulate
 
@@ -57,9 +55,43 @@ class ModelRunner:
 
     def _initialize(self, config: Config, rank: int, event: Event | list[Event]):
         startup_t0 = time.perf_counter()
+        default_dtype = torch.get_default_dtype()
+        self._setup_runtime(config, rank, event)
+        self._load_models(config)
+        self._setup_features(config, rank)
+        self._setup_parallel(config, rank)
+        self._prepare_runtime_buffers(config)
+        self._capture_graphs(config)
+        for key in self.prefill_cache_stats:
+            self.prefill_cache_stats[key] = 0
+        torch.set_default_device("cpu")
+        torch.set_default_dtype(default_dtype)
+        self.startup_stats["model_runner_total_s"] = time.perf_counter() - startup_t0
+        if os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1":
+            stats = ", ".join(
+                f"{key}={value:.2f}"
+                for key, value in sorted(self.startup_stats.items())
+                if key.endswith("_s")
+            )
+            print(f"[FlashEngine][rank{self.rank}] startup stats: {stats}", flush=True)
+
+        if self.world_size > 1:
+            if self.backend.parallel_policy.transport == "socket":
+                dist.barrier()
+                if rank != 0:
+                    self._tp_socket_loop()
+            elif rank == 0:
+                self.shm = SharedMemory(name=config.shm_name, create=True, size=2**20)
+                dist.barrier()
+            else:
+                dist.barrier()
+                self.shm = SharedMemory(name=config.shm_name)
+                self.loop()
+
+
+    def _setup_runtime(self, config: Config, rank: int, event: Event | list[Event]):
         self.startup_stats: dict[str, float] = {}
         self.config = config
-        hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
         self.world_size = config.tensor_parallel_size
@@ -69,9 +101,7 @@ class ModelRunner:
         # 权重构建/装载只依赖 config 声明的 rank/world_size；HCCL 进程组延后
         # 到两 rank 都完成装载、进入 warmup 前再初始化，避免 rank1 还在导入
         # torch_npu/flashengine 时 rank0 空等，并让两 rank 的磁盘读取错开。
-        from flashengine.parallel.context import (
-            ParallelContext, clear_parallel_override, set_parallel_override,
-        )
+        from flashengine.parallel.context import set_parallel_override
         set_parallel_override(rank, self.world_size)
         self.parallel = None
         self._store_dir = None
@@ -212,7 +242,6 @@ class ModelRunner:
         self._host_profile_enabled = os.environ.get("FLASHENGINE_SPEC_PROFILE", "0") == "1"
         self._call_profile = {}
         self.memory_stages = {}
-        default_dtype = torch.get_default_dtype()
         if self.backend.default_dtype is not None and self.backend.default_dtype != config.model_config.dtype:
             print(
                 f"[FlashEngine] Backend {self.backend.name} requires "
@@ -222,10 +251,13 @@ class ModelRunner:
             )
         torch.set_default_dtype(self.dtype)
         torch.set_default_device(self.device)
+
+
+    def _load_models(self, config: Config):
         model_load_t0 = time.perf_counter()
         self.target_adapter = config.target_adapter
         build_t0 = time.perf_counter()
-        self.model = self.target_adapter.build(hf_config)
+        self.model = self.target_adapter.build(config.hf_config)
         self.startup_stats["model_build_s"] = time.perf_counter() - build_t0
         target_load_t0 = time.perf_counter()
         self.target_adapter.load_weights(
@@ -326,6 +358,9 @@ class ModelRunner:
         self.startup_stats["weight_audit_s"] = time.perf_counter() - audit_t0
         self.startup_stats["weight_layout_conversions"] = float(weight_nz_count)
         self.startup_stats["model_load_s"] = time.perf_counter() - model_load_t0
+
+
+    def _setup_features(self, config: Config, rank: int):
         # ---- 多 LoRA：基座权重就位后再挂适配器栈 ----
         # 顺序要求：先 optimize_model_weights（310P 会把 Linear 权重转成 NZ），
         # LoRA 才按最终形状切 B 行宽；hook 加在 Linear 输出上，与权重布局无关。
@@ -387,6 +422,10 @@ class ModelRunner:
                 device=self.device, dtype=self.dtype)
             self._constraint_next = self.word_filter.next_state_table(
                 device=self.device)
+
+
+    def _setup_parallel(self, config: Config, rank: int):
+        from flashengine.parallel.context import ParallelContext, clear_parallel_override
         # 两 rank 各自先完成目标/草稿权重装载，再共同加入 HCCL。rank0 可在
         # rank1 导入期间直接开载，避免两 rank 同时缺页读同一批文件造成磁盘争用。
         sync_t0 = time.perf_counter()
@@ -402,6 +441,9 @@ class ModelRunner:
                 and hasattr(self.draft_model, "_build_fused_kv_buffers")
                 and not hasattr(self.draft_model, "_fused_kv_weight")):
             self.draft_model._build_fused_kv_buffers()
+
+
+    def _prepare_runtime_buffers(self, config: Config):
         warmup_t0 = time.perf_counter()
         self.warmup_model()
         self.startup_stats["model_warmup_s"] = time.perf_counter() - warmup_t0
@@ -446,6 +488,9 @@ class ModelRunner:
         self.backend.empty_cache()
         self.backend.reset_peak_memory_stats()
         self._record_memory("kv_cache")
+
+
+    def _capture_graphs(self, config: Config):
         # 图捕获前的算子数值守卫：后端用保留的 dummy 块跑单行 decode 对比候选算子，
         # 未启用候选算子的后端返回 {"checked": False}，与主项目现状一致。
         validate_t0 = time.perf_counter()
@@ -552,31 +597,8 @@ class ModelRunner:
         self.backend.synchronize()
         self._record_memory("graphs")
         self.graph_memory = graph_memory_delta(self.memory_stages["kv_cache"], self.memory_stages["graphs"])
-        for key in self.prefill_cache_stats:
-            self.prefill_cache_stats[key] = 0
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
-        self.startup_stats["model_runner_total_s"] = time.perf_counter() - startup_t0
-        if os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1":
-            stats = ", ".join(
-                f"{key}={value:.2f}"
-                for key, value in sorted(self.startup_stats.items())
-                if key.endswith("_s")
-            )
-            print(f"[FlashEngine][rank{self.rank}] startup stats: {stats}", flush=True)
 
-        if self.world_size > 1:
-            if self.backend.parallel_policy.transport == "socket":
-                dist.barrier()
-                if rank != 0:
-                    self._tp_socket_loop()
-            elif rank == 0:
-                self.shm = SharedMemory(name=config.shm_name, create=True, size=2**20)
-                dist.barrier()
-            else:
-                dist.barrier()
-                self.shm = SharedMemory(name=config.shm_name)
-                self.loop()
+
 
     def _graph_runner_available(self) -> bool:
         """图执行器是否真的能出图。

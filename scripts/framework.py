@@ -15,20 +15,12 @@ import sys
 import time
 
 from flashengine.runtime import BACKENDS, PRECISIONS, QUANTIZATIONS, RuntimeSettings, create_engine
-from flashengine.constraints import normalize_banned_words
+from scripts.cli import parse_banned_words
 
 
 ROOT = Path(__file__).resolve().parents[1]
 # 这个版本的统一入口用环境变量传 API key（`--api-key-env`），避免密钥出现在 argv/进程表。
 DEFAULT_API_KEY_ENV = "FLASHENGINE_API_KEY"
-
-
-def parse_banned_words(value):
-    """Parse a JSON array so words may contain spaces or punctuation."""
-    try:
-        return normalize_banned_words(json.loads(value))
-    except (ValueError, TypeError) as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def add_settings(parser):
@@ -67,6 +59,15 @@ def add_settings(parser):
     parser.add_argument("--constraint-ignore-spaces", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="禁词匹配时忽略空白，可堵住“航 空”式绕过；代价是输出质量下降")
+    path_constraints = parser.add_mutually_exclusive_group()
+    path_constraints.add_argument(
+        "--enable-path-constraints", "--path-constraints",
+        action="store_true", dest="enable_path_constraints", default=None,
+        help="开启结构化约束解码（工具/JSON Schema）")
+    path_constraints.add_argument(
+        "--no-enable-path-constraints", "--no-path-constraints",
+        action="store_false", dest="enable_path_constraints",
+        help="关闭结构化约束解码")
     parser.add_argument("--chunked-prefill", action=argparse.BooleanOptionalAction, default=None,
                         dest="enable_chunked_prefill", help="分块 Prefill 开关")
     parser.add_argument("--eager", action=argparse.BooleanOptionalAction, default=None,
@@ -109,17 +110,11 @@ def _require_model(settings, command):
         raise ValueError(f"{command} 需要本地模型目录：请通过 --config 的 model 字段或 --model 提供")
 
 
-def server_arguments(settings):
-    """把统一设置翻译成既有 HTTP 服务的命令行参数（不复制其调度/流式/投机实现）。
-
-    API key 只传环境变量名，绝不把明文放进 argv；主项目服务已有的 ``--raw-log``、
-    ``--no-prefix-cache``、``--kv-blocks`` 等开关仍可直接使用。
-    """
+def _common_engine_arguments(settings):
+    """生成服务端与串行基准共用的 argv，避免两套参数映射再次分叉。"""
     arguments = [
         settings.model,
         "--backend", settings.backend,
-        "--host", settings.host,
-        "--port", str(settings.port),
         "--max-model-len", str(settings.max_model_len),
         "--max-num-seqs", str(settings.max_num_seqs),
         "--max-num-batched-tokens", str(settings.max_num_batched_tokens),
@@ -130,98 +125,71 @@ def server_arguments(settings):
         "--spec-num-tokens", str(settings.spec_num_tokens),
         "--dflash-max-spec-context", str(settings.dflash_max_spec_context),
         "--recurrent-snapshot-stride", str(settings.recurrent_snapshot_stride),
-        "--decode-linear-backend", settings.decode_linear_backend,
-        "--greedy-backend", settings.greedy_backend,
         "--temperature", str(settings.temperature),
         "--top-p", str(settings.top_p),
         "--top-k", str(settings.top_k),
-        "--reserve-output", str(settings.reserve_output),
-        "--stats-interval", str(settings.stats_interval),
         "--recurrent-prefix-cache-mb", str(settings.recurrent_prefix_cache_bytes // (1024 * 1024)),
-        "--api-key-env", settings.api_key_env,
-        "--tool-protocol", settings.tool_protocol,
-        "--max-tools", str(settings.max_tools),
+        "--tensor-parallel-size", str(settings.tensor_parallel_size),
         "--prefix-cache" if settings.enable_prefix_cache else "--no-prefix-cache",
         "--enable-constraints" if settings.enable_constraints else "--no-enable-constraints",
         "--banned-words", json.dumps(settings.banned_words, ensure_ascii=False),
         "--constraint-ignore-spaces" if settings.constraint_ignore_spaces
         else "--no-constraint-ignore-spaces",
+        "--enable-path-constraints" if settings.enable_path_constraints
+        else "--no-path-constraints",
     ]
     if settings.precision != "auto":
         arguments += ["--dtype", settings.precision]
     if settings.num_kvcache_blocks >= 0:
         arguments += ["--kv-blocks", str(settings.num_kvcache_blocks)]
-    # 显存预算与设备索引：服务端参数以 MiB 为单位，配置以字节保存。四项总是透传，
-    # 让配置文件里的 0 与 256 MiB 等显式值与服务端默认保持同一语义。
     if settings.device_ids:
-        arguments += ["--device", str(settings.device_ids[0])]
+        arguments += ["--device-ids", ",".join(str(i) for i in settings.device_ids)]
+    for name, path in settings.lora_modules:
+        arguments += ["--lora-module", f"{name}={path}"]
+    # 显存预算以字节保存，服务与基准统一按 MiB 透传。
     for field, flag in (("memory_budget_bytes", "--memory-budget-mib"),
                         ("device_memory_reserve_bytes", "--device-reserve-mib"),
                         ("memory_workspace_bytes", "--memory-workspace-mib"),
                         ("graph_memory_reserve_bytes", "--graph-reserve-mib")):
         arguments += [flag, str(getattr(settings, field) // (1024 * 1024))]
-    if settings.fp16_only:
-        arguments.append("--fp16-only")
-    # 服务端与统一配置共用 Config 默认值，因此显式透传开关，避免两处默认再次分叉。
-    arguments.append("--enable-path-constraints" if settings.enable_path_constraints
-                     else "--no-path-constraints")
     for enabled, flag in ((settings.enforce_eager, "--eager"),
                           (not settings.enable_chunked_prefill, "--disable-chunked-prefill"),
                           (not settings.enable_thinking, "--no-think"),
-                          (not settings.web_ui, "--no-ui")):
+                          (settings.fp16_only, "--fp16-only")):
         if enabled:
             arguments.append(flag)
     return arguments
 
 
-def benchmark_arguments(settings, args):
-    """把统一设置翻译成既有串行基准的命令行（不复制其计时/统计实现）。
+def server_arguments(settings):
+    """把统一设置翻译成 HTTP 服务的命令行参数（不复制调度/流式实现）。"""
+    arguments = [
+        *_common_engine_arguments(settings),
+        "--host", settings.host,
+        "--port", str(settings.port),
+        "--decode-linear-backend", settings.decode_linear_backend,
+        "--greedy-backend", settings.greedy_backend,
+        "--cpu-threads", str(settings.cpu_threads),
+        "--pa-graph-update", settings.pa_graph_update,
+        "--reserve-output", str(settings.reserve_output),
+        "--stats-interval", str(settings.stats_interval),
+        "--api-key-env", settings.api_key_env,
+        "--tool-protocol", settings.tool_protocol,
+        "--max-tools", str(settings.max_tools),
+    ]
+    if not settings.web_ui:
+        arguments.append("--no-ui")
+    return arguments
 
-    基准只认 float16/bfloat16 两种显式 dtype，其他精密度取值在这里提前拒绝；
-    ``--questions`` 缺省指向仓库内数据集，避免落到历史口径的 ``../question.jsonl``。
-    """
+
+def benchmark_arguments(settings, args):
+    """把统一设置翻译成既有串行基准的命令行（不复制计时/统计实现）。"""
     if settings.precision not in ("auto", "float16", "bfloat16"):
         raise ValueError("基准只支持 precision=auto/float16/bfloat16")
     arguments = [
-        settings.model,
-        "--backend", settings.backend,
-        "--max-model-len", str(settings.max_model_len),
-        "--max-num-seqs", str(settings.max_num_seqs),
-        "--max-num-batched-tokens", str(settings.max_num_batched_tokens),
-        "--max-num-partial-prefills", str(settings.max_num_partial_prefills),
-        "--gpu-mem-util", str(settings.gpu_memory_utilization),
-        "--block-size", str(settings.kvcache_block_size),
-        "--spec-model", settings.spec_model,
-        "--spec-num-tokens", str(settings.spec_num_tokens),
-        "--dflash-max-spec-context", str(settings.dflash_max_spec_context),
-        "--recurrent-snapshot-stride", str(settings.recurrent_snapshot_stride),
-        "--temperature", str(settings.temperature),
-        "--top-p", str(settings.top_p),
-        "--top-k", str(settings.top_k),
+        *_common_engine_arguments(settings),
         "--max-tokens", str(settings.max_tokens),
-        "--recurrent-prefix-cache-mb",
-        str(settings.recurrent_prefix_cache_bytes // (1024 * 1024)),
     ]
-    if settings.precision != "auto":
-        arguments += ["--dtype", settings.precision]
-    if settings.device_ids:
-        arguments += ["--device", str(settings.device_ids[0])]
-    for field, flag in (("memory_budget_bytes", "--memory-budget-mib"),
-                        ("device_memory_reserve_bytes", "--device-reserve-mib"),
-                        ("memory_workspace_bytes", "--memory-workspace-mib"),
-                        ("graph_memory_reserve_bytes", "--graph-reserve-mib")):
-        arguments += [flag, str(getattr(settings, field) // (1024 * 1024))]
-    for enabled, flag in ((settings.enforce_eager, "--eager"),
-                          (not settings.enable_chunked_prefill, "--disable-chunked-prefill"),
-                          (not settings.enable_prefix_cache, "--no-prefix-cache"),
-                          (not settings.enable_thinking, "--no-think")):
-        if enabled:
-            arguments.append(flag)
-    if settings.enable_constraints:
-        arguments += ["--enable-constraints", "--banned-words",
-                      json.dumps(settings.banned_words, ensure_ascii=False)]
-        if settings.constraint_ignore_spaces:
-            arguments.append("--constraint-ignore-spaces")
     # 基准独占开关（不在 RuntimeSettings 里）：未显式给出时沿用基准自身默认。
     for name, flag in (("questions", "--questions"), ("category", "--category"),
                        ("num_prompts", "--num-prompts"), ("num_repeats", "--num-repeats"),

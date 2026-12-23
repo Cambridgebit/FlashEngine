@@ -1,6 +1,11 @@
-from collections import deque
+from __future__ import annotations
 
-from flashengine.config import Config
+from collections import deque
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from flashengine.config import Config
+
 from flashengine.engine.block_manager import BlockManager
 from flashengine.engine.sequence import Sequence, SequenceStatus
 
@@ -60,6 +65,24 @@ class Scheduler:
 
     def add(self, seq: Sequence):
         self.waiting.append(seq)
+
+    def cancel(self, seq_id: int) -> bool:
+        """撤销排队或运行中的请求，并释放 KV 与投机/循环状态。"""
+        seq = next((item for item in (*self.waiting, *self.running)
+                    if item.seq_id == seq_id), None)
+        if seq is None:
+            return False
+        if self.on_preempt is not None:
+            self.on_preempt(seq)
+        self.block_manager.deallocate(seq)
+        for queue in (self.waiting, self.running):
+            try:
+                queue.remove(seq)
+            except ValueError:
+                pass
+        seq.status = SequenceStatus.FINISHED
+        seq.finish_reason = "cancelled"
+        return True
 
     def _waiting_prefix_candidates(self):
         if not self.block_manager.enable_prefix_cache:

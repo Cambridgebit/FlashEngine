@@ -18,7 +18,7 @@ except ImportError:
 
 def _load_model_functions(scan=False, scan_group=128, mm_half=False, solve_block=0,
                           solve_mode="block"):
-    source = Path(__file__).resolve().parents[1] / "flashengine" / "models" / "qwen3_5.py"
+    source = Path(__file__).resolve().parents[1] / "flashengine" / "layers" / "gdn_ops.py"
     tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
     wanted = {"_l2norm", "_cached_eye", "_cached_triu_mask",
               "chunk_gated_delta_rule", "_gdn_mm", "_gdn_solve_lower",

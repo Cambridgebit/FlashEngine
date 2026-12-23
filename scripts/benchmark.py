@@ -1,11 +1,12 @@
 import argparse
+from collections import namedtuple
+from itertools import islice
 import json
-import os
 import time
 
 from tqdm import tqdm
 
-from scripts import add_engine_arguments, engine_kwargs
+from scripts.cli import add_engine_arguments, engine_kwargs, parse_args
 import random
 
 def load_prompts(path, category, num, seed):
@@ -36,25 +37,35 @@ def percentile(values, percent):
     return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
 
 
-def run_seqs(llm, seqs):
-    for s in seqs:
-        llm.scheduler.add(s)
-    eos = llm.scheduler.eos
-    first, seen = {}, {}
-    for s in seqs:
-        first[s.seq_id], seen[s.seq_id] = None, 0
+BenchRow = namedtuple(
+    "BenchRow", "output_tokens engine_tokens ttft_s wall_s repeat")
+
+
+def run_seqs(llm, requests):
+    """通过公开请求接口提交一批请求；轮询只读计数，不做 token 列表切片。"""
+    seqs = [llm.add_request(prompt, sampling, lora_request=lora)
+            for prompt, sampling, lora in requests]
+    first = {seq.seq_id: None for seq in seqs}
+    seen = {seq.seq_id: 0 for seq in seqs}
     t0 = time.perf_counter()
     while not llm.is_finished():
         llm.step()
         now = time.perf_counter()
-        for s in seqs:
-            if len(s.completion_token_ids) > seen[s.seq_id]:
-                if first[s.seq_id] is None:
-                    first[s.seq_id] = now - t0
-                seen[s.seq_id] = len(s.completion_token_ids)
+        for seq in seqs:
+            done = seq.num_completion_tokens
+            if done > seen[seq.seq_id]:
+                if first[seq.seq_id] is None:
+                    first[seq.seq_id] = now - t0
+                seen[seq.seq_id] = done
     wall = time.perf_counter() - t0
-    return [[t for t in s.completion_token_ids if t != eos] for s in seqs], \
-        [first[s.seq_id] for s in seqs], wall
+    output_counts, engine_counts = [], []
+    eos = llm.scheduler.eos
+    for seq in seqs:
+        engine_counts.append(seq.num_completion_tokens)
+        # 兼容历史统计：主输出计数不含主 EOS；固定长度口径另读 engine_counts。
+        visible = sum(t != eos for t in islice(seq.token_ids, seq.num_prompt_tokens, None))
+        output_counts.append(visible)
+    return output_counts, engine_counts, [first[seq.seq_id] for seq in seqs], wall
 
 
 def request_progress(n, ttft, wall):
@@ -184,8 +195,7 @@ def run_long_context(llm, args):
         print(f"input={length} median_decode_tps={percentile(rates, 50):.2f}", flush=True)
 
 
-def main(argv=None):
-    global Sequence
+def _build_parser():
     parser = argparse.ArgumentParser(
         description="Serial TPS/TTFT benchmark compatible with vllm bench serve.")
     parser.add_argument("model", nargs="?")
@@ -202,15 +212,18 @@ def main(argv=None):
     add_engine_arguments(parser)
     parser.add_argument("--output", help="Append long-context measurements to a JSONL file")
     parser.add_argument("--lengths", type=positive_list, help="Fixed prompt token lengths, e.g. 200,2000,4000,6000")
-    from scripts import parse_args
-    args = parse_args(parser, argv)
+    return parser
+
+
+def main(argv=None):
+    args = parse_args(_build_parser(), argv)
+
 
     # 先给一行反馈：torch/torch_npu 导入在板卡上需 ~20s，期间没有任何输出。
     print("[FlashEngine] Importing runtime (torch / torch_npu / transformers, "
           "may take ~20s on Ascend boards) ...", flush=True)
 
     from flashengine import LLM, SamplingParams
-    from flashengine.engine.sequence import Sequence
 
     qs = None if args.lengths else load_prompts(args.questions, args.category, args.num_prompts, args.seed)
     thinking = "off" if args.no_think else "on(default)"
@@ -224,10 +237,13 @@ def main(argv=None):
             llm.close()
         return
     cfg = llm.config
-    lora_slots = []
+    lora_requests = []
     if lora_modules:
-        manager = llm.model_runner.lora
-        lora_slots = [(name, manager.slot_of(name)) for name, _ in lora_modules]
+        from flashengine.lora.config import LoRARequest
+        lora_requests = [
+            LoRARequest(lora_name=name, lora_path=path)
+            for name, path in lora_modules
+        ]
     pcache = "on" if cfg.enable_prefix_cache else "off"
     spec = (f"spec({cfg.spec_method},k={cfg.spec_num_tokens})"
             if args.spec_model else "decode")
@@ -237,9 +253,9 @@ def main(argv=None):
         f"on(budget={cfg.max_num_batched_tokens},partial={cfg.max_num_partial_prefills})"
         if cfg.enable_chunked_prefill else "off"
     )
-    lora_desc = (f" | lora={len(lora_slots)} adapters "
-                 f"({','.join(name for name, _ in lora_slots)})"
-                 if lora_slots else " | lora=off")
+    lora_desc = (f" | lora={len(lora_requests)} adapters "
+                 f"({','.join(name for name, _ in lora_modules)})"
+                 if lora_requests else " | lora=off")
     print(f"prompts: {len(qs)} (category={args.category}, seed={args.seed}) "
           f"x repeats={args.num_repeats} | mode={spec} | prefix_cache={pcache} | "
           f"chunked_prefill={chunked} | "
@@ -269,14 +285,14 @@ def main(argv=None):
             return llm.tokenizer.encode(text)
 
         for _ in range(args.warmup):
-            warm_lora = lora_slots[0][1] if lora_slots else 0
-            run_seqs(llm, [Sequence(chat(qs[0]), sp, lora_id=warm_lora)])
+            warm_lora = lora_requests[0] if lora_requests else None
+            run_seqs(llm, [(chat(qs[0]), sp, warm_lora)])
 
         llm.reset_measurement_stats()
         spec_stats = None
         k_stat = cfg.spec_num_tokens
 
-        rows = []  # (n, ttft, wall, rep)
+        rows = []
         prompt_lens = []
         t_bench = time.perf_counter()
         with tqdm(total=len(qs) * args.num_repeats, desc="bench", unit="req",
@@ -285,13 +301,13 @@ def main(argv=None):
                 tokens_in = chat(q)
                 for rep in range(args.num_repeats):
                     prompt_lens.append(len(tokens_in))
-                    lora_id = (lora_slots[len(rows) % len(lora_slots)][1]
-                               if lora_slots else 0)
-                    tokens, ttfts, wall = run_seqs(
-                        llm, [Sequence(tokens_in, sp, lora_id=lora_id)])
-                    n = len(tokens[0])
+                    lora = (lora_requests[len(rows) % len(lora_requests)]
+                            if lora_requests else None)
+                    outputs, engines, ttfts, wall = run_seqs(
+                        llm, [(tokens_in, sp, lora)])
+                    n = outputs[0]
                     ttft = ttfts[0] or 0.0
-                    rows.append((n, ttft, wall, rep))
+                    rows.append(BenchRow(n, engines[0], ttft, wall, rep))
                     pbar.set_postfix_str(request_progress(n, ttft, wall))
                     pbar.update(1)
         bench_wall = time.perf_counter() - t_bench
@@ -310,25 +326,28 @@ def main(argv=None):
     finally:
         llm.close()
 
-    total_tok = sum(r[0] for r in rows)
+    total_tok = sum(r.output_tokens for r in rows)
+    total_engine_tok = sum(r.engine_tokens for r in rows)
     total_input_tok = sum(prompt_lens)
-    request_wall = sum(r[2] for r in rows)
-    decode_tok = sum(max(r[0] - 1, 0) for r in rows)
-    decode_wall = sum(max(r[2] - r[1], 0.0) for r in rows)
+    request_wall = sum(r.wall_s for r in rows)
+    decode_tok = sum(max(r.output_tokens - 1, 0) for r in rows)
+    decode_wall = sum(max(r.wall_s - r.ttft_s, 0.0) for r in rows)
     host_overhead = max(bench_wall - request_wall, 0.0)
-    ttfts = [r[1] for r in rows]
+    ttfts = [r.ttft_s for r in rows]
     ttft_avg = sum(ttfts) / len(ttfts)
     ttft_med = percentile(ttfts, 50)
     tps = total_tok / bench_wall if bench_wall else 0.0
-    tpot_s = [(r[2] - r[1]) / (r[0] - 1) for r in rows if r[0] >= 2]
+    tpot_s = [(r.wall_s - r.ttft_s) / (r.output_tokens - 1)
+              for r in rows if r.output_tokens >= 2]
     tpot_ms_values = [v * 1000 for v in tpot_s]
     tpot_ms = sum(tpot_ms_values) / len(tpot_ms_values) if tpot_ms_values else 0.0
-    e2el = [r[2] for r in rows]
+    e2el = [r.wall_s for r in rows]
     print("\n============ Benchmark Result ============")
     print(f"Successful requests:                 {len(rows)}")
     print(f"Benchmark duration (s):              {bench_wall:.2f}")
     print(f"Total input tokens:                  {total_input_tok}")
-    print(f"Total generated tokens:              {total_tok}")
+    print(f"Total generated tokens:              {total_tok} (engine output: {total_engine_tok}, "
+          f"EOS removed: {total_engine_tok - total_tok})")
     print(f"Request throughput (req/s):          {len(rows) / bench_wall if bench_wall else 0.0:.2f}")
     print(f"Input token throughput (tok/s):      {total_input_tok / bench_wall if bench_wall else 0.0:.2f}")
     print(f"Output token throughput (tok/s):     {tps:.2f}")
@@ -350,7 +369,7 @@ def main(argv=None):
     print(f"Prompt length (tokens):              avg={total_input_tok / len(prompt_lens):.1f}, "
           f"min={min(prompt_lens)}, max={max(prompt_lens)}")
     print(f"Output length (tokens):              avg={total_tok / len(rows):.1f}, "
-          f"min={min(r[0] for r in rows)}, max={max(r[0] for r in rows)}")
+          f"min={min(r.output_tokens for r in rows)}, max={max(r.output_tokens for r in rows)}")
     print(
         "Request-wall throughput = "
         f"{total_tok / request_wall if request_wall else 0.0:.1f} tok/s   "
@@ -366,8 +385,8 @@ def main(argv=None):
     if spec_graph_stats is not None:
         print_graph_stats("Spec graph runtime", spec_graph_stats, "eager_rounds")
     if args.num_repeats > 1:
-        cold = [r[1] for r in rows if r[3] == 0]
-        warm = [r[1] for r in rows if r[3] > 0]
+        cold = [r.ttft_s for r in rows if r.repeat == 0]
+        warm = [r.ttft_s for r in rows if r.repeat > 0]
         if args.warmup > 0 and len(cold) > 1:
             cold = cold[1:]
         if cold:

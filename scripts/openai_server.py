@@ -5,17 +5,12 @@ import math
 import os
 import pathlib
 import signal
-import select
-import socket
 import sys
 import threading
 import time
 from collections import deque
-from email import policy as _email_policy
-from email.parser import BytesParser
 from urllib.parse import urlsplit
 
-from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from flashengine.config_schema import (
@@ -24,7 +19,7 @@ from flashengine.config_schema import (
     LINEAR_BACKENDS,
 )
 from flashengine.engine.observer import EngineObserver
-from flashengine.lora import LoRARequest
+from flashengine.lora.config import LoRARequest
 from flashengine.protocol import (
     PROTOCOLS,
     ParsedOutput,
@@ -34,6 +29,28 @@ from flashengine.protocol import (
     resolve_protocol,
 )
 from flashengine.version import SERVICE_NAME, VERSION
+from scripts.server.metrics import request_metrics
+from scripts.server.protocol import (
+    apply_stop as _apply_stop,
+    chat_template_kwargs as _chat_template_kwargs,
+    client_closed as _client_closed,
+    has_repetition_loop as _has_repetition_loop,
+    parse_multipart_form as _parse_multipart_form,
+    parse_parallel_tool_calls as _parse_parallel_tool_calls,
+    parse_response_format as _parse_response_format,
+    parse_tool_choice as _parse_tool_choice,
+    preview as _preview,
+    reject_tool_fields as _reject_tool_fields,
+)
+from scripts.server.responses import (
+    assistant_message as _assistant_message,
+    buffered_stream_chunks as _buffered_stream_chunks,
+    chunk as _chunk,
+    needs_buffered_stream as _needs_buffered_stream,
+    openai_body as _openai_body,
+    split_stream_content as _split_stream_content,
+    tool_call_deltas as _tool_call_deltas,
+)
 
 
 
@@ -164,13 +181,8 @@ def _log_raw(st, output, ct, reason):
     fh = _raw_log_fh
     if fh is None:
         return
-    now = st.t_done if st.t_done is not None else time.perf_counter()
-    prefill_ms = (st.t_first - st.t_started) * 1000 if (st.t_first and st.t_started) else 0.0
-    queue_ms = (st.t_started - st.t_add) * 1000 if st.t_started else 0.0
-    model_wall = now - st.t_started if st.t_started else now - st.t_add
-    e2e_ms = (now - st.t_http) * 1000
-    tpot_ms = ((now - st.t_first) / (ct - 1) * 1000
-               if st.t_first is not None and ct > 1 else 0.0)
+    metrics = request_metrics(st, ct)
+    now = metrics["now"]
     record = {
         "event": "output",
         "request_id": getattr(st, "raw_request_id", None),
@@ -191,12 +203,12 @@ def _log_raw(st, output, ct, reason):
                             if getattr(st, "prompt_build_ms", None) is not None else None),
         "finish": reason,
         "execution_path": st.execution_path,
-        "e": round(st.spec_committed / st.spec_rounds, 3) if st.spec_rounds else None,
-        "ttft_ms": round(prefill_ms, 1),
-        "tpot_ms": round(tpot_ms, 2),
-        "tps": round(ct / model_wall, 2) if model_wall > 0 else 0.0,
-        "queue_ms": round(queue_ms, 1),
-        "e2e_ms": round(e2e_ms, 1),
+        "e": round(metrics["e"], 3) if metrics["e"] is not None else None,
+        "ttft_ms": round(metrics["prefill_ms"], 1),
+        "tpot_ms": round(metrics["tpot_ms"], 2),
+        "tps": round(metrics["tps"], 2),
+        "queue_ms": round(metrics["queue_ms"], 1),
+        "e2e_ms": round(metrics["e2e_ms"], 1),
         "ctx_tokens": st.seq.num_tokens,
         "max_model_len": _max_model_len,
         "prefix_hit_blocks": st.seq.prefix_cache_hit_blocks,
@@ -569,15 +581,14 @@ def _log_request(st):
 
 
 def _log_done(st, ct, reason, output=""):
-    now = st.t_done if st.t_done is not None else time.perf_counter()
+    metrics = request_metrics(st, ct)
+    now = metrics["now"]
     st.t_done = now
-    prefill_ms = (st.t_first - st.t_started) * 1000 if (st.t_first and st.t_started) else 0.0
-    queue_ms = (st.t_started - st.t_add) * 1000 if st.t_started else 0.0
-    model_wall = now - st.t_started if st.t_started else now - st.t_add
-    e2e_wall = now - st.t_http
-    tps = ct / model_wall if model_wall > 0 else 0.0
-    tpot_ms = ((now - st.t_first) / (ct - 1) * 1000
-               if st.t_first is not None and ct > 1 else 0.0)
+    prefill_ms = metrics["prefill_ms"]
+    queue_ms = metrics["queue_ms"]
+    tpot_ms = metrics["tpot_ms"]
+    tps = metrics["tps"]
+    e2e_wall = metrics["e2e_s"]
     with _gen_lock:
         _metrics_total["requests_finished"] += 1
         if st.t_first is not None and st.t_started is not None:
@@ -612,7 +623,7 @@ def _log_done(st, ct, reason, output=""):
             "ctx_tokens": used,
             "spec_rounds": st.spec_rounds,
             "spec_committed": st.spec_committed,
-            "e": round(st.spec_committed / st.spec_rounds, 3) if st.spec_rounds else None,
+            "e": round(metrics["e"], 3) if metrics["e"] is not None else None,
             "prefix_hit_blocks": cached,
             "prefix_cacheable_blocks": cacheable,
             "prefill_cache_hit_blocks": hit_blocks,
@@ -641,7 +652,6 @@ def _log_done(st, ct, reason, output=""):
                      f"--max-model-len，KV 池不足则调低 --gpu-mem-util 或 --max-num-seqs")
 
 
-
 def _roll_auto_context(st):
     old_seq = st.seq
     new_seq = engine.roll_context(old_seq, reserve=_default_reserve)
@@ -654,19 +664,6 @@ def _roll_auto_context(st):
     _active[new_seq.seq_id] = st
     return True
 
-
-def _has_repetition_loop(tokens):
-    values = list(tokens)
-    if len(values) < 32:
-        return False
-    max_period = min(64, len(values) // 4)
-    for period in range(1, max_period + 1):
-        tail = values[-period * 4:]
-        if (tail[:period] == tail[period:2 * period]
-                == tail[2 * period:3 * period]
-                == tail[3 * period:]):
-            return True
-    return False
 
 def _engine_loop():
     global _engine_failure
@@ -791,18 +788,6 @@ def _engine_loop():
         _wakeup.clear()
 
 
-
-def _apply_stop(text, stop):
-    if not stop:
-        return text, False
-    p = -1
-    for s in stop:
-        q = text.find(s)
-        if q != -1 and (p == -1 or q < p):
-            p = q
-    return (text[:p], True) if p != -1 else (text, False)
-
-
 def _constraint_output(tokens, final=False):
     """在发送前检查完整解码文本，拒绝可能绕过 token 掩码的输出。"""
     text = _tokenizer.decode(tokens, skip_special_tokens=True,
@@ -870,14 +855,6 @@ def _final_generated_text(st, tokens, constrained):
         return _decode_protocol_aware(tokens)
     return _tokenizer.decode(tokens, skip_special_tokens=True,
                              clean_up_tokenization_spaces=False)
-
-
-def _client_closed(connection):
-    try:
-        readable, _, _ = select.select([connection], [], [], 0)
-        return bool(readable and connection.recv(1, socket.MSG_PEEK) == b"")
-    except (ConnectionResetError, BrokenPipeError, OSError):
-        return True
 
 
 def _cancel_http(st):
@@ -1011,107 +988,6 @@ def _parse_tools(body):
     return tools
 
 
-def _parse_tool_choice(body, tools):
-    """解析 ``tool_choice``；返回 ``(mode, choice_name)``。
-
-    mode 只有 ``auto`` / ``none`` / ``required``；``{"type":"function",...}`` 等价于
-    ``required`` + 指定函数名。未提供时按 OpenAI 语义：有 tools 则 auto，否则 none。
-    """
-    raw = body.get("tool_choice")
-    names = {((tool or {}).get("function") or {}).get("name")
-             for tool in (tools or []) if isinstance(tool, dict)}
-    if raw is None:
-        return ("auto" if tools else "none"), None
-    if isinstance(raw, str):
-        value = raw.strip().lower()
-        if value == "none":
-            return "none", None
-        if value == "auto":
-            return "auto", None
-        if value == "required":
-            if not tools:
-                raise ValueError("tool_choice=\"required\" 需要同时提供非空 tools")
-            return "required", None
-        raise ValueError(f"不支持的 tool_choice：{raw!r}（可选 auto/none/required，"
-                         f"或 {{\"type\":\"function\",\"function\":{{\"name\":...}}}}）")
-    if isinstance(raw, dict):
-        if raw.get("type") != "function":
-            raise ValueError(f"不支持的 tool_choice.type：{raw.get('type')!r}"
-                             f"（只支持 function）")
-        function = raw.get("function")
-        if not isinstance(function, dict):
-            raise ValueError("tool_choice.function 必须是对象")
-        name = function.get("name")
-        if not isinstance(name, str) or not name:
-            raise ValueError("tool_choice.function.name 必须是非空字符串")
-        if not tools:
-            raise ValueError(f"tool_choice 指定了函数 {name!r}，但请求没有 tools")
-        if name not in names:
-            raise ValueError(f"tool_choice 指定的函数 {name!r} 不在 tools 里"
-                             f"（现有：{sorted(n for n in names if n)}）")
-        return "required", name
-    raise ValueError("'tool_choice' 必须是字符串或 {type:function,...} 对象")
-
-
-def _parse_parallel_tool_calls(body):
-    """校验 ``parallel_tool_calls``；它只是客户端意图，不改变约束语法。
-
-    调用数量由语法决定（hermes 语法本身允许多个连续调用）。为 ``false`` 去改写语法会让
-    「约束」与「--no-path-constraints 只解析」两条路径行为分叉，故这里只校验与记录。
-    """
-    raw = body.get("parallel_tool_calls")
-    if raw is None:
-        return True
-    if not isinstance(raw, bool):
-        raise ValueError("'parallel_tool_calls' 必须是布尔值")
-    return raw
-
-
-def _parse_response_format(body):
-    """解析 ``response_format``；返回 ``{"name","schema"}`` 或 None。
-
-    - ``{"type":"text"}``：普通文本，等价于不传；
-    - ``{"type":"json_schema","json_schema":{"name","schema"}}``：整段输出约束为一个
-      符合 schema 的 JSON 值；
-    - ``json_object`` 暂不支持：没有 schema 就无法约束，只能算提示词约定，不属于
-      "约束解码"语义，明确 400 让客户端改用 json_schema。
-    """
-    raw = body.get("response_format")
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ValueError("'response_format' 必须是对象")
-    kind = raw.get("type")
-    if kind == "text":
-        return None
-    if kind == "json_object":
-        raise ValueError(
-            "暂不支持 response_format=json_object：请改用 "
-            "{\"type\":\"json_schema\",\"json_schema\":{\"name\":...,\"schema\":{...}}}")
-    if kind != "json_schema":
-        raise ValueError(f"不支持的 response_format.type：{kind!r}"
-                         f"（可选 text/json_schema）")
-    definition = raw.get("json_schema")
-    if not isinstance(definition, dict):
-        raise ValueError("response_format.json_schema 必须是对象")
-    schema = definition.get("schema")
-    if not isinstance(schema, dict):
-        raise ValueError("response_format.json_schema.schema 必须是 JSON 对象")
-    name = definition.get("name") or "response"
-    if not isinstance(name, str) or not name:
-        raise ValueError("response_format.json_schema.name 必须是非空字符串")
-    return {"name": name, "schema": schema}
-
-
-def _reject_tool_fields(body, mode):
-    """工具字段只属于 chat/completions；completions 端点明确 400 而不是静默忽略。"""
-    if mode == "chat":
-        return
-    for field in ("tools", "tool_choice", "parallel_tool_calls"):
-        if body.get(field) is not None:
-            raise ValueError(f"'{field}' 只支持 /v1/chat/completions")
-
-
 def _request_tool_fields(body, mode):
     """一次解析全部工具/结构化输出字段（非法组合抛 ValueError，由调用方转 400）。"""
     _reject_tool_fields(body, mode)
@@ -1120,16 +996,6 @@ def _request_tool_fields(body, mode):
     parallel_calls = _parse_parallel_tool_calls(body)
     response_format = _parse_response_format(body)
     return tools, tool_mode, choice_name, response_format, parallel_calls
-
-
-def _chat_template_kwargs(body):
-    """``chat_template_kwargs`` 必须原样透传给模板；这里只做类型校验。"""
-    kwargs = body.get("chat_template_kwargs")
-    if kwargs is None:
-        return {}
-    if not isinstance(kwargs, dict):
-        raise ValueError("'chat_template_kwargs' 必须是对象")
-    return dict(kwargs)
 
 
 def _constraint_kind(tools, tool_mode, response_format):
@@ -1312,75 +1178,6 @@ def _completion_prompt_ids(body):
     raise ValueError("invalid 'prompt'")
 
 
-def _preview(body, mode, limit=40):
-    if mode == "chat":
-        content = next((m.get("content") for m in reversed(body.get("messages") or [])
-                        if m.get("role") == "user"), "")
-    else:
-        content = body.get("prompt") or ""
-    if isinstance(content, list):
-        content = "".join(i.get("text", "") for i in content if isinstance(i, dict))
-    if not isinstance(content, str):
-        return ""
-    flat = " ".join(content.split())
-    return flat[:limit] + ("…" if len(flat) > limit else "")
-
-
-def _openai_body(req_id, model, mode, content, finish_reason, usage, message=None):
-    """非流式响应体；chat 的 message 由调用方按解析结果组装（含 tool_calls）。"""
-    if mode == "chat":
-        return {
-            "id": req_id,
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "message": message or {"role": "assistant", "content": content},
-                "finish_reason": finish_reason,
-            }],
-            "usage": usage,
-        }
-    return {
-        "id": req_id,
-        "object": "text_completion",
-        "created": int(time.time()),
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "text": content,
-            "finish_reason": finish_reason,
-        }],
-        "usage": usage,
-    }
-
-
-def _chunk(req_id, model, mode, delta_text="", finish_reason=None, role=False,
-           delta=None, tool_calls=None):
-    """SSE 数据块；chat 用 delta（角色/正文/工具调用），completion 用 text。"""
-    choice = {"index": 0, "finish_reason": finish_reason}
-    if mode == "completion":
-        # Completions 的 SSE 文本直接位于 choice；delta 是 Chat 的字段。
-        choice["text"] = delta_text
-    elif delta is not None:
-        choice["delta"] = delta
-    elif role:
-        choice["delta"] = {"role": "assistant"}
-    elif tool_calls is not None:
-        choice["delta"] = {"tool_calls": tool_calls}
-    elif delta_text:
-        choice["delta"] = {"content": delta_text}
-    else:
-        choice["delta"] = {}
-    return {
-        "id": req_id,
-        "object": "chat.completion.chunk" if mode == "chat" else "text_completion",
-        "created": int(time.time()),
-        "model": model,
-        "choices": [choice],
-    }
-
-
 def _parse_result(text, tools=None, response_format=None):
     """工具请求才解析协议；普通请求返回 None，response_format 保留原始 JSON 文本。"""
     if response_format is not None:
@@ -1388,132 +1185,6 @@ def _parse_result(text, tools=None, response_format=None):
     if tools is None:
         return None
     return parse_output(text, _resolved_protocol, tools=tools)
-
-
-def _assistant_message(content, parsed):
-    """组装 OpenAI 的 assistant message；值为 None 的字段按惯例省略。"""
-    if parsed is None:
-        return {"role": "assistant", "content": content}
-    message = {"role": "assistant", "content": parsed.content}
-    if parsed.reasoning_content:
-        message["reasoning_content"] = parsed.reasoning_content
-    if parsed.tool_calls:
-        message["tool_calls"] = parsed.tool_calls
-    return message
-
-
-def _needs_buffered_stream(tools, response_format):
-    """有 tools / response_format 的请求按「协议感知」解码（不是逐 token 明文流）。
-
-    模型原生协议标记（``<tool_call>`` / ``<function ...>`` / DeepSeek 专用 token）绝不能
-    当 content 流给客户端。具体分两条路：
-    - **增量流式**（默认命中 hermes + think-off + 无自定义 stop + 无约束）：正文边生成边发，
-      标记一出现就停发（``flashengine.streaming.HermesTextStream``）；
-    - **整段缓冲**：其余协议/配置（xml_function、deepseek_v3、response_format、自定义 stop、
-      禁词或路径约束）先跑完整段再按解析结果发，见 ``_generate`` 的 ``buffered`` 分支。
-    """
-    return bool(tools) or response_format is not None
-
-
-def _tool_call_deltas(tool_calls):
-    """每个 tool_call 两条 delta：①id/type/name（arguments 空串）②完整 arguments。"""
-    deltas = []
-    for index, call in enumerate(tool_calls):
-        function = call.get("function") or {}
-        deltas.append({"tool_calls": [{
-            "index": index,
-            "id": call.get("id"),
-            "type": call.get("type") or "function",
-            "function": {"name": function.get("name") or "", "arguments": ""},
-        }]})
-        # 第二条一次给完整字符串：客户端拼出的 arguments 与非流式逐字节一致，也不会
-        # 出现「半截 JSON」被提前解析。
-        deltas.append({"tool_calls": [{
-            "index": index,
-            "function": {"arguments": function.get("arguments") or "{}"},
-        }]})
-    return deltas
-
-
-def _split_stream_content(text, min_piece=8):
-    """把缓冲好的正文按句切成若干 delta；片段太碎就并回上一段。"""
-    if not text:
-        return []
-    pieces = []
-    start = 0
-    for index, char in enumerate(text):
-        if char in "。！？!?\n" and index + 1 - start >= min_piece:
-            pieces.append(text[start:index + 1])
-            start = index + 1
-    if start < len(text):
-        rest = text[start:]
-        if pieces and len(rest) < min_piece:
-            pieces[-1] += rest
-        else:
-            pieces.append(rest)
-    return pieces or [text]
-
-
-def _buffered_stream_chunks(req_id, model, mode, parsed, finish_reason):
-    """缓冲后的流式序列：角色首块 → （思考段）→ 正文或 tool_calls → finish 块。"""
-    chunks = []
-    content = parsed.content if parsed is not None else None
-    if mode == "chat":
-        chunks.append(_chunk(req_id, model, mode, role=True))
-        if parsed is not None and parsed.reasoning_content:
-            chunks.append(_chunk(req_id, model, mode,
-                                 delta={"reasoning_content": parsed.reasoning_content}))
-        if parsed is not None and parsed.tool_calls:
-            for delta in _tool_call_deltas(parsed.tool_calls):
-                chunks.append(_chunk(req_id, model, mode, delta=delta))
-        elif content:
-            for piece in _split_stream_content(content):
-                chunks.append(_chunk(req_id, model, mode, delta={"content": piece}))
-    elif content:
-        for piece in _split_stream_content(content):
-            chunks.append(_chunk(req_id, model, mode, delta_text=piece))
-    chunks.append(_chunk(req_id, model, mode, finish_reason=finish_reason))
-    return chunks
-
-
-
-def _parse_multipart_form(content_type, raw):
-    """解析 multipart/form-data（只依赖标准库 email）。
-
-    Python 3.12 已移除 ``cgi``，这里用 ``email.parser.BytesParser``：给原始 body
-    补一个 Content-Type 头，解析成 MIME 多段，再逐段取字段名/文件名。文本字段按
-    声明的 charset 解码（默认 utf-8），``file`` 字段（或带 filename 的段）一律
-    按原始字节保存——音频必须交给 ``decode_audio_bytes`` 解码，不能当文本。
-
-    返回 ``(fields: dict[str, str], files: dict[str, bytes])``；格式错误抛
-    ``ValueError``（调用方转 400）。
-    """
-    if not content_type:
-        raise ValueError("缺少 Content-Type（需要 multipart/form-data）")
-    if not content_type.lower().startswith("multipart/form-data"):
-        raise ValueError("Content-Type 必须是 multipart/form-data")
-    if "boundary=" not in content_type:
-        raise ValueError("multipart/form-data 缺少 boundary")
-    preamble = (f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n").encode("utf-8")
-    message = BytesParser(policy=_email_policy.default).parsebytes(preamble + raw)
-    if not message.is_multipart():
-        raise ValueError("multipart body 解析失败：不是多段内容")
-    fields, files = {}, {}
-    for part in message.iter_parts():
-        name = part.get_param("name", header="content-disposition")
-        if not name:
-            continue
-        payload = part.get_payload(decode=True) or b""
-        filename = part.get_filename()
-        if name == "file" or filename is not None:
-            files[name] = payload
-        else:
-            charset = part.get_content_charset() or "utf-8"
-            try:
-                fields[name] = payload.decode(charset, "replace").strip()
-            except LookupError:
-                fields[name] = payload.decode("utf-8", "replace").strip()
-    return fields, files
 
 
 def _format_asr_transcription(text, language=None):
@@ -2298,7 +1969,7 @@ def _build_parser():
     独立成函数是为了让 host 侧契约测试能在没有 torch 的环境里校验参数面
     （``RuntimeSettings.server_arguments`` 生成的参数必须始终被这个 parser 接受）。
     """
-    parser = argparse.ArgumentParser(description="FlashEngine OpenAI-compatible server (TP=1)")
+    parser = argparse.ArgumentParser(description="FlashEngine OpenAI-compatible server")
     parser.add_argument("model", nargs="?")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="0.0.0.0")
@@ -2306,7 +1977,6 @@ def _build_parser():
     parser.add_argument("--api-key-env", default="FLASHENGINE_API_KEY",
                         help="从该环境变量读取 API key（优先于 --api-key 之外的空值），"
                              "避免密钥出现在命令行与进程表里")
-    parser.add_argument("--kv-blocks", type=int, default=None, help="固定可分配 KV 页数，默认按显存预算计算")
     parser.add_argument("--decode-linear-backend", choices=LINEAR_BACKENDS,
                         default=None,
                         help="单 token FP16 Linear 的候选与对照开关（仅 ascend310p 生效；"
@@ -2314,18 +1984,14 @@ def _build_parser():
     parser.add_argument("--greedy-backend", choices=GREEDY_BACKENDS, default=None,
                         help="greedy 归约位置（仅 ascend310p 生效；不指定则沿用 "
                              "LITEQ_GREEDY_BACKEND 或后端默认 npu）")
+    parser.add_argument("--cpu-threads", type=int, default=None,
+                        help="主机侧 CPU 线程数（LITEQ_CPU_THREADS）")
+    parser.add_argument("--pa-graph-update", choices=("auto", "0", "1"), default=None,
+                        help="FLASHENGINE_ACLGRAPH_PA_UPDATE 覆盖")
     # 多 LoRA：可重复传入；请求体的 model 字段填适配器名即可路由到对应适配器。
     parser.add_argument("--reserve-output", type=int, default=512)
     parser.add_argument("--tool-protocol", default="auto", choices=("auto",) + PROTOCOLS,
                         help="模型原生工具调用协议；auto = 按 chat template 探测（默认）")
-    path_group = parser.add_mutually_exclusive_group()
-    path_group.add_argument("--enable-path-constraints", action="store_true",
-                            dest="enable_path_constraints",
-                            help="开启结构化约束解码（工具/JSON Schema）")
-    path_group.add_argument("--no-path-constraints", action="store_false",
-                            dest="enable_path_constraints",
-                            help="关闭约束解码：工具/JSON 请求退化为「不约束、只解析」")
-    parser.set_defaults(enable_path_constraints=_ENGINE_DEFAULTS["enable_path_constraints"])
     parser.add_argument("--max-tools", type=int, default=64,
                         help="单个请求的 tools 数量上限，默认 64")
     parser.add_argument("--asr-max-tokens", type=int, default=256,
@@ -2369,6 +2035,12 @@ def main(argv=None):
         os.environ["LITEQ_DECODE_LINEAR_BACKEND"] = args.decode_linear_backend
     if args.greedy_backend is not None:
         os.environ["LITEQ_GREEDY_BACKEND"] = args.greedy_backend
+    if args.cpu_threads is not None:
+        if args.cpu_threads < 1:
+            parser.error("--cpu-threads 必须为正整数")
+        os.environ["LITEQ_CPU_THREADS"] = str(args.cpu_threads)
+    if args.pa_graph_update is not None:
+        os.environ["FLASHENGINE_ACLGRAPH_PA_UPDATE"] = args.pa_graph_update
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _terminate_gracefully)
 
@@ -2397,13 +2069,7 @@ def main(argv=None):
 
     from scripts import engine_kwargs
     kwargs, lora_modules = engine_kwargs(args)
-    kwargs.update(model=args.model, enable_prefix_cache=enable_prefix_cache,
-                  dflash_max_spec_context=args.dflash_max_spec_context,
-                  enable_path_constraints=_enable_path_constraints,
-                  recurrent_snapshot_stride=args.recurrent_snapshot_stride,
-                  fp16_only=args.fp16_only)
-    if args.kv_blocks is not None:
-        kwargs["num_kvcache_blocks"] = args.kv_blocks
+    kwargs["model"] = args.model
     engine = LLM(**kwargs)
     if os.environ.get("FE_DIAG_REQUIRE_PREFIX_CACHE") == "1":
         assert engine.config.enable_prefix_cache and engine.scheduler.block_manager.enable_prefix_cache, "prefix cache not active"

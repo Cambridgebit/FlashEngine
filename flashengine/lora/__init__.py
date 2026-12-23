@@ -19,7 +19,16 @@ from flashengine.lora.context import (
     get_active_mask,
     set_active_mask,
 )
-from flashengine.lora.manager import LoRAManager
+
+
+def __getattr__(name):
+    # LoRAManager 依赖 torch/模型层；配置与路由掩码保持无 torch 可导入，
+    # 这样 HTTP 参数解析和主机侧测试不必加载设备运行时。
+    if name == "LoRAManager":
+        from flashengine.lora.manager import LoRAManager
+        return LoRAManager
+    raise AttributeError(name)
+
 
 __all__ = [
     "LoRAConfig",

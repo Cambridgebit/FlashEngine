@@ -1,7 +1,7 @@
 """单一驱动线程使用的公开请求句柄、取消和快照接口。"""
 
 import math
-from flashengine.engine.sequence import Sequence, SequenceStatus
+from flashengine.engine.sequence import Sequence
 from flashengine.sampling_params import SamplingParams
 
 
@@ -138,22 +138,9 @@ class EngineRequests:
         return normalized
 
     def cancel_request(self, request):
-        """须与 step 在同一线程串行调用；同时释放 partial prefill 和投机状态。"""
+        """须与 step 在同一线程串行调用；释放由调度器统一管理。"""
         seq_id = request.seq_id if isinstance(request, Sequence) else request
-        scheduler = self.scheduler
-        seq = next((s for s in (*scheduler.waiting, *scheduler.running) if s.seq_id == seq_id), None)
-        if seq is None:
-            return False
-        self._on_preempt_release(seq)
-        scheduler.block_manager.deallocate(seq)
-        for queue in (scheduler.waiting, scheduler.running):
-            try:
-                queue.remove(seq)
-            except ValueError:
-                pass
-        seq.status = SequenceStatus.FINISHED
-        seq.finish_reason = "cancelled"
-        return True
+        return self.scheduler.cancel(seq_id)
 
     def request_snapshot(self, seq, offset=0):
         """返回拥有独立存储的增量；句柄由调用方持有，引擎不积累已完成请求。"""

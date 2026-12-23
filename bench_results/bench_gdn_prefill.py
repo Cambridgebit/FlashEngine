@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, "/data2/flashengine_proj/FlashEngine")
-import flashengine.models.qwen3_5 as m
+import flashengine.layers.gdn_ops as m
 
 torch.npu.set_device(0)
 
