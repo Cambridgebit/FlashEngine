@@ -3,7 +3,6 @@ import os
 import pickle
 import time
 import traceback
-from collections import OrderedDict
 from itertools import accumulate
 
 import torch
@@ -15,7 +14,6 @@ from flashengine.backends.graph import DecodeGraphPlan
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
 
 from flashengine.config import Config
-from flashengine.engine.block_manager import BlockManager
 from flashengine.engine.graph_meta import (
     MetaBlob, bucket_for, decode_blob_layout, graph_buckets_for, pad_decode_meta,
     refill_ids, reset_spec_padding, spec_blob_layout,
@@ -208,8 +206,10 @@ class ModelRunner:
             )
         self.spec_hidden: dict[int, torch.Tensor] = {}
         self.spec_carry: dict[int, tuple[torch.Tensor, int]] = {}
-        self.df_prefix_snapshot_stats = {"saved": 0, "restored": 0, "evicted": 0}
-        self._df_prefix_snapshot_bytes = 0
+        from flashengine.speculative.block_state import BlockDraftWorkspace
+        from flashengine.speculative.prefix_cache import DraftPrefixCache
+        self.block_draft_state = BlockDraftWorkspace(config.max_num_seqs)
+        self.draft_prefix_cache = DraftPrefixCache(self)
         _env_sample = os.environ.get("FLASHENGINE_GRAPH_SAMPLE")
         self.graph_sample = (
             self.world_size == 1
@@ -319,17 +319,6 @@ class ModelRunner:
                         raise RuntimeError("Backend cannot allocate independent paged draft KV")
                     for attn, (key, value) in zip(draft_attns, ring_layers):
                         attn.k_cache, attn.v_cache = key, value
-                if not self.dflash_paged or self._df_ring is not None:
-                    self._df_prefix_snapshots = OrderedDict()
-                    self._df_prefix_snapshot_limit = 1 << 30  # 1 GiB host RAM
-                self._df_prefix_partial = {}
-                self._df_prefix_hash_cursor = {}
-                self._df_pad_ctx_slot = config.max_num_seqs
-                self.draft_ctx_slots: dict[int, int] = {}
-                self._df_ctx_free = set(range(config.max_num_seqs))
-                self._df_prefix_restored: set[int] = set()
-                self.spec_ctx_pending: dict[int, torch.Tensor | None] = {}
-                self._df_pending_buffers = {}
         self.startup_stats["draft_init_s"] = time.perf_counter() - draft_init_t0
         # decode_roles=True 让后端按模块用途给 LinearBase 打标（供 selective 线性算子），
         # 默认后端忽略该形参，行为与主项目现状一致。
@@ -646,8 +635,7 @@ class ModelRunner:
         for key in ("rounds", "committed", "accepted"):
             self.spec_accept_stats[key] = 0
         self.spec_accept_stats["positions"] = [0] * self.config.spec_num_tokens
-        for key in self.df_prefix_snapshot_stats:
-            self.df_prefix_snapshot_stats[key] = 0
+        self.draft_prefix_cache.reset_stats()
         if self.state_runtime:
             for key in self.state_runtime.prefix_stats:
                 self.state_runtime.prefix_stats[key] = 0
@@ -728,10 +716,7 @@ class ModelRunner:
                              for name, row in self._readback_profile_stats.items()
                              if row[0]},
             },
-            "draft_prefix": {
-                **self.df_prefix_snapshot_stats,
-                "bytes": self._df_prefix_snapshot_bytes,
-            },
+            "draft_prefix": self.draft_prefix_cache.snapshot_stats(),
         }
 
     def graph_buckets(self):
@@ -954,13 +939,8 @@ class ModelRunner:
             self.state_runtime.clear()
         if self.config.spec_is_block_draft:
             # Reclaim draft context slots held by warmup-only sequences.
-            self.spec_ctx_pending.clear()
-            self._df_pending_buffers.clear()
-            self._df_prefix_restored.clear()
-            self._df_prefix_partial.clear()
-            self._df_prefix_hash_cursor.clear()
-            self.draft_ctx_slots.clear()
-            self._df_ctx_free = set(range(self.config.max_num_seqs))
+            self.block_draft_state.clear()
+            self.draft_prefix_cache.clear_requests()
 
     def allocate_kv_cache(self):
         config = self.config
@@ -1899,10 +1879,7 @@ class ModelRunner:
         if block_draft:
             for i, seq in enumerate(seqs):
                 source = g['v_aux'][i * rows:(i + 1) * rows]
-                buf = self._df_pending_buffers.get(seq.seq_id)
-                if buf is None:
-                    buf = torch.empty_like(source)
-                    self._df_pending_buffers[seq.seq_id] = buf
+                buf = self.block_draft_state.pending_buffer(seq.seq_id, source)
                 buf.copy_(source)
         if profile:
             t_stage = time.perf_counter()
@@ -1919,7 +1896,7 @@ class ModelRunner:
             results.append(row[:count])
             base = i * rows
             if block_draft:
-                self.spec_ctx_pending[seq.seq_id] = self._df_pending_buffers[seq.seq_id][:count]
+                self.block_draft_state.publish_pending(seq.seq_id, count)
             else:
                 self.spec_carry[seq.seq_id] = (g['carry_seed'][i:i + 1].clone(), row[rows + 1])
                 self.spec_hidden[seq.seq_id] = g['v_aux'][base + count - 1:base + count].clone()
@@ -2004,19 +1981,6 @@ class ModelRunner:
         return results
 
 
-    def _df_ctx_get_or_alloc(self, seq: Sequence) -> int:
-        slot = self.draft_ctx_slots.get(seq.seq_id)
-        if slot is None:
-            try:
-                slot = self._df_ctx_free.pop()
-            except KeyError:
-                raise RuntimeError(
-                    "Draft-context slots are exhausted; live sequences exceeded "
-                    f"max_num_seqs={self.config.max_num_seqs}."
-                ) from None
-            self.draft_ctx_slots[seq.seq_id] = slot
-        return slot
-
     def draft_prefix_tail_validator(self):
         if self._df_ring is not None and self.config.enable_prefix_cache:
             return self._longest_draft_prefix
@@ -2026,76 +1990,7 @@ class ModelRunner:
         return self._df_ring.longest_restorable_prefix(
             candidates, self.has_dflash_prefix_snapshot, state_validator)
 
-    def _save_ring_prefix_block(self, block_id, block_hash, aux):
-        size = aux.numel() * aux.element_size()
-        if self.has_dflash_prefix_snapshot(block_id, block_hash):
-            return
-        old = self._df_prefix_snapshots.pop(block_id, None)
-        if old is not None:
-            self._df_prefix_snapshot_bytes -= old[3]
-        if size > self._df_prefix_snapshot_limit:
-            return
-        while self._df_prefix_snapshot_bytes + size > self._df_prefix_snapshot_limit:
-            _, evicted = self._df_prefix_snapshots.popitem(last=False)
-            self._df_prefix_snapshot_bytes -= evicted[3]
-            self.df_prefix_snapshot_stats["evicted"] += 1
-        # Publish an event-backed host snapshot. Readers wait for this copy
-        # before touching its data. No device-wide synchronization on commit.
-        event = None
-        if (aux.is_cuda and getattr(getattr(self, "backend", None),
-                                    "supports_async_prefix_snapshots", False)):
-            host = torch.empty(aux.shape, dtype=aux.dtype, device="cpu", pin_memory=True)
-            host.copy_(aux.detach(), non_blocking=True)
-            event = self.backend.new_readback_event()
-            event.record()
-        else:
-            host = aux.detach().to("cpu", copy=True)
-        self._df_prefix_snapshots[block_id] = (block_hash, host, event, size)
-        self._df_prefix_snapshot_bytes += size
-        self.df_prefix_snapshot_stats["saved"] += 1
 
-    @torch.inference_mode()
-    def _save_ring_prefix_aux(self, seq, aux, start=None):
-        if not self.config.enable_prefix_cache or not seq.block_table or getattr(seq, "skip_prefix_cache", False):
-            return
-        start = seq.num_cached_tokens if start is None else start
-        end = start + aux.size(0)
-        page = self.block_size
-        first = max(0, self._df_ring.prefix_start(end) - page)
-        partial = self._df_prefix_partial.pop(seq.seq_id, None)
-        count, h = self._df_prefix_hash_cursor.get(seq.seq_id, (0, -1))
-        if end // page > start // page:
-            if count != start // page:
-                h = -1
-                for i in range(start // page):
-                    h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
-                count = start // page
-            for i in range(count, end // page):
-                h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
-                begin, stop = i * page, (i + 1) * page
-                if begin < first or stop <= start:
-                    continue
-                if begin < start:
-                    if partial is None or partial[0] != begin or partial[1] != start - begin:
-                        continue
-                    buf = partial[2]
-                    buf[start - begin:].copy_(aux[:stop - start])
-                    piece = buf
-                else:
-                    piece = aux[begin - start:stop - start]
-                self._save_ring_prefix_block(seq.block_table[i], h, piece)
-            self._df_prefix_hash_cursor[seq.seq_id] = (end // page, h)
-        tail_begin = end // page * page
-        if tail_begin < end:
-            lo = max(start, tail_begin)
-            if tail_begin < start:
-                if partial is None or partial[0] != tail_begin or partial[1] != start - tail_begin:
-                    return
-                buf = partial[2]
-            else:
-                buf = aux.new_empty((page, *aux.shape[1:]))
-            buf[lo - tail_begin:end - tail_begin].copy_(aux[lo - start:])
-            self._df_prefix_partial[seq.seq_id] = (tail_begin, end - tail_begin, buf)
 
     @torch.inference_mode()
     def tp_commit_spec_prefix(self, seq, start, end):
@@ -2108,15 +2003,15 @@ class ModelRunner:
             return
         if not self.config.spec_is_block_draft:
             return
-        pending = self.spec_ctx_pending.get(seq.seq_id)
+        pending = self.block_draft_state.pending(seq.seq_id)
         if pending is not None:
             if self._df_ring is not None:
-                self._save_ring_prefix_aux(seq, pending[:end - start], start)
+                self.draft_prefix_cache.save_ring_aux(seq, pending[:end - start], start)
             elif end // self.block_size > start // self.block_size:
                 # Accepted auxiliary rows must become draft KV before the
                 # shared physical page can be published to another request.
                 positions = torch.arange(start, end, dtype=torch.int64, device=self.device)
-                slot = self.draft_ctx_slots[seq.seq_id]
+                slot = self.block_draft_state.slots[seq.seq_id]
                 if self.dflash_paged:
                     slots = torch.tensor([self._slot_of(seq, i) for i in range(start, end)],
                                          dtype=self.backend.graph_slot_mapping_dtype(), device=self.device)
@@ -2135,104 +2030,16 @@ class ModelRunner:
         if self.state_runtime is not None:
             self.state_runtime.commit_verify_prefix(seq, start, end)
 
-    def _project_ring_context(self, aux, positions, slot, start):
-        if not aux.size(0):
-            return
-        if self.dflash_paged:
-            slots = torch.tensor(
-                [self._df_ring.physical_slot(slot, pos)
-                 for pos in range(start, start + aux.size(0))],
-                dtype=self.backend.graph_slot_mapping_dtype(), device="cpu",
-                pin_memory=_PIN_MEMORY,
-            ).to(self.device, non_blocking=True)
-        else:
-            slots = torch.full((aux.size(0),), slot, dtype=torch.int64, device=self.device)
-        self.draft_model.project_context_kv(aux, positions, slots)
 
-    def _restore_ring_prefix(self, seq, slot):
-        end = seq.num_cached_tokens
-        if not end:
-            return
-        begin = self._df_ring.prefix_start(end)
-        h = -1
-        chunks = []
-        for i in range(end // self.block_size):
-            h = BlockManager.compute_hash(seq.block(i), h, getattr(seq, "lora_id", 0))
-            if i * self.block_size < begin:
-                continue
-            block_id = seq.block_table[i]
-            if not self.has_dflash_prefix_snapshot(block_id, h):
-                raise RuntimeError("Draft ring prefix missing after cache admission")
-            _, snapshot, ready, _ = self._df_prefix_snapshots[block_id]
-            if ready is not None:
-                ready.synchronize()
-            chunks.append(snapshot)
-            self._df_prefix_snapshots.move_to_end(block_id)
-            self.df_prefix_snapshot_stats["restored"] += 1
-        self._df_prefix_hash_cursor[seq.seq_id] = (end // self.block_size, h)
-        if chunks:
-            aux = torch.cat(chunks, dim=0).to(self.device)
-            positions = torch.arange(begin, end, dtype=torch.int64, device=self.device)
-            self._project_ring_context(aux, positions, slot, begin)
 
     def has_dflash_prefix_snapshot(self, block_id: int, block_hash: int) -> bool:
-        snapshot = self._df_prefix_snapshots.get(block_id)
-        return snapshot is not None and snapshot[0] == block_hash
+        return self.draft_prefix_cache.has_snapshot(block_id, block_hash)
 
     def save_dflash_prefix_snapshots(self, seqs: list[Sequence]) -> None:
-        if self.dflash_paged or not self.config.enable_prefix_cache:
-            return
-        for seq in seqs:
-            if not seq.block_table or seq.seq_id not in self.draft_ctx_slots:
-                continue
-            slot = self.draft_ctx_slots[seq.seq_id]
-            block_hash = -1
-            # 分块 prefill 只保存已经投影的完整块，不能缓存尚未写入的草稿 KV。
-            computed = seq.num_cached_tokens + seq.num_scheduled_tokens
-            for i in range(computed // self.block_size):
-                block_hash = BlockManager.compute_hash(
-                    seq.block(i), block_hash, getattr(seq, "lora_id", 0))
-                block_id = seq.block_table[i]
-                if self.has_dflash_prefix_snapshot(block_id, block_hash):
-                    continue
-                begin = i * self.block_size
-                end = begin + self.block_size
-                k = self.draft_model.ctx_k_cache[slot, begin:end].to("cpu").contiguous()
-                v = self.draft_model.ctx_v_cache[slot, begin:end].to("cpu").contiguous()
-                size = (k.numel() * k.element_size() + v.numel() * v.element_size())
-                old = self._df_prefix_snapshots.pop(block_id, None)
-                if old is not None:
-                    self._df_prefix_snapshot_bytes -= old[3]
-                if size > self._df_prefix_snapshot_limit:
-                    continue
-                while self._df_prefix_snapshot_bytes + size > self._df_prefix_snapshot_limit:
-                    _, evicted = self._df_prefix_snapshots.popitem(last=False)
-                    self._df_prefix_snapshot_bytes -= evicted[3]
-                    self.df_prefix_snapshot_stats["evicted"] += 1
-                self._df_prefix_snapshots[block_id] = (block_hash, k, v, size)
-                self._df_prefix_snapshot_bytes += size
-                self.df_prefix_snapshot_stats["saved"] += 1
+        self.draft_prefix_cache.save_dense(seqs)
 
     def _restore_dflash_prefix(self, seq: Sequence, slot: int) -> None:
-        if self._df_ring is not None:
-            self._restore_ring_prefix(seq, slot)
-            return
-        if not seq.num_cached_tokens or self.dflash_paged:
-            return
-        block_hash = -1
-        for i in range(seq.num_cached_tokens // self.block_size):
-            block_hash = BlockManager.compute_hash(
-                seq.block(i), block_hash, getattr(seq, "lora_id", 0))
-            block_id = seq.block_table[i]
-            if not self.has_dflash_prefix_snapshot(block_id, block_hash):
-                raise RuntimeError("DFlash prefix snapshot missing after cache admission")
-            _, k, v, _ = self._df_prefix_snapshots[block_id]
-            self._df_prefix_snapshots.move_to_end(block_id)
-            begin = i * self.block_size
-            end = begin + self.block_size
-            self.draft_model.ctx_k_cache[slot, begin:end].copy_(k)
-            self.draft_model.ctx_v_cache[slot, begin:end].copy_(v)
-            self.df_prefix_snapshot_stats["restored"] += 1
+        self.draft_prefix_cache.restore(seq, slot)
 
     def _prefill_profile_mark(self, name, start):
         self.backend.synchronize()
@@ -2271,35 +2078,36 @@ class ModelRunner:
             # Otherwise a large prefill for the first request can evict a
             # snapshot already promised to another request in this batch.
             for seq in seqs:
-                if seq.seq_id in self._df_prefix_restored:
+                if self.draft_prefix_cache.was_restored(seq.seq_id):
                     continue
                 if self.dflash_paged and not seq.block_table:
                     continue
-                slot = self._df_ctx_get_or_alloc(seq)
-                self._restore_dflash_prefix(seq, slot)
-                self._df_prefix_restored.add(seq.seq_id)
+                slot = self.block_draft_state.slot_for(seq.seq_id)
+                self.draft_prefix_cache.restore(seq, slot)
+                self.draft_prefix_cache.mark_restored(seq.seq_id)
         for i, seq in enumerate(seqs):
             if (self.dflash_paged
                     and (not seq.block_table
                          or not self.draft_model.layers[0].self_attn.k_cache.numel())):
-                self.spec_ctx_pending[seq.seq_id] = None
+                self.block_draft_state.set_pending(seq.seq_id, None)
                 continue
-            slot = self._df_ctx_get_or_alloc(seq)
-            if seq.seq_id not in self._df_prefix_restored:
-                self._restore_dflash_prefix(seq, slot)
-                self._df_prefix_restored.add(seq.seq_id)
+            slot = self.block_draft_state.slot_for(seq.seq_id)
+            if not self.draft_prefix_cache.was_restored(seq.seq_id):
+                self.draft_prefix_cache.restore(seq, slot)
+                self.draft_prefix_cache.mark_restored(seq.seq_id)
             p0, p1 = offsets[i], offsets[i + 1]
             if self._df_ring is not None:
                 start = seq.num_cached_tokens
                 end = start + p1 - p0
-                self._save_ring_prefix_aux(seq, aux[p0:p1])
+                self.draft_prefix_cache.save_ring_aux(seq, aux[p0:p1])
                 # Project only the tail that can still be observed after this
                 # chunk. No duplicate modulo destinations even for long prefill.
                 trim = max(0, self._df_ring.prefix_start(end) - start)
-                self._project_ring_context(aux[p0 + trim:p1], positions[p0 + trim:p1],
-                                           slot, start + trim)
+                self.draft_prefix_cache.project_ring_context(
+                    aux[p0 + trim:p1], positions[p0 + trim:p1],
+                    slot, start + trim)
                 if end == seq.num_tokens:
-                    self.spec_ctx_pending[seq.seq_id] = None
+                    self.block_draft_state.set_pending(seq.seq_id, None)
                 continue
             if self.dflash_paged:
                 start = seq.num_cached_tokens
@@ -2317,7 +2125,7 @@ class ModelRunner:
                 aux[p0:p1], positions[p0:p1],
                 context_slots)
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
-                self.spec_ctx_pending[seq.seq_id] = None
+                self.block_draft_state.set_pending(seq.seq_id, None)
         if profile:
             self._prefill_profile_mark("draft_project", mark_t)
         return token_ids
@@ -2478,10 +2286,10 @@ class ModelRunner:
         for i, seq in enumerate(seqs):
             l1_value = len(seq) - 1
             l1[i] = l1_value
-            p = self.spec_ctx_pending.get(seq.seq_id)
+            p = self.block_draft_state.pending(seq.seq_id)
             pending_count = 0 if p is None else p.size(0)
             c[i] = pending_count
-            cs[i] = self.draft_ctx_slots[seq.seq_id]
+            cs[i] = self.block_draft_state.slots[seq.seq_id]
             start = l1_value - pending_count
             total_lens[i] = l1_value + query_rows
             for j in range(rows):
@@ -2535,7 +2343,7 @@ class ModelRunner:
         lengths = blob.view_i64('df_total_lens')[:bs]
         if self._df_ring is not None:
             ring = self._df_ring
-            pad_block = self._df_pad_ctx_slot * ring.pages
+            pad_block = self.block_draft_state.pad_ctx_slot * ring.pages
             buffers = self._df_ring_host_buffers.get(bs)
             if buffers is None:
                 buffers = (torch.empty((bs, ring.pages), dtype=torch.int64, device="cpu"),
@@ -2568,7 +2376,7 @@ class ModelRunner:
         buf = g['df_ctx_aux']
         buf[:bs * rows].zero_()
         for i, seq in enumerate(seqs):
-            p = self.spec_ctx_pending.pop(seq.seq_id, None)
+            p = self.block_draft_state.take_pending(seq.seq_id)
             if p is not None:
                 buf[i * rows:i * rows + p.size(0)].copy_(p)
 
@@ -2841,15 +2649,16 @@ class ModelRunner:
             blob.view_i64('df_ctx_pos', (M, rows))[:] = pad_positions
             if self._df_ring is not None:
                 blob.view_i64('df_l1').zero_()
-                blob.view_i64('df_ctxslot').fill_(self._df_pad_ctx_slot)
+                blob.view_i64('df_ctxslot').fill_(self.block_draft_state.pad_ctx_slot)
             if self.dflash_paged:
                 draft_pad_slots = pad_slots
                 if self._df_ring is not None:
-                    draft_pad_slots = pad_positions + self._df_pad_ctx_slot * self._df_ring.capacity
+                    draft_pad_slots = pad_positions + self.block_draft_state.pad_ctx_slot * self._df_ring.capacity
                     blob.view_i64('df_query_slots', (M, rows))[:] = draft_pad_slots
                 blob.view_i64('df_ctx_phys_slots', (M, rows))[:] = draft_pad_slots
             else:
-                blob.view_i64('df_ctx_phys_slots', (M, rows)).fill_(self._df_pad_ctx_slot)
+                blob.view_i64('df_ctx_phys_slots', (M, rows)).fill_(
+                    self.block_draft_state.pad_ctx_slot)
             blob.view_i64('df_total_lens').fill_(self._df_query_rows())
             for bs in self.spec_graph_bs:
                 self._prepare_df_paged_windows(bs, pad_block, graph=True)
@@ -2870,7 +2679,7 @@ class ModelRunner:
             dflash_paged=bool(block_draft and self.dflash_paged),
             has_ring=bool(block_draft and self._df_ring is not None),
             ring_capacity=self._df_ring.capacity if self._df_ring is not None else 0,
-            df_pad_ctx_slot=self._df_pad_ctx_slot if block_draft else 0,
+            df_pad_ctx_slot=self.block_draft_state.pad_ctx_slot if block_draft else 0,
             df_query_rows=self._df_query_rows() if block_draft else 0,
         )
 

@@ -48,15 +48,8 @@ class BlockDraftRuntime(SpecRuntime):
     def drop_state(self, seq_id):
         super().drop_state(seq_id)
         runner = self.runner
-        runner.spec_ctx_pending.pop(seq_id, None)
-        if hasattr(runner, "_df_pending_buffers"):
-            runner._df_pending_buffers.pop(seq_id, None)
-        runner._df_prefix_partial.pop(seq_id, None)
-        runner._df_prefix_hash_cursor.pop(seq_id, None)
-        runner._df_prefix_restored.discard(seq_id)
-        slot = runner.draft_ctx_slots.pop(seq_id, None)
-        if slot is not None:
-            runner._df_ctx_free.add(slot)
+        runner.block_draft_state.release(seq_id)
+        runner.draft_prefix_cache.drop_request(seq_id)
 
     def after_prefill(self, seqs):
         if not self.runner.dflash_paged and self.runner._df_ring is None:
