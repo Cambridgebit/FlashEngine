@@ -44,6 +44,7 @@ import time
 import unicodedata
 
 import numpy as np
+from flashengine.asr_processor import audio_kwargs
 
 AUDIO_SAMPLE_RATE = 16000
 
@@ -130,30 +131,6 @@ def character_error_rate(reference, hypothesis):
 # ----------------------------------------------------------------------------
 # processor.build() → 引擎 audio 参数
 # ----------------------------------------------------------------------------
-def audio_kwargs(built):
-    """从 ``AsrProcessor.build()`` 的返回里取出引擎 ``audio=`` 需要的字段。
-
-    设计文档 §3.1/§3.3：build() 返回 input_ids / audio_span / num_audio_tokens /
-    mel / valid_frames / language；引擎侧只认去掉 ``input_ids`` 的那份，且会校验
-    mel 是二维、valid_frames>=1、audio_span 落在 prompt 内、num_audio_tokens 与
-    span 长度一致。这里显式挑字段（而不是 del），避免顺手把 build 新增的调试字段
-    传进引擎。
-    """
-    needed = ("mel", "valid_frames", "audio_span", "num_audio_tokens")
-    missing = [k for k in needed if k not in built]
-    if missing:
-        raise ValueError(f"AsrProcessor.build() 返回缺少字段: {missing}")
-    span = tuple(built["audio_span"])
-    if len(span) != 2:
-        raise ValueError(f"audio_span 应为 (start, end)，实际 {built['audio_span']!r}")
-    audio = {"mel": built["mel"],
-             "valid_frames": int(built["valid_frames"]),
-             "audio_span": span,
-             "num_audio_tokens": int(built["num_audio_tokens"])}
-    if audio["num_audio_tokens"] != span[1] - span[0]:
-        raise ValueError("num_audio_tokens 与 audio_span 长度不一致: "
-                         f"{audio['num_audio_tokens']} vs {span[1] - span[0]}")
-    return audio
 
 
 def parse_transcription(processor, text):
