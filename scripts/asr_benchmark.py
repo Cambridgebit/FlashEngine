@@ -299,7 +299,7 @@ def run_batch(engine, requests, sampling_params):
             if finished[seq.seq_id] is None and seq.is_finished:
                 finished[seq.seq_id] = now - t0
 
-    eos = engine.scheduler.eos
+    eos = engine.eos_token_id
     out = []
     for seq in seqs:
         t_done = finished[seq.seq_id] or (time.perf_counter() - t0)

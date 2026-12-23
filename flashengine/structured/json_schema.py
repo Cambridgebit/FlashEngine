@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 
 from flashengine.constraints import Utf8Tracker
-from flashengine.structured.machines import DONE, PENDING, DoneWith, Segment
+from flashengine.structured.machines import DONE, PENDING, Segment
 
 # JSON 字符串内容里不允许直接出现的字节：控制字符、引号、反斜杠（后两者另走语法分支）。
 _STRING_FORBIDDEN = frozenset(range(0x20)) | {0x22, 0x5C}
@@ -128,7 +128,6 @@ class _Compiler:
     def _resolve(self, ref, path, depth):
         if not isinstance(ref, str) or not ref.startswith("#"):
             raise ValueError(f"{self.name}：只支持本地 $ref（以 # 开头），收到 {ref!r}")
-        target = self.root if ref == "#" else self.defs
         if ref == "#":
             if self.root.get("$ref") == "#":
                 raise ValueError(f"{self.name}：不支持递归 schema（$ref 指向自身）")

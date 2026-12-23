@@ -17,7 +17,6 @@ from __future__ import annotations
 from flashengine.structured.json_schema import JsonValue, compile_schema, text_literals
 from flashengine.structured.machines import (
     END,
-    AltLiteral,
     FreeText,
     Grammar,
     Literal,

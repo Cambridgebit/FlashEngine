@@ -473,7 +473,7 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
         else:
             raise ValueError(f"mel 期望 [128,T] 或 [B,128,T]，收到 {tuple(mel.shape)}")
 
-        num_mel_bins, total_frames = mel.shape[1], mel.shape[2]
+        total_frames = mel.shape[2]
         # 右侧补零到 chunk 整数倍（processor 已补时此处是 no-op）
         pad = (-total_frames) % chunk_len
         if pad:

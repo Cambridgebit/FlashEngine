@@ -4,7 +4,6 @@ import os
 import traceback
 
 import torch
-import torch.distributed as dist
 
 from flashengine.backends.graph import DecodeGraphExecutor, DecodeGraphPlan
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY

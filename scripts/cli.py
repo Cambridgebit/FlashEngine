@@ -86,46 +86,104 @@ def add_engine_arguments(parser, *, server=False):
         parser.add_argument("--" + flag, type=int, default=default)
 
 
-def engine_kwargs(args):
-    kwargs = dict(
-        enforce_eager=args.eager, tensor_parallel_size=args.tensor_parallel_size, backend=args.backend,
-        max_model_len=args.max_model_len, max_num_seqs=args.max_num_seqs,
-        max_num_batched_tokens=args.max_num_batched_tokens,
-        enable_chunked_prefill=not args.disable_chunked_prefill,
-        max_num_partial_prefills=args.max_num_partial_prefills,
-        gpu_memory_utilization=args.gpu_mem_util,
-        enable_prefix_cache=not args.no_prefix_cache,
-        recurrent_prefix_cache_bytes=args.recurrent_prefix_cache_mb * 2**20,
-        draft_window_size=args.draft_window_size,
-        spec_model=args.spec_model, spec_num_tokens=args.spec_num_tokens,
-        dflash_max_spec_context=args.dflash_max_spec_context,
-        recurrent_snapshot_stride=args.recurrent_snapshot_stride,
-        fp16_only=args.fp16_only,
-        enable_constraints=args.enable_constraints,
-        constraint_ignore_spaces=args.constraint_ignore_spaces,
-        enable_path_constraints=args.enable_path_constraints,
-        device_ids=args.device_ids or tuple(range(args.device, args.device + args.tensor_parallel_size)), memory_budget_bytes=args.memory_budget_mib * 2**20,
-        device_memory_reserve_bytes=args.device_reserve_mib * 2**20,
-        memory_workspace_bytes=args.memory_workspace_mib * 2**20,
-        graph_memory_reserve_bytes=args.graph_reserve_mib * 2**20)
-    if args.dtype:
-        kwargs["dtype"] = args.dtype
-    if args.block_size is not None:
-        kwargs["kvcache_block_size"] = args.block_size
-    if args.num_kvcache_blocks is not None:
-        kwargs["num_kvcache_blocks"] = args.num_kvcache_blocks
-    if args.banned_words is not None:
-        kwargs["banned_words"] = args.banned_words
+def _pick(args, name, fallback):
+    value = getattr(args, name, None)
+    return fallback if value is None else value
+
+
+def _mib(args, name, fallback_bytes):
+    return int(_pick(args, name, fallback_bytes // 2**20)) * 2**20
+
+
+def settings_from_cli_args(args, base=None):
+    """? argparse ????? RuntimeSettings??????? settings.engine_kwargs ???"""
+    from dataclasses import replace
+    from flashengine.runtime import RuntimeSettings
+
+    base = base or getattr(args, "_runtime_config", None) or RuntimeSettings()
     modules = []
-    for item in args.lora_module:
+    for item in getattr(args, "lora_module", ()) or ():
         name, sep, path = item.partition("=")
         if not sep or not name or not path:
             raise SystemExit(f"--lora-module requires NAME=PATH, got {item!r}")
         modules.append((name, path))
-    if modules:
-        kwargs.update(enable_lora=True, max_loras=args.max_loras,
-                      max_lora_rank=args.max_lora_rank, lora_modules=tuple(modules))
-    return kwargs, modules
+    modules = tuple(modules)
+    tp = int(_pick(args, "tensor_parallel_size", base.tensor_parallel_size))
+    device_ids = getattr(args, "device_ids", ())
+    device_ids = (tuple(device_ids) if device_ids else
+                  tuple(range(int(_pick(args, "device", 0)),
+                              int(_pick(args, "device", 0)) + tp)))
+    values = dict(
+        model=args.model,
+        backend=_pick(args, "backend", base.backend),
+        precision=_pick(args, "dtype", base.precision),
+        quantization=base.quantization,
+        fp16_only=bool(_pick(args, "fp16_only", base.fp16_only)),
+        max_model_len=int(_pick(args, "max_model_len", base.max_model_len)),
+        max_num_seqs=int(_pick(args, "max_num_seqs", base.max_num_seqs)),
+        max_num_batched_tokens=int(_pick(args, "max_num_batched_tokens",
+                                         base.max_num_batched_tokens)),
+        max_num_partial_prefills=int(_pick(args, "max_num_partial_prefills",
+                                           base.max_num_partial_prefills)),
+        enable_chunked_prefill=not bool(_pick(args, "disable_chunked_prefill",
+                                               not base.enable_chunked_prefill)),
+        enable_prefix_cache=not bool(_pick(args, "no_prefix_cache",
+                                           not base.enable_prefix_cache)),
+        enable_constraints=bool(_pick(args, "enable_constraints", base.enable_constraints)),
+        banned_words=_pick(args, "banned_words", base.banned_words),
+        constraint_ignore_spaces=bool(_pick(args, "constraint_ignore_spaces",
+                                            base.constraint_ignore_spaces)),
+        enable_path_constraints=bool(_pick(args, "enable_path_constraints",
+                                           base.enable_path_constraints)),
+        tool_protocol=_pick(args, "tool_protocol", base.tool_protocol),
+        max_tools=int(_pick(args, "max_tools", base.max_tools)),
+        gpu_memory_utilization=float(_pick(args, "gpu_mem_util",
+                                           base.gpu_memory_utilization)),
+        kvcache_block_size=int(_pick(args, "block_size", base.kvcache_block_size)),
+        num_kvcache_blocks=int(_pick(args, "num_kvcache_blocks", base.num_kvcache_blocks)),
+        enforce_eager=bool(_pick(args, "eager", base.enforce_eager)),
+        spec_model=_pick(args, "spec_model", base.spec_model),
+        spec_num_tokens=int(_pick(args, "spec_num_tokens", base.spec_num_tokens)),
+        dflash_max_spec_context=int(_pick(args, "dflash_max_spec_context",
+                                          base.dflash_max_spec_context)),
+        draft_window_size=int(_pick(args, "draft_window_size", base.draft_window_size)),
+        tensor_parallel_size=tp, device_ids=device_ids,
+        max_pending_requests=base.max_pending_requests,
+        recurrent_prefix_cache_bytes=_mib(args, "recurrent_prefix_cache_mb",
+                                          base.recurrent_prefix_cache_bytes),
+        recurrent_snapshot_stride=int(_pick(args, "recurrent_snapshot_stride",
+                                            base.recurrent_snapshot_stride)),
+        hccl_port=base.hccl_port, shm_name=base.shm_name,
+        memory_budget_bytes=_mib(args, "memory_budget_mib", base.memory_budget_bytes),
+        device_memory_reserve_bytes=_mib(args, "device_reserve_mib",
+                                         base.device_memory_reserve_bytes),
+        memory_workspace_bytes=_mib(args, "memory_workspace_mib",
+                                    base.memory_workspace_bytes),
+        graph_memory_reserve_bytes=_mib(args, "graph_reserve_mib",
+                                        base.graph_memory_reserve_bytes),
+        enable_lora=bool(modules),
+        max_loras=int(_pick(args, "max_loras", base.max_loras)),
+        max_lora_rank=int(_pick(args, "max_lora_rank", base.max_lora_rank)),
+        lora_modules=modules,
+        decode_linear_backend=_pick(args, "decode_linear_backend",
+                                    base.decode_linear_backend),
+        greedy_backend=_pick(args, "greedy_backend", base.greedy_backend),
+        cpu_threads=int(_pick(args, "cpu_threads", base.cpu_threads)),
+        pa_graph_update=_pick(args, "pa_graph_update", base.pa_graph_update),
+        host=_pick(args, "host", base.host),
+        port=int(_pick(args, "port", base.port)),
+        temperature=float(_pick(args, "temperature", base.temperature)),
+        top_p=float(_pick(args, "top_p", base.top_p)),
+        top_k=int(_pick(args, "top_k", base.top_k)),
+        max_tokens=int(_pick(args, "max_tokens", base.max_tokens)),
+        enable_thinking=(not bool(args.no_think) if hasattr(args, "no_think")
+                         else base.enable_thinking),
+        reserve_output=int(_pick(args, "reserve_output", base.reserve_output)),
+        stats_interval=float(_pick(args, "stats_interval", base.stats_interval)),
+        web_ui=(not bool(args.no_ui) if hasattr(args, "no_ui") else base.web_ui),
+        api_key_env=_pick(args, "api_key_env", base.api_key_env),
+    )
+    return replace(base, **values)
 
 def parse_args(parser, argv=None):
     """Apply JSON defaults once; explicit command-line options win."""
@@ -137,6 +195,7 @@ def parse_args(parser, argv=None):
     if prelim.config:
         from flashengine.runtime import RuntimeSettings
         cfg = RuntimeSettings.load(prelim.config)
+        args_base = cfg
         if cfg.precision not in ("auto", "float16", "bfloat16"):
             parser.error("CLI precision must be auto, float16 or bfloat16")
         data = cfg.as_dict()
@@ -173,8 +232,11 @@ def parse_args(parser, argv=None):
             defaults[dest] = data[key] // 2**20
         parser.set_defaults(**{k: v for k, v in defaults.items()
                                if any(a.dest == k for a in parser._actions)})
-        cfg.apply_environment()
+    else:
+        args_base = None
     args = parser.parse_args(argv)
+    if args_base is not None:
+        args._runtime_config = args_base
     args.model = args.model_override or args.model
     if not args.model:
         parser.error("model directory is required (positional, --model or --config)")

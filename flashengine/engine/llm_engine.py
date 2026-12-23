@@ -7,7 +7,6 @@ from dataclasses import fields
 from time import perf_counter
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
-import torch.multiprocessing as mp
 import torch.distributed as dist
 
 from flashengine.config import Config, collect_eos_token_ids
@@ -84,11 +83,11 @@ class LLMEngine(EngineRequests):
         # stall HCCL init and desynchronize weight page-cache access.
         tp_size = int(config_kwargs.get("tensor_parallel_size", 1) or 1)
         if tp_size > 1:
-            from flashengine.backends import detect_backend
+            from flashengine.backends import backend_supports, detect_backend
             requested = config_kwargs.get("backend", "auto")
             backend_name = (detect_backend() if requested in (None, "", "auto")
                             else str(requested).lower())
-            if backend_name == "ascend310p":
+            if backend_supports(backend_name, "supports_early_tp_workers"):
                 device_ids = tuple(config_kwargs.get("device_ids", ()) or ())
                 if not device_ids:
                     device_ids = tuple(range(tp_size))
@@ -560,9 +559,54 @@ class LLMEngine(EngineRequests):
     def is_finished(self):
         return self.scheduler.is_finished()
 
+    @property
+    def eos_token_id(self):
+        return getattr(self.config, "eos", None)
+
+    @property
+    def eos_token_ids(self) -> tuple[int, ...]:
+        ids = tuple(getattr(self.config, "eos_ids", ()) or ())
+        if ids:
+            return ids
+        eos = self.eos_token_id
+        return (eos,) if eos is not None else ()
+
+    @property
+    def preemption_count(self) -> int:
+        return self.scheduler.stats["preemptions"]
+
+    def lora_slot_map(self) -> dict[str, int]:
+        """已注册 LoRA 适配器的公开名称到槽位映射。"""
+        manager = getattr(getattr(self, "model_runner", None), "lora", None)
+        if manager is None:
+            return {}
+        return {
+            name: manager.slot_of(name)
+            for name, _ in getattr(self.config, "lora_modules", ())
+        }
+
+    def scheduler_snapshot(self) -> dict:
+        """调度与 KV 的公开只读观测，不向调用方暴露内部容器。"""
+        block_manager = self.scheduler.block_manager
+        return {
+            "scheduler": self.scheduler.get_stats(),
+            "cache": {
+                **block_manager.get_prefix_stats(),
+                "used_blocks": len(block_manager.used_block_ids),
+                "total_blocks": len(block_manager.blocks),
+                # 会话租约 / 深度加权驱逐的命中计数（BS=1 Agent 负载观测用）。
+                "evict": block_manager.get_evict_stats(),
+                "lease": {
+                    "ttl_s": block_manager.lease_ttl,
+                    "trunk_blocks": block_manager.lease_trunk_blocks,
+                    "depth_alpha": block_manager.depth_alpha,
+                },
+            },
+        }
+
     def runtime_snapshot(self) -> dict:
         runner = self.model_runner.runtime_snapshot()
-        block_manager = self.scheduler.block_manager
+        observed = self.scheduler_snapshot()
         return {
             "memory": self.model_runner.memory_snapshot(),
             "engine": {
@@ -582,19 +626,8 @@ class LLMEngine(EngineRequests):
                 "tensor_parallel_size": self.config.tensor_parallel_size,
                 "spec_model": self.config.spec_model,
             },
-            "scheduler": self.scheduler.get_stats(),
-            "cache": {
-                **block_manager.get_prefix_stats(),
-                "used_blocks": len(block_manager.used_block_ids),
-                "total_blocks": len(block_manager.blocks),
-                # 会话租约 / 深度加权驱逐的命中计数（BS=1 Agent 负载观测用）。
-                "evict": block_manager.get_evict_stats(),
-                "lease": {
-                    "ttl_s": block_manager.lease_ttl,
-                    "trunk_blocks": block_manager.lease_trunk_blocks,
-                    "depth_alpha": block_manager.depth_alpha,
-                },
-            },
+            "scheduler": observed["scheduler"],
+            "cache": observed["cache"],
             **runner,
         }
 

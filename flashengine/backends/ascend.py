@@ -29,6 +29,11 @@ class Ascend310PBackend(
     supports_spec = True
     supports_spec_graph = True
     supports_prefix_cache_attn = False
+    supports_native_decode_graph = True
+    supports_early_tp_workers = True
+    supports_early_target_optimize = True
+    supports_decode_linear_tuning = True
+    supports_w8a8sc = True
     supports_paged_context_attn = True
     supports_splitfuse = False
     supports_moe = True

@@ -80,6 +80,14 @@ class BackendBase(ABC):
     supports_greedy_graph_variants = False
     supports_dflash_dense_varlen = False
     supports_async_prefix_snapshots = False
+    # ???????????????????????????
+    supports_native_decode_graph = False
+    supports_early_tp_workers = False
+    supports_early_target_optimize = False
+    supports_flashinfer_verify_sampler = False
+    supports_graph_timing = False
+    supports_decode_linear_tuning = False
+    supports_w8a8sc = False
     # recurrent 前缀快照放设备侧还是主机侧。CUDA 有异步锁页 D2H（False）；
     # 310P 的 D2H 是阻塞的（块边界各拷一次 49 MiB），改为设备内 D2D 拷贝。
     prefix_snapshots_on_device = False

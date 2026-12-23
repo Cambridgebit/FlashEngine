@@ -110,101 +110,9 @@ def _require_model(settings, command):
         raise ValueError(f"{command} 需要本地模型目录：请通过 --config 的 model 字段或 --model 提供")
 
 
-def _common_engine_arguments(settings):
-    """生成服务端与串行基准共用的 argv，避免两套参数映射再次分叉。"""
-    arguments = [
-        settings.model,
-        "--backend", settings.backend,
-        "--max-model-len", str(settings.max_model_len),
-        "--max-num-seqs", str(settings.max_num_seqs),
-        "--max-num-batched-tokens", str(settings.max_num_batched_tokens),
-        "--max-num-partial-prefills", str(settings.max_num_partial_prefills),
-        "--gpu-mem-util", str(settings.gpu_memory_utilization),
-        "--block-size", str(settings.kvcache_block_size),
-        "--spec-model", settings.spec_model,
-        "--spec-num-tokens", str(settings.spec_num_tokens),
-        "--dflash-max-spec-context", str(settings.dflash_max_spec_context),
-        "--recurrent-snapshot-stride", str(settings.recurrent_snapshot_stride),
-        "--temperature", str(settings.temperature),
-        "--top-p", str(settings.top_p),
-        "--top-k", str(settings.top_k),
-        "--recurrent-prefix-cache-mb", str(settings.recurrent_prefix_cache_bytes // (1024 * 1024)),
-        "--tensor-parallel-size", str(settings.tensor_parallel_size),
-        "--prefix-cache" if settings.enable_prefix_cache else "--no-prefix-cache",
-        "--enable-constraints" if settings.enable_constraints else "--no-enable-constraints",
-        "--banned-words", json.dumps(settings.banned_words, ensure_ascii=False),
-        "--constraint-ignore-spaces" if settings.constraint_ignore_spaces
-        else "--no-constraint-ignore-spaces",
-        "--enable-path-constraints" if settings.enable_path_constraints
-        else "--no-path-constraints",
-    ]
-    if settings.precision != "auto":
-        arguments += ["--dtype", settings.precision]
-    if settings.num_kvcache_blocks >= 0:
-        arguments += ["--kv-blocks", str(settings.num_kvcache_blocks)]
-    if settings.device_ids:
-        arguments += ["--device-ids", ",".join(str(i) for i in settings.device_ids)]
-    for name, path in settings.lora_modules:
-        arguments += ["--lora-module", f"{name}={path}"]
-    # 显存预算以字节保存，服务与基准统一按 MiB 透传。
-    for field, flag in (("memory_budget_bytes", "--memory-budget-mib"),
-                        ("device_memory_reserve_bytes", "--device-reserve-mib"),
-                        ("memory_workspace_bytes", "--memory-workspace-mib"),
-                        ("graph_memory_reserve_bytes", "--graph-reserve-mib")):
-        arguments += [flag, str(getattr(settings, field) // (1024 * 1024))]
-    for enabled, flag in ((settings.enforce_eager, "--eager"),
-                          (not settings.enable_chunked_prefill, "--disable-chunked-prefill"),
-                          (not settings.enable_thinking, "--no-think"),
-                          (settings.fp16_only, "--fp16-only")):
-        if enabled:
-            arguments.append(flag)
-    return arguments
-
-
-def server_arguments(settings):
-    """把统一设置翻译成 HTTP 服务的命令行参数（不复制调度/流式实现）。"""
-    arguments = [
-        *_common_engine_arguments(settings),
-        "--host", settings.host,
-        "--port", str(settings.port),
-        "--decode-linear-backend", settings.decode_linear_backend,
-        "--greedy-backend", settings.greedy_backend,
-        "--cpu-threads", str(settings.cpu_threads),
-        "--pa-graph-update", settings.pa_graph_update,
-        "--reserve-output", str(settings.reserve_output),
-        "--stats-interval", str(settings.stats_interval),
-        "--api-key-env", settings.api_key_env,
-        "--tool-protocol", settings.tool_protocol,
-        "--max-tools", str(settings.max_tools),
-    ]
-    if not settings.web_ui:
-        arguments.append("--no-ui")
-    return arguments
-
-
-def benchmark_arguments(settings, args):
-    """把统一设置翻译成既有串行基准的命令行（不复制计时/统计实现）。"""
-    if settings.precision not in ("auto", "float16", "bfloat16"):
-        raise ValueError("基准只支持 precision=auto/float16/bfloat16")
-    arguments = [
-        *_common_engine_arguments(settings),
-        "--max-tokens", str(settings.max_tokens),
-    ]
-    # 基准独占开关（不在 RuntimeSettings 里）：未显式给出时沿用基准自身默认。
-    for name, flag in (("questions", "--questions"), ("category", "--category"),
-                       ("num_prompts", "--num-prompts"), ("num_repeats", "--num-repeats"),
-                       ("seed", "--seed"), ("warmup", "--warmup")):
-        value = getattr(args, name, None)
-        if value is not None:
-            arguments += [flag, str(value)]
-    return arguments
-
-
 def synchronize(engine):
-    """压测/计时边界同步设备（主项目暂无 ``LLMEngine.synchronize()`` 的公开入口）。"""
-    backend = getattr(getattr(engine, "model_runner", None), "backend", None)
-    if backend is not None and hasattr(backend, "synchronize"):
-        backend.synchronize()
+    """压测/计时边界同步设备。"""
+    engine.synchronize()
 
 
 def generate(settings, args):
@@ -303,7 +211,7 @@ def main(argv=None):
         if args.command == "benchmark":
             _require_model(settings, "benchmark")
             from scripts.benchmark import main as bench
-            return bench(benchmark_arguments(settings, args)) or 0
+            return bench(settings=settings, options=args) or 0
         if args.command == "serve":
             _require_model(settings, "serve")
             if settings.tensor_parallel_size != 1:
@@ -311,12 +219,7 @@ def main(argv=None):
                     "HTTP 服务只支持同进程 TP=1；请在配置里设 tensor_parallel_size=1，"
                     "或改用 generate/scripts.benchmark 做多卡验证")
             from scripts.openai_server import main as serve
-            extra = []
-            if getattr(args, "raw_log", None):
-                extra += ["--raw-log", args.raw_log]
-            if getattr(args, "webui", None):
-                extra += ["--webui", args.webui]
-            return serve(server_arguments(settings) + extra) or 0
+            return serve(settings=settings, server_options=args) or 0
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"FRAMEWORK_ERROR {exc}", file=sys.stderr, flush=True)
         return 1

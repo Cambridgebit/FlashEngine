@@ -14,7 +14,7 @@ from transformers import AutoConfig
 
 from flashengine.backends import detect_backend, get_backend, validate_backend_identity
 from flashengine.config_schema import (
-    BACKENDS, DTYPES, GREEDY_BACKENDS, LINEAR_BACKENDS, EngineConfigFields,
+    DTYPES, GREEDY_BACKENDS, LINEAR_BACKENDS, EngineConfigFields,
 )
 from flashengine.constraints import normalize_banned_words, resolve_constraint_words
 from flashengine.models.registry import resolve_target_model
@@ -146,7 +146,7 @@ class Config(EngineConfigFields):
         self.backend_impl = get_backend(requested_backend)
         if _profile:
             _mark("backend_get")
-        if (self.backend_impl.name != "ascend310p"
+        if (not self.backend_impl.supports_decode_linear_tuning
                 and (self.decode_linear_backend != "functional" or self.greedy_backend != "npu")):
             # 仅告警不失败：这两个开关只作用于 310P，其它后端保持既有行为。
             print("[FlashEngine] decode_linear_backend/greedy_backend 仅对 ascend310p 生效，"
@@ -365,7 +365,7 @@ class Config(EngineConfigFields):
             self.quant_method = "w8a8"
             if any(key.endswith(".weight") and scheme == "W8A8SC"
                    for key, scheme in self.quant_scheme.items()):
-                if (self.backend_impl.name != "ascend310p" or self.target_adapter.name != "qwen3"
+                if (not self.backend_impl.supports_w8a8sc or self.target_adapter.name != "qwen3"
                         or self.tensor_parallel_size != 1):
                     raise NotImplementedError("W8A8SC requires a Qwen3 dense target on Ascend310P TP=1")
             self.hf_config.quant_scheme = self.quant_scheme

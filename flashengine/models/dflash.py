@@ -310,7 +310,6 @@ class DFlashDraftModel(nn.Module):
                       sample_from_anchor: bool = False,
                       paged_windows: dict | None = None) -> torch.Tensor:
         n = last_token_ids.size(0)
-        k = rows - 1
         anchor = self.embed_tokens(last_token_ids)                         # [n, h]
         embeds = torch.cat([anchor.unsqueeze(1),
                             self._mask_embed.expand(n, rows - 1, -1)], dim=1)

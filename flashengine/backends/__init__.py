@@ -60,3 +60,17 @@ def get_backend(requested: str | None = None):
         )
 
     return _backend
+
+
+def backend_supports(requested: str, capability: str) -> bool:
+    """???????????????????????????"""
+    name = detect_backend() if requested in (None, "", "auto") else requested.lower()
+    if name == "cuda":
+        from .cuda import CUDABackend as cls
+    elif name == "corex":
+        from .corex import CoreXBackend as cls
+    elif name == "ascend310p":
+        from .ascend import Ascend310PBackend as cls
+    else:
+        return False
+    return bool(getattr(cls, capability, False))

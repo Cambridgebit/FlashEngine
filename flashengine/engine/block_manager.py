@@ -1,6 +1,5 @@
 import os
 import time
-from collections import deque
 from itertools import islice, repeat
 import xxhash
 import numpy as np

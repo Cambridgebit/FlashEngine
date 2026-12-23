@@ -1,19 +1,19 @@
 """Separate target context graph coverage from draft KV shape."""
-def context_buckets(full, backend, ring, ladder=None):
+def context_buckets(full, ring, ladder=None):
     if full <= 0:
         raise ValueError("max_model_len must be positive")
     # One full target graph for the bounded CUDA drafter. Explicit ladders
     # still permit narrower target graphs if measurements justify them.
     if ladder is None:
-        ladder = "" if backend in ("cuda", "corex", "ascend310p") and ring else "2048"
+        ladder = "" if ring else "2048"
     widths = sorted({int(x) for x in ladder.split(",") if x.strip()})
     return [w for w in widths if 0 < w < full] + [full]
 
 
-def capture_full_context(buckets, backend, override=None):
+def capture_full_context(buckets, override=None):
     if not buckets[:-1]:
         return True
-    return (backend in ("cuda", "corex", "ascend310p")) if override is None else override == "1"
+    return True if override is None else override == "1"
 
 
 def ascend_graph_page_budget(max_model_len, page_size, *, legacy, override=None):

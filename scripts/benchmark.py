@@ -6,7 +6,7 @@ import time
 
 from tqdm import tqdm
 
-from scripts.cli import add_engine_arguments, engine_kwargs, parse_args
+from scripts.cli import add_engine_arguments, parse_args
 import random
 
 def load_prompts(path, category, num, seed):
@@ -59,7 +59,7 @@ def run_seqs(llm, requests):
                 seen[seq.seq_id] = done
     wall = time.perf_counter() - t0
     output_counts, engine_counts = [], []
-    eos = llm.scheduler.eos
+    eos = llm.eos_token_id
     for seq in seqs:
         engine_counts.append(seq.num_completion_tokens)
         # 兼容历史统计：主输出计数不含主 EOS；固定长度口径另读 engine_counts。
@@ -128,7 +128,7 @@ def measure(llm, prompt, output_tokens):
     from flashengine import SamplingParams
     params = SamplingParams(temperature=0.0, max_tokens=output_tokens, ignore_eos=True)
     llm.reset_measurement_stats()
-    preempt0 = llm.scheduler.stats["preemptions"]
+    preempt0 = llm.preemption_count
     llm.synchronize()
     t0 = time.perf_counter()
     seq = llm.add_request(prompt, params)
@@ -164,7 +164,7 @@ def measure(llm, prompt, output_tokens):
         "context_limited_rounds": graph.get("context_limited_rounds", 0),
         "draft_page_limit_rounds": graph.get("draft_page_limit_rounds", 0),
         "graph_replay_rate": replay / (replay + eager) if replay + eager else None,
-        "preemptions": llm.scheduler.stats["preemptions"] - preempt0,
+        "preemptions": llm.preemption_count - preempt0,
         "cached_prompt_tokens": seq.num_cached_tokens,
         "prefill_hit_blocks": seq.prefix_cache_hit_blocks,
         "prefill_query_tokens": seq.prefill_query_tokens,
@@ -215,21 +215,57 @@ def _build_parser():
     return parser
 
 
-def main(argv=None):
-    args = parse_args(_build_parser(), argv)
+def _benchmark_args_from_settings(parser, settings, options=None):
+    """Framework 直接提供 RuntimeSettings 时，仅补齐基准专属参数。"""
+    args = parser.parse_args([])
+    args.model = settings.model
+    args.backend = settings.backend
+    args.spec_model = settings.spec_model
+    args.draft_window_size = settings.draft_window_size
+    args.temperature = settings.temperature
+    args.top_p = settings.top_p
+    args.top_k = settings.top_k
+    args.no_think = not settings.enable_thinking
+    args.max_tokens = settings.max_tokens
+    args.questions = getattr(options, "questions", None) or "bench_data/question.jsonl"
+    args.category = getattr(options, "category", None) or "coding"
+    value = getattr(options, "num_prompts", None)
+    args.num_prompts = 10 if value is None else value
+    value = getattr(options, "num_repeats", None)
+    args.num_repeats = 1 if value is None else value
+    value = getattr(options, "seed", None)
+    args.seed = 0 if value is None else value
+    value = getattr(options, "warmup", None)
+    args.warmup = 5 if value is None else value
+    args.ignore_eos = bool(getattr(options, "ignore_eos", False))
+    args.output = getattr(options, "output", None)
+    args.lengths = getattr(options, "lengths", None)
+    return args
+
+
+def main(argv=None, *, settings=None, options=None):
+    parser = _build_parser()
+    if settings is None:
+        args = parse_args(parser, argv)
+    else:
+        args = _benchmark_args_from_settings(parser, settings, options)
 
 
     # 先给一行反馈：torch/torch_npu 导入在板卡上需 ~20s，期间没有任何输出。
     print("[FlashEngine] Importing runtime (torch / torch_npu / transformers, "
           "may take ~20s on Ascend boards) ...", flush=True)
 
-    from flashengine import LLM, SamplingParams
-
+    if settings is None:
+        from scripts.cli import settings_from_cli_args
+        settings = settings_from_cli_args(args)
+    settings.apply_environment()
+    from flashengine import SamplingParams
+    from flashengine.runtime import create_engine
     qs = None if args.lengths else load_prompts(args.questions, args.category, args.num_prompts, args.seed)
     thinking = "off" if args.no_think else "on(default)"
 
-    kwargs, lora_modules = engine_kwargs(args)
-    llm = LLM(args.model, **kwargs)
+    lora_modules = list(settings.lora_modules)
+    llm = create_engine(settings)
     if args.lengths:
         try:
             run_long_context(llm, args)
