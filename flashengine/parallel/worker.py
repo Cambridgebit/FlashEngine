@@ -1,13 +1,7 @@
 """Local worker lifecycle and control-plane dispatch."""
 def spawn_socket_workers(tensor_parallel_size, device_ids, model, config_kwargs,
                          shm_name, hccl_port, processes, events):
-    """Spawn Ascend TP worker subprocesses without waiting for readiness.
-
-    Called before the main process builds its Config so worker interpreter /
-    torch_npu imports overlap main backend initialization; each worker builds
-    its own Config before signalling ready, keeping both ranks aligned for
-    HCCL init and model loading.
-    """
+    'Spawn Ascend TP worker subprocesses without waiting for readiness.'
     from flashengine.engine.tp_worker import TPWorker
     for rank in range(1, int(tensor_parallel_size)):
         proc = TPWorker(device_ids[rank], (

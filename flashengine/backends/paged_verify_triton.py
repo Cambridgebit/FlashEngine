@@ -1,9 +1,4 @@
-"""Paged grouped-query split-KV target verify, experimental on CoreX.
-
-No historical KV packing or per-query page expansion. One program handles
-one KV head and all its query rows for a sequence partition. FP32 online
-softmax statistics are merged in a second kernel. Full causal history.
-"""
+'Paged grouped-query split-KV target verify, experimental on CoreX.'
 import torch
 import triton
 import triton.language as tl
@@ -94,7 +89,6 @@ def attention(q, k, v, context, scale, *, hnd):
     if width > context.block_tables.shape[1] * page:
         raise ValueError("Verify graph exceeds the page table")
     group = heads // kvh
-    # Bound temporary storage by using 512-token partitions or larger.
     part = max(512, triton.cdiv(width, 128 * 64) * 64)
     splits = triton.cdiv(width, part)
     out = torch.empty_like(q, memory_format=torch.contiguous_format)

@@ -1,26 +1,10 @@
-"""OpenAI 工具调用/结构化输出的端到端校验（纯 stdlib，任何机器都能对着 server 跑）。
-
-它模拟 agent 客户端（DSH 等）的两种典型请求：
-
-- ``tools`` + ``tool_choice=required``：要求服务返回 ``finish_reason="tool_calls"``，
-  ``arguments`` 必须是可 ``json.loads`` 的对象，``function.name`` 必须是给定工具之一；
-- ``response_format={"type":"json_schema",...}``：要求 ``content`` 本身是符合 schema 的 JSON。
-
-另外校验流式（SSE）把 tool_calls 拆成 delta 时，分片拼接后仍是合法 JSON。
-
-用法（先起 server）：:
-
-    ~/vllm-env/bin/python3 -m scripts.toolcall_bench http://127.0.0.1:8000 --model MiniCPM5-2B
-    ~/vllm-env/bin/python3 -m scripts.toolcall_bench http://127.0.0.1:8000 --mode tool --stream
-"""
-
+'OpenAI 工具调用/结构化输出的端到端校验（纯 stdlib，任何机器都能对着 server 跑）。'
 import argparse
 import json
 import sys
 import time
 import urllib.error
 import urllib.request
-
 WEATHER_TOOL = {
     "type": "function",
     "function": {
@@ -36,7 +20,6 @@ WEATHER_TOOL = {
         },
     },
 }
-
 READ_TOOL = {
     "type": "function",
     "function": {
@@ -298,7 +281,6 @@ def main(argv=None):
     parser.add_argument("--tool-choice", default="required",
                         choices=["required", "auto"])
     args = parser.parse_args(argv)
-
     failures = 0
     for repeat in range(args.repeat):
         if args.mode in ("tool", "all"):
@@ -348,7 +330,5 @@ def main(argv=None):
             print("-- repeat %d/%d done --" % (repeat + 1, args.repeat))
     print("\n%s" % ("全部通过" if not failures else "%d 项失败" % failures))
     return 0 if not failures else 1
-
-
 if __name__ == "__main__":
     sys.exit(main())

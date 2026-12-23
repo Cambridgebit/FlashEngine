@@ -1,11 +1,8 @@
 """投机图捕获/回放与共享验证执行逻辑。"""
-
 import os
 import time
 import traceback
-
 import torch
-
 from flashengine.engine.graph_meta import (
     graph_buckets_for, refill_ids, reset_spec_padding,
 )
@@ -179,7 +176,6 @@ class SpecGraphMixin:
     def needs_target_only_spec_round(self, seq):
         if getattr(seq, 'draft_page_limit_reached', False):
             return True
-        # 块草稿的长上下文阈值：每轮草稿+verify 要扫全上下文，超过阈值后
         # 改用主模型单 token 解码（本序列一经触发保持，避免长短抖动）。
         limit = int(getattr(self.config, 'dflash_max_spec_context', 0) or 0)
         if limit and self.config.spec_method in ('dflash', 'dspark') and len(seq) >= limit:
@@ -392,7 +388,6 @@ class SpecGraphMixin:
             if (self.graph_sample and self.backend.supports_greedy_graph_variants
                     and os.getenv("FLASHENGINE_SPEC_GREEDY_GRAPH", "1") != "0"):
                 # Match the sampling graph's context bound and batch bucket.
-                # Greedy short-context requests must not pay sampling overhead.
                 for key in self.spec_graphs:
                     bs, width = key if isinstance(key, tuple) else (key, 0)
                     if width and not self._verify_policy.greedy_buckets:
@@ -433,8 +428,6 @@ class SpecGraphMixin:
                             reset_context()
                             self.backend.synchronize()
                         graph = self.backend.new_graph()
-                        # A separate pool is required because the mask and sampler
-                        # execute between replay and acceptance.
                         with self.backend.graph_ctx(graph, pool=None):
                             forward(bs)
                         reset_context()
@@ -454,7 +447,6 @@ class SpecGraphMixin:
             reset_context()
             if self.world_size > 1:
                 # Never silently run different graph/eager collective sequences
-                # on different ranks.
                 raise RuntimeError("TP speculative graph capture failed; use explicit --eager for diagnosis") from e
             try:
                 self.backend.synchronize()
@@ -591,7 +583,6 @@ class SpecGraphMixin:
             for seq in seqs:
                 seq.draft_graph_limit_fallback = True
             return self._df_round_eager(seqs)
-        # 上下文分桶：按本批最长序列（含本轮 k+1 行）选最小桶，宽度与算子上界一起收窄。
         need = max(len(seq) for seq in seqs) + self.config.spec_num_tokens
         from flashengine.speculative.graph_policy import select_captured_context
         selected = select_captured_context(
@@ -606,8 +597,6 @@ class SpecGraphMixin:
             return self._df_round_eager(seqs)
         self._df_ctx_active = selected or None
         self._df_ctx_width = selected
-
-
         profile = self._df_profile_enabled
         host_start = time.perf_counter() if profile else 0.
         n = self._fill_spec_meta(seqs)
@@ -776,11 +765,7 @@ class SpecGraphMixin:
             g['drafted_ids'][i][:bs] = self.draft_model.map_to_target_ids(ids)
 
     def _spec_constraint_rows(self, bs: int):
-        """按草稿 token 在图内推进禁词自动机，得到 verify 每行的状态索引。
-
-        行 0 用已提交前缀的状态；行 j 的状态 = 前缀再吃掉 d1..d{j-1}。草稿里出现被禁
-        token 时该行沿用它上一个状态（那些行的 argmax 一定被丢弃，不影响正确性）。
-        """
+        '按草稿 token 在图内推进禁词自动机，得到 verify 每行的状态索引。'
         if self.word_filter is None:
             return
         g = self._sg
@@ -841,7 +826,6 @@ class SpecGraphMixin:
         constrained = seqs is not None and any(
             getattr(seq, "path_constraint", None) is not None for seq in seqs[:bs])
         if not use_cuda_graph and constrained:
-            # 多行语法掩码：每行状态 = 已提交前缀 + 前面已"乐观接受"的草稿 token。
             # 草稿 token 在设备侧产生，这里只回拷 k 个整数，代价可忽略。
             ck = self.config.spec_num_tokens
             draft_rows = g['drafted_ids'][:ck, :bs].to("cpu").tolist()
@@ -867,7 +851,6 @@ class SpecGraphMixin:
         d = g['d_pad'][:bs, :k]
         match = t[:, :k] == d
         # 310P: avoid AI-CPU cumprod (crashes under current driver/CANN).
-        # Equivalent to (match.cumprod(-1).sum(-1)): index of first mismatch (or k if all matched).
         _idx = torch.arange(k, device=match.device).expand_as(match)
         m_f = torch.where(match, torch.full_like(_idx, k), _idx).min(dim=-1).values.to(torch.float32)
         m = m_f.to(torch.int64)
@@ -1050,7 +1033,6 @@ class SpecGraphMixin:
                 top_ks[:bs].copy_(topks_d[:bs])
                 temperatures[:bs].copy_(temps_d[:bs])
                 top_ps[:bs].copy_(topps_d[:bs])
-
             for bs in reversed(self.graph_bs):
                 graph = self.backend.new_graph()
                 set_context(
@@ -1099,7 +1081,6 @@ class SpecGraphMixin:
                               f"using sampling graph: {type(exc).__name__}: {exc}", flush=True)
                 self.backend.synchronize()
                 reset_context()
-
             self.graph_vars = dict(
                 block_tables=block_tables,
                 outputs=outputs,

@@ -1,9 +1,4 @@
-"""HTTP 请求中的工具、结构化输出与表单字段校验；不访问引擎或服务端状态。
-
-这些函数只读请求 JSON/表单，不访问引擎、调度器或 HTTP Handler 状态；服务入口
-只负责把启动参数和解析结果传入。
-"""
-
+'HTTP 请求中的工具、结构化输出与表单字段校验；不访问引擎或服务端状态。'
 from email import policy as _email_policy
 from email.parser import BytesParser
 import select
@@ -156,10 +151,7 @@ def preview(body, mode, limit=40):
 
 
 def parse_multipart_form(content_type, raw):
-    """解析 multipart/form-data（只依赖标准库 email）。
-
-    返回 ``(fields: dict[str, str], files: dict[str, bytes])``；格式错误抛 ValueError。
-    """
+    '解析 multipart/form-data（只依赖标准库 email）。'
     if not content_type:
         raise ValueError("缺少 Content-Type（需要 multipart/form-data）")
     if not content_type.lower().startswith("multipart/form-data"):

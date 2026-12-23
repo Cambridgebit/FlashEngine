@@ -1,29 +1,19 @@
 """Ascend 310P 运行时公共辅助：算子能力、NZ/ND 格式与有界 LRU。"""
-
 from collections import OrderedDict
 import os
 import threading
-
 import torch
-
-
 _npu = None
 _vllm_import_thread = None
-
 _COMPRESSED_MASK_SEQ_LEN = 2048
 _MASK_TYPE_NORM_COMPRESS_SELF_ATTENTION = 3
 _MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION = 5
 _PAGED_ATTENTION_COMPRESSED_MASK_VALUE = -10000.0
-
 # ---- 按长度缓存的掩码/缓冲上限（防止长测中随“见过的序列长度”无限累积） ----
 # 310P 上每个新长度都会生成一份 O(L²) 因果掩码（L=20k、fp16 单份约 762MiB），
 # 旧实现只增不减：长测里出现几十~几百个不同长度后可累积到数十 GB，把统存
-# 池推到 90%+（停止/重启才归还）。策略：
-#   1) 掩码长度按 _MASK_LEN_BUCKET 向上取整做键——因果掩码的左上角子矩阵性质
-#      保证“更大的掩码”对更短序列完全等价（批量内多序列本就共用按最大长度
 #      构造的掩码），取整只提高同桶复用、不改变数值；
 #   2) 每个缓存池按字节做 LRU 上限，仅当超预算时淘汰最久未用项。
-# 稳态命中率不受影响（同一批内 36 层复用同一份掩码），内存封顶为常量级。
 _MASK_LEN_BUCKET = 1024
 _MASK_CACHE_BYTES = 2 << 30            # _nd_mask / _nz_mask 每池上限 2 GiB
 _DFLASH_MASK_CACHE_BYTES = 64 << 20    # 草稿 non-causal 掩码池上限
@@ -95,7 +85,6 @@ def _lru_put(cache: "OrderedDict", key, value, max_bytes: int,
     except Exception:
         pass
     dropped.clear()
-
 _REQUIRED_OPS = (
     "_npu_reshape_and_cache",
     "_npu_paged_attention",
@@ -107,20 +96,13 @@ _REQUIRED_OPS = (
 
 
 def _start_vllm_gemm_import():
-    """后台线程导入 vllm_ascend，注册 torch.ops.vllm.unquantized_gemm。
-
-    导入 vllm/vllm_ascend 全套在 310P 板上实测约 6s，同步执行会直接阻塞启动；
-    放到后台与权重加载（20s 量级）重叠，GEMM 算子在首次使用时惰性解析。
-    未安装 / 导入失败时静默回退 torch（与旧行为一致）；环境变量
-    FLASHENGINE_VLLM_GEMM=0 可完全跳过该导入。
-    """
+    '后台线程导入 vllm_ascend，注册 torch.ops.vllm.unquantized_gemm。'
     global _vllm_import_thread
     if _vllm_import_thread is not None:
         return _vllm_import_thread
     if os.environ.get("FLASHENGINE_VLLM_GEMM", "auto").strip().lower() in (
             "0", "off", "false"):
         return None
-
     def _load():
         try:
             __import__("vllm_ascend.ops.linear")
@@ -129,7 +111,6 @@ def _start_vllm_gemm_import():
         except Exception as exc:  # noqa: BLE001 -- 仅是可选 GEMM，失败不影响引擎
             print("[FlashEngine] vllm_ascend GEMM import failed "
                   f"(falling back to torch): {exc}", flush=True)
-
     _vllm_import_thread = threading.Thread(
         target=_load, name="flashengine-vllm-gemm-import", daemon=True)
     _vllm_import_thread.start()
@@ -181,12 +162,9 @@ def _host_positions_kwarg(host_positions):
     """host_positions 的 set_context 关键字（Context 尚未提供该字段时降级为空）。"""
     try:
         from dataclasses import fields
-
         from flashengine.utils.context import Context
-
         if any(field.name == "host_positions" for field in fields(Context)):
             return {"host_positions": host_positions}
     except Exception:
         pass
     return {}
-

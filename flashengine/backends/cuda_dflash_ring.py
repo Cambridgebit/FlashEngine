@@ -1,8 +1,4 @@
-"""Experimental CUDA split-KV attention directly over a draft ring.
-
-No materialized chronological K/V, GQA expansion, or packed K/V. Each
-split produces an FP32 max/sum/weighted value; a second kernel merges them.
-"""
+'Experimental CUDA split-KV attention directly over a draft ring.'
 import torch
 import triton
 import triton.language as tl
@@ -58,7 +54,6 @@ def _partials(Q, K, V, KC, VC, Ends, Slots, Partial, Stats,
     logits = tl.sum(keys * q[None, :], 1) * SCALE
     logits = tl.where(valid, logits, -float("inf"))
     maximum = tl.max(logits, 0)
-    # Empty splits have zero weight and zero output; avoid -inf - -inf.
     safe_max = tl.where(maximum == -float("inf"), 0., maximum)
     prob = tl.where(valid, tl.exp(logits - safe_max), 0.)
     den = tl.sum(prob, 0)

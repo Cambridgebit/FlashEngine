@@ -1,7 +1,5 @@
 """The two supported command-line entry points."""
 import sys
-
-
 _COMMANDS = ("serve", "benchmark", "config", "generate", "start", "status", "stop")
 
 
@@ -22,7 +20,5 @@ def main(argv=None):
         from scripts.framework import main as run
         return run([command, *args])
     raise SystemExit(f"Unknown command: {command}; choose {', '.join(_COMMANDS)}")
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

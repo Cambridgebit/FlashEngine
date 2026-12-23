@@ -28,8 +28,3 @@ def percentile(values, percent):
     upper = min(lower + 1, len(ordered) - 1)
     fraction = position - lower
     return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
-
-
-def metric_delta(before, after, names):
-    return {key: after[name] - before.get(name, after[name])
-            for key, name in names.items() if name in after}

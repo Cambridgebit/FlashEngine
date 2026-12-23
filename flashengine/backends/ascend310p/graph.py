@@ -1,10 +1,7 @@
-
 from dataclasses import dataclass
 import os
 import traceback
-
 import torch
-
 from flashengine.backends.graph import DecodeGraphExecutor, DecodeGraphPlan
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
 from flashengine.utils.context import set_context, reset_context, get_context
@@ -50,7 +47,6 @@ class DecodeGraphEntry:
     validated_steps: int = 0
 
 class NPUGraphDecodeRunner(DecodeGraphExecutor):
-
     def __init__(self, plan: DecodeGraphPlan, capture_greedy: bool = True):
         self.model = plan.model
         self.state_runtime = plan.state_runtime
@@ -84,10 +80,8 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         self._compare_logits_fn = None
         self._compare_resolved = False
         # 图内外复算对比要求「多跑一次前向没有副作用」。Qwen3.5/GDN 的解码会把
-        # conv/ssm 设备侧状态就地推进，多跑一次前向就多消费一个 token，故这类
         # 模型只保留按桶回退，不做复算比对（行为与主项目一致）。
         # 另外主项目文档记录过 310P 上图内外 ULP 差可致 argmax 翻转：数值门禁
-        # 可能把本来可用的桶判失效并静默回退 eager，故提供 `=0` 关闭口。
         self._numeric_guard_enabled = os.environ.get(
             "FLASHENGINE_GRAPH_NUMERIC_GUARD", "1") != "0"
         self._numeric_guard_safe = plan.state_runtime is None and self._numeric_guard_enabled
@@ -101,17 +95,14 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             "numeric_checks": 0,
             "numeric_failures": 0,
         }
-
     @property
     def capture_sizes(self) -> tuple[int, ...]:
         return tuple(self.graph_capture_sizes)
-
     def is_available(self) -> bool:
         return any(
             entry.enabled and entry.graph is not None
             for entry in self.entries.values()
         )
-
     def _create_pool_handle(self):
         handle_fn = getattr(self._npu, "graph_pool_handle", None)
         if handle_fn is None:
@@ -121,18 +112,15 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         except Exception as exc:
             print(f"[FlashEngine] NPUGraph graph-pool creation failed: {exc}", flush=True)
             return None
-
     def select_graph_bs(self, real_bs: int):
         for graph_bs in self.graph_capture_sizes:
             if real_bs <= graph_bs:
                 return graph_bs
         return None
-
     def snapshot(self) -> dict:
         stats = dict(self.stats)
         stats["bucket_hits"] = dict(stats["bucket_hits"])
         stats["captured_greedy"] = self.capture_greedy
-        # 复算守卫是否对当前模型启用（递归状态模型恒 False，见 _numeric_guard_safe）。
         stats["numeric_guard"] = self._numeric_guard_safe
         # 只有 enabled 且真的捕到图的桶才算「在用图」；失效桶靠 enabled=False
         # + capture_error 表达，不再出现在 active_buckets 里被误报为在用。
@@ -141,14 +129,12 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             if entry.enabled and entry.graph is not None
         ]
         return stats
-
     def reset(self):
         self.stats["replay"] = 0
         self.stats["fallback"] = 0
         self.stats["bucket_hits"] = {}
         self.stats["numeric_checks"] = 0
         self.stats["numeric_failures"] = 0
-
     def _resolve_compare_logits(self):
         """惰性取 compare_logits；模块不可用时返回 None（守卫关闭=主项目原行为）。"""
         if not self._compare_resolved:
@@ -163,13 +149,8 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
                     flush=True,
                 )
         return self._compare_logits_fn
-
     def _compare_numeric(self, reference, candidate):
-        """对比两份 logits：通过返回 None，不通过返回失败描述（不抛）。
-
-        compare_logits 内部统一转 CPU float32 再比（310P 上避免设备侧 fp16
-        舍入差），失败会抛 RuntimeError，这里转成描述串交给调用方决定回退。
-        """
+        '对比两份 logits：通过返回 None，不通过返回失败描述（不抛）。'
         compare_logits = self._resolve_compare_logits()
         if compare_logits is None:
             return None
@@ -178,7 +159,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         except Exception as exc:  # noqa: BLE001 -- 由调用方决定回退策略
             return f"{type(exc).__name__}: {exc}"
         return None
-
     def _bind(self, entry: DecodeGraphEntry):
         set_context(
             False,
@@ -191,7 +171,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         )
         if self.state_runtime:
             self.state_runtime.bind_decode(get_context(), entry.graph_bs)
-
     def _allocate_entry(self, graph_bs: int) -> DecodeGraphEntry:
         entry = DecodeGraphEntry(graph_bs=graph_bs)
         entry.input_ids = torch.zeros((graph_bs,), dtype=torch.int64, device=self.device)
@@ -228,7 +207,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         entry.host_slot_mapping_np = entry.host_slot_mapping.numpy()
         entry.host_context_lens_np = entry.host_context_lens.numpy()
         entry.host_block_tables_np = entry.host_block_tables.numpy()
-        # LoRA 路由掩码：常驻静态张量，捕获期即绑定给 forward hook。
         if self.lora_manager is not None:
             lora_cols = int(self.lora_manager.cols)
             dtype = self.lora_manager.dtype
@@ -238,7 +216,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             )
             entry.host_lora_mask_np = entry.host_lora_mask.numpy()
         return entry
-
     def _fill_dummy(self, entry: DecodeGraphEntry):
         dummy_slot = self.dummy_kv_block * self.block_size
         entry.input_ids.zero_()
@@ -249,7 +226,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         entry.block_tables[:, 0] = self.dummy_kv_block
         if entry.lora_mask is not None:
             entry.lora_mask.zero_()
-
     def build_metadata(self, entry: DecodeGraphEntry, seqs):
         dummy_slot = self.dummy_kv_block * self.block_size
         input_ids = entry.host_input_ids_np
@@ -282,7 +258,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             table = seq.block_table
             cols = min(len(table), self.max_block_cols)
             block_tables[row, :cols] = table[:cols]
-
     def _copy_into_static(self, entry: DecodeGraphEntry):
         entry.input_ids.copy_(entry.host_input_ids, non_blocking=True)
         entry.positions.copy_(entry.host_positions, non_blocking=True)
@@ -291,16 +266,13 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         entry.block_tables.copy_(entry.host_block_tables, non_blocking=True)
         if entry.lora_mask is not None:
             entry.lora_mask.copy_(entry.host_lora_mask, non_blocking=True)
-
     def _forward(self, entry: DecodeGraphEntry):
         self._bind(entry)
         hidden_states = self.model(entry.input_ids, entry.positions)
         return self.model.compute_logits(hidden_states)
-
     def _all_ranks_ok(self, ok):
         from flashengine.parallel.graph import graph_consensus
         return graph_consensus(ok, self.device, self.config.tensor_parallel_size)
-
     def capture_all(self):
         if self.state_runtime:
             self.state_runtime.prepare_capture()
@@ -310,14 +282,12 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             if not self._all_ranks_ok(entry.enabled and entry.graph is not None):
                 entry.enabled = False
                 entry.capture_error = "At least one TP rank failed graph capture"
-
     @torch.inference_mode()
     def capture(self, graph_bs: int):
         entry = DecodeGraphEntry(graph_bs=graph_bs)
         # LoRA：捕获期把路由张量绑定成该桶的静态 buffer，图内 hook 每行按它取值。
         # 捕获/回放共用同一个张量对象，回放前只更新内容（copy_），形状不变。
         from flashengine.lora.context import clear_active_mask, set_active_mask
-
         if self.lora_manager is not None:
             clear_active_mask()
         try:
@@ -336,12 +306,10 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             if reference is not None:
                 reference = reference.detach().clone()
             torch.npu.synchronize()
-
             graph = self._npu.NPUGraph()
             graph_kwargs = {}
             if self.graph_pool is not None:
                 graph_kwargs["pool"] = self.graph_pool
-
             if self._pa_update_ok:
                 begin_attn_capture()
             try:
@@ -358,9 +326,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
                 if self._pa_update_ok:
                     finish_attn_capture()
                 raise
-
-            # 捕获后立即回放一次做自检：不再把「捕到了但数值不对」的桶登记成可用。
-            # 递归状态模型跳过（回放会推进设备侧 conv/ssm 状态，见 _numeric_guard_safe）。
             if reference is not None and self._numeric_guard_safe:
                 graph.replay()
                 torch.npu.synchronize()
@@ -374,7 +339,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
                     raise RuntimeError(
                         f"捕获后回放数值自检失败（batch_size={graph_bs}）：{failure}"
                     )
-
             entry.graph = graph
             entry.logits = logits
             entry.greedy_token_ids = greedy_token_ids
@@ -400,7 +364,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             )
             traceback.print_exc()
             reset_context()
-
     def _try_get_pool(self, graph):
         try:
             pool_fn = getattr(graph, "pool", None)
@@ -409,7 +372,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         except Exception:
             pass
         return None
-
     @torch.inference_mode()
     def try_run(self, seqs):
         if not seqs:
@@ -419,7 +381,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         if graph_bs is None:
             self.stats["fallback"] += 1
             return None
-
         entry = self.entries.get(graph_bs)
         if entry is None:
             self.capture(graph_bs)
@@ -427,7 +388,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         if entry is None or not entry.enabled or entry.graph is None:
             self.stats["fallback"] += 1
             return None
-
         self.build_metadata(entry, seqs)
         if self.state_runtime:
             self.state_runtime.prepare_decode(seqs)
@@ -457,7 +417,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             # 每桶前两次「真实输入」再复核一次：捕获自检只覆盖 dummy 元数据，
             # 真实 block_table/context_lens 走的是 PA 元数据刷新通路，只有真实
             # 输入才能暴露该通路没生效（图内读旧元数据）这类问题。复算只对无副作用
-            # 的模型做：Qwen3.5/GDN 多跑一次前向会推进 conv/ssm 状态。
             graph_logits = entry.logits.detach().clone()
             reference = self._forward(entry)
             failure = self._compare_numeric(reference, graph_logits)

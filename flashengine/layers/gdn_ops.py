@@ -1,38 +1,20 @@
-"""Gated DeltaNet 数值实现：分块递推、矩阵求解、扫描与诊断。
-
-本模块不依赖模型层或分布式上下文；Qwen3.5 的层实现只调用这里的数学入口。
-配置开关继续通过 FLASHENGINE_GDN_* 环境变量控制，与拆分前口径一致。
-"""
-
+'Gated DeltaNet 数值实现：分块递推、矩阵求解、扫描与诊断。'
 import os
 import time
 from collections.abc import Callable
-
 import torch
 import torch.nn.functional as F
-
-
-# GDN 递推的两遍扫描（chunk-parallel scan）：把逐 chunk 的状态递推改写成
-#   s_{c+1} = M_c s_c + N_c （M_c = a_c I - kg_c kcd_c，N_c = kg_c value_c）
 # 第一遍对全部 chunk 批量算出 M/N/输出项，第二遍只做 80 次小型矩阵递推。
-# 数值上与逐 chunk 版等价（都是 fp32 同序矩阵乘），但下发次数从 ~8/chunk 降到 ~1/chunk。
-# 默认启用；设置 FLASHENGINE_GDN_SCAN=0 可回退逐 chunk 递推。
 _GDN_SCAN = os.environ.get("FLASHENGINE_GDN_SCAN", "1") != "0"
 # 单个扫描分组的 chunk 数上限：分组只影响（M/N/state 的）中间张量显存，不影响正确性。
-# 128 chunk = 8,192 token，中间张量约 2×270 MB；40K 输入会被切成 5 组，靠组间状态串接。
 _GDN_SCAN_GROUP = int(os.environ.get("FLASHENGINE_GDN_SCAN_GROUP", "128") or 128)
 # GDN 内部小矩阵乘的数据精度：fp32（历史默认，310P 上 128×128 的 fp32 乘法无 cube 加速）
 # 或 fp16（操作数降到 fp16、累加仍在 fp32，纯速度换精度）。溢出风险由 l2norm/decay<=1 约束。
 _GDN_MM_HALF = os.environ.get("FLASHENGINE_GDN_MM", "fp32").lower() == "fp16"
-# 前向替换求解 (I-A)X=I 的分块大小：每层把 64 次串行小算子折叠为
 # block 内 16 次（4 个对角块并行）加少量块间矩阵乘，减少 310P 上
-# 逐行小 kernel 的发射/编译开销。设 0 回退原始 64 行循环。
 _GDN_SOLVE_BLOCK = int(os.environ.get("FLASHENGINE_GDN_SOLVE_BLOCK", "16") or 0)
-# 三角求逆算法选择：recursive = 64x64 分块递归求逆（16x16 对角块内 fp32
 # 因子分解 (I-A)^-1 = Π(I+A^(2^j))，再递归合并 32/64 块）；block = 旧分块
-# 对角求解。两者全程 fp32；设 FLASHENGINE_GDN_SOLVE_BLOCK=0 回退逐行替换。
 _GDN_SOLVE_MODE = os.environ.get("FLASHENGINE_GDN_SOLVE_MODE", "recursive").strip().lower()
-# 诊断剖析（仅 FLASHENGINE_GDN_PROFILE=1 时开启；逐阶段 synchronize 取真实
 # 设备耗时，会显著拖慢 prefill，只用于定位耗时构成，不参与性能口径）。
 _GDN_PROF = os.environ.get("FLASHENGINE_GDN_PROFILE", "0") == "1"
 _GDN_PROF_MAX_TOKENS = int(
@@ -67,25 +49,15 @@ def _gdn_prof_end(name: str, start: float):
 
 
 def _gdn_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """GDN 内部矩阵乘：可选把操作数降到 fp16（结果仍回到输入精度）。
-
-    310P 的 cube 只对 fp16 生效，fp32 的 64×64 / 64×128 小矩阵乘实际是向量核在跑；
-    fp16 操作数 + fp32 累加在实测里数值稳定（decay ≤ 1、q/k 已 l2norm）。
-    """
+    'GDN 内部矩阵乘：可选把操作数降到 fp16（结果仍回到输入精度）。'
     if _GDN_MM_HALF and a.dtype == torch.float32:
         return (a.half() @ b.half()).float()
     return a @ b
 
 
 def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
-    """逐头 L2 归一化（非 RMS）：x / ||x||₂（+eps）。
-
-    逐行对表 transformers modeling_qwen3_5.py l2norm（L242-245，注释声明对齐
-    FLA l2norm_fwd）。GDN 的 q/k 归一化是 L2 而非 RMSNorm。
-    """
+    '逐头 L2 归一化（非 RMS）：x / ||x||₂（+eps）。'
     return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
-
-
 _GDN_STATIC_CACHE: dict = {}
 
 
@@ -111,14 +83,7 @@ def _cached_triu_mask(chunk_size: int, device):
 
 def _gdn_gating(a: torch.Tensor, b: torch.Tensor, A_log: torch.Tensor,
                 dt_bias: torch.Tensor, neg_exp_a: torch.Tensor | None = None):
-    """GDN 门控：g = -exp(A_log)·softplus(a + dt_bias)（逐 v-head 标量，fp32）；
-    beta = sigmoid(b)（模型 dtype，递归内再升 fp32）。
-
-    出处：transformers Qwen3_5GatedDeltaNet.forward L497-499（= vllm
-    qwen_gdn_linear_attn.fused_gdn_gating kernel：g = -A_log.float().exp() *
-    softplus(a.float() + dt_bias)，beta = b.sigmoid()）。fp32 计算防 fp16 下
-    A → -inf（vllm 同款注释）。
-    """
+    'GDN 门控：g = -exp(A_log)·softplus(a + dt_bias)（逐 v-head 标量，fp32）；'
     if neg_exp_a is None:
         neg_exp_a = -A_log.float().exp()
     g = neg_exp_a * F.softplus(a.float() + dt_bias)
@@ -159,12 +124,7 @@ def _gdn_recurrent_step(state: torch.Tensor, q: torch.Tensor, k: torch.Tensor,
 
 
 def _gdn_solve_lower_recursive(attn: torch.Tensor) -> torch.Tensor:
-    """64x64 严格下三角 (I-A)^-1 的 fp32 分块递归求逆。
-
-    16x16 对角块用 fp32 因子分解（3 次倍增 = 6 个批量小矩阵乘，替代 15 轮
-    4 算子串行递推）；随后 32x32 / 64x64 用 2x2 分块下三角求逆公式合并。
-    与旧 block16 相比发射数 ~100 -> ~28，全程 fp32 避免 fp16 幂次溢出。
-    """
+    '64x64 严格下三角 (I-A)^-1 的 fp32 分块递归求逆。'
     lead = attn.shape[:-2]
     blocks = attn.reshape(*lead, 4, 16, 4, 16)
     diag = torch.stack(
@@ -177,7 +137,6 @@ def _gdn_solve_lower_recursive(attn: torch.Tensor) -> torch.Tensor:
         q = q @ q
         p = p + p @ q
     d0, d1, d2, d3 = (p[..., m, :, :] for m in range(4))
-    # 32x32: T10 = D1 @ A10 @ D0, T32 = D3 @ A32 @ D2（两条支路批量算）
     off = torch.stack(
         [blocks[..., 1, :, 0, :], blocks[..., 3, :, 2, :]], dim=0)
     d_left = torch.stack([d1, d3], dim=0)
@@ -192,7 +151,6 @@ def _gdn_solve_lower_recursive(attn: torch.Tensor) -> torch.Tensor:
         torch.cat([d2, zero], dim=-1),
         torch.cat([toff[1], d3], dim=-1),
     ], dim=-2)
-    # 64x64: T_BL = T_BR @ A_BL @ T_TL
     a_bl = blocks[..., 2:4, :, 0:2, :].reshape(*lead, 32, 32)
     t_bl = t_br @ (a_bl @ t_tl)
     zero32 = torch.zeros_like(t_tl)
@@ -203,12 +161,7 @@ def _gdn_solve_lower_recursive(attn: torch.Tensor) -> torch.Tensor:
 
 
 def _gdn_solve_lower(attn: torch.Tensor, chunk_size: int, block: int) -> torch.Tensor:
-    """求严格下三角矩阵 A（attn）对应的 (I-A)^{-1}，返回含单位对角的结果。
-
-    原始逐行前向替换需 chunk_size-1 次串行小算子；分块后对角块内的
-    递推并行批处理（block-1 次），块间用矩阵乘组合。数学等价，仅改变
-    浮点结合顺序。
-    """
+    '求严格下三角矩阵 A（attn）对应的 (I-A)^{-1}，返回含单位对角的结果。'
     if block <= 0 or block >= chunk_size or chunk_size % block:
         for i in range(1, chunk_size):
             row = attn[..., i, :i].clone()
@@ -220,7 +173,6 @@ def _gdn_solve_lower(attn: torch.Tensor, chunk_size: int, block: int) -> torch.T
     prof = _GDN_PROF_ACTIVE
     t_prof = _gdn_prof_begin() if prof else 0.0
     blocks = attn.reshape(*lead, n_blocks, block, n_blocks, block)
-    # [*lead, n_blocks, block, block] -> [n_blocks, *lead, block, block]
     diag = torch.stack(
         [blocks[..., m, :, m, :] for m in range(n_blocks)], dim=-3
     ).movedim(-3, 0).contiguous().clone()
@@ -271,33 +223,18 @@ def chunk_gated_delta_rule(
     state_checkpoints: tuple[int, ...] = (),
     capture_state: Callable[[int, torch.Tensor], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """分块 Gated Delta Rule 递归（prefill 金标准，纯 torch）。
-
-    逐行移植 transformers modeling_qwen3_5.py torch_chunk_gated_delta_rule
-    （L249-327，torch 原生 fallback 分支）。与原版的差异仅两点（已注释）：
-    ① 固定 batch=1（本引擎 prefill 逐序列调用，n_seqs ≤ max_num_seqs 的 python 循环）；
-    ② initial_state 接收 [H, K, V]（升维成 [1, H, K, V]；普通 prefill 传 None=零态，
-    spec verify 行经 gdn_has_initial 传槽内状态）。
-
-    输入：query/key/value [1, L, H, D]（模型 dtype）；g/beta [1, L, H]（g fp32）。
-    输出：(core_attn_out [L, H, V] 模型 dtype, final_state [H, K, V] fp32)。
-    chunk 大小 64 = transformers 默认参数（FLA_CHUNK_SIZE）。
-    state_checkpoints 是调用内的 chunk 末端偏移。capture_state 保存状态，
-    并返回下一 chunk 使用的状态，以保留分段路径的缓存精度舍入。
-    """
+    '分块 Gated Delta Rule 递归（prefill 金标准，纯 torch）。'
     if state_checkpoints and capture_state is None:
         raise ValueError("state_checkpoints require capture_state")
     prof = _GDN_PROF_ACTIVE
     t_prof = _gdn_prof_begin() if prof else 0.0
     initial_dtype = query.dtype
     if use_qk_l2norm_in_kernel:
-        # q/k 逐头 L2 归一化在输入 dtype 内进行，随后整批升 fp32（与原版同序）
         query = _l2norm(query, dim=-1)
         key = _l2norm(key, dim=-1)
     query, key, value, beta, g = [
         x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
     ]
-
     batch_size, num_heads, sequence_length, k_head_dim = key.shape
     v_head_dim = value.shape[-1]
     pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
@@ -310,10 +247,8 @@ def chunk_gated_delta_rule(
     total_sequence_length = sequence_length + pad_size
     scale = 1 / (query.shape[-1] ** 0.5)
     query = query * scale
-
     v_beta = value * beta.unsqueeze(-1)
     k_beta = key * beta.unsqueeze(-1)
-    # reshape 到 chunk：[1, H, NC, CS, D]
     query, key, value, k_beta, v_beta = [
         x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, value, k_beta, v_beta)
     ]
@@ -329,13 +264,10 @@ def chunk_gated_delta_rule(
     key_t_h = key_t.half() if _GDN_MM_HALF else None
     if prof:
         t_prof = _gdn_prof_end("rule_prep", t_prof)
-
-    # chunk 内衰减矩阵：decay_mask[i, j] = exp(g_i - g_j)（i ≥ j）
     g = g.cumsum(dim=-1)
     decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
     if prof:
         t_prof = _gdn_prof_end("rule_decay", t_prof)
-    # 求解 (I - L) w = v_beta 的前向替换循环；分块路径把对角块递推并行化。
     attn = -(_mm(k_beta, key_t, b_h=key_t_h) * decay_mask).masked_fill(mask, 0)
     if prof:
         t_prof = _gdn_prof_end("rule_attn", t_prof)
@@ -345,8 +277,6 @@ def chunk_gated_delta_rule(
         else:
             attn = _gdn_solve_lower(attn, chunk_size, _GDN_SOLVE_BLOCK)
     else:
-        # 短 prefill 的末尾补零行在严格下三角矩阵中恒为零，无需求解；
-        # 多 chunk 时保留完整求解，避免改变任何真实行的运算顺序。
         for i in range(1, min(chunk_size, sequence_length)):
             row = attn[..., i, :i].clone()
             sub = attn[..., :i, :i].clone()
@@ -368,11 +298,6 @@ def chunk_gated_delta_rule(
     checkpoints = set(state_checkpoints)
     if _GDN_SCAN:
         # 两遍扫描：① 全部 chunk 批量算出 M_c / N_c / R_c / P_c；② 只做 chunk 间状态递推。
-        #   s_{c+1} = M_c s_c + N_c
-        #   out_c   = R_c + P_c s_c
-        # 其中（value 已是 W v_beta）：
-        #   M_c = exp(g_c[-1]) I - kg_c kcd_c, N_c = kg_c value_c,
-        #   R_c = attn0_c value_c,          P_c = q_c exp(g_c) - attn0_c kcd_c
         decay_end = g[:, :, :, -1].exp()                                    # [1,H,NC]
         kg = (key * (g[:, :, :, -1, None] - g).exp().unsqueeze(-1)).transpose(-1, -2)  # [1,H,NC,K,CS]
         eye_k = _cached_eye(k_head_dim, value.dtype, value.device)
@@ -390,7 +315,6 @@ def chunk_gated_delta_rule(
         if prof:
             t_prof = _gdn_prof_end("rule_scan_prep", t_prof)
         # 分组：组内批量算 M/N 并递推，组间只传状态。分组上限决定中间张量（M、state）
-        # 的显存峰值，超长输入靠多组串接，正确性与单组完全一致。
         group = max(1, _GDN_SCAN_GROUP)
         core_attn_out = torch.empty_like(value)
         state = last_recurrent_state
@@ -422,8 +346,6 @@ def chunk_gated_delta_rule(
             t_prof = _gdn_prof_end("rule_scan_loop", t_prof)
     else:
         core_attn_out = torch.zeros_like(value)
-
-        # 逐 chunk 递推（状态跨 chunk 传递；chunk 内向量批量计算）
         for i in range(0, n_chunks):
             q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
             attn = _gdn_mm(q_i, k_i.transpose(-1, -2)) * decay_mask[:, :, i]
@@ -441,11 +363,9 @@ def chunk_gated_delta_rule(
                     offset, last_recurrent_state.squeeze(0)).unsqueeze(0)
         if prof:
             t_prof = _gdn_prof_end("rule_scan_loop", t_prof)
-
     core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])
     core_attn_out = core_attn_out[:, :, :sequence_length]
     core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
     if prof:
         _gdn_prof_end("rule_tail", t_prof)
-    # 差异①：去掉 batch 维（恒为 1）
     return core_attn_out.squeeze(0), last_recurrent_state.squeeze(0)

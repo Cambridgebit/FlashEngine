@@ -1,58 +1,17 @@
-"""PEFT LoRA 适配器离线融合：基座 checkpoint + adapter → 独立模型目录。
-
-产物与基座同构（HF state_dict 命名、safetensors 分片 + index），可被 transformers
-与 FlashEngine 直接加载，行为等价于引擎的 ``--lora-module`` 运行时路径：
-``W_new = W + scaling * (B @ A)``，scaling = alpha / r（rsLoRA 时为 alpha / sqrt(r)）。
-
-纯 CPU、不占 NPU，可作为模块运行（容器内用 ``/data2/fe-t5-venv/bin/python3``）::
-
-    # rank/alpha/scaling 全部从 adapter_config.json 读取，dtype 从基座 config.json 推断，
-    # 写出后自动抽样重算校验——只需给基座、适配器、输出目录
-    python -m scripts.merge_lora --base /data/Qwen3.5-9B \\
-        --adapter /data/lora/Qwen3.5-9B-lora-642 \\
-        --out /data/Qwen3.5-9B-lora642-fp16
-
-    # 310P 部署需要 fp16 时显式指定；--verify-tensors 可为 all / 整数 / off
-    python -m scripts.merge_lora --base /data/Qwen3.5-9B \\
-        --adapter /data/lora/Qwen3.5-9B-lora-642 \\
-        --out /data/Qwen3.5-9B-lora642-fp16 --dtype float16 --verify-tensors all
-
-    # 批量：<adapters-dir> 下每个含 adapter_model.safetensors 的子目录各产出一份
-    python -m scripts.merge_lora --base /data/Qwen3.5-9B \\
-        --adapters-dir /data/lora/adapters --all --out /data/merged
-
-    # 只审适配器（不需要基座）：报模块模式/缩放/是否含逐专家专家权重
-    python -m scripts.merge_lora --adapter /data/lora/Qwen3.5-35B-A3B --audit-adapter
-
-适配器里的模块名是 PEFT 的 HF 路径（``base_model.model.model.language_model.layers.N...``），
-剥掉 ``base_model.model.`` 后与基座索引键同名；仅当基座用了不同的多模态外壳前缀时
-才按候选前缀回退匹配。``in_proj_qkv`` 在基座里是单个张量，B 的行已覆盖 q/k/v 全序，
-因此整张量相加即可，不需要按引擎融合模块（``in_proj_qkvz``/``in_proj_ba``）拆片。
-
-dense（Qwen3.5-9B）与 MoE（Qwen3.5-35B-A3B，``mlp.shared_expert.*`` /
-``mlp.shared_expert_gate``）走同一条路径——这两类都是普通 Linear；若适配器还按
-``mlp.experts.<i>.<proj>`` 逐专家训练（Qwen 系列检查点就是逐专家存权重），也能按
-同名键直接融合；只有基座把专家堆叠成融合张量时才会因形状不一致而明确报错。
-"""
-
+'PEFT LoRA 适配器离线融合：基座 checkpoint + adapter → 独立模型目录。'
 import argparse
 import json
 import os
 import re
 import shutil
 import sys
-
 import torch
-
 DTYPES = {
     "float16": torch.float16,
     "bfloat16": torch.bfloat16,
     "float32": torch.float32,
 }
-
-# 与 flashengine/lora/loader.py 同口径：这些模块不属于可融合的 Linear 权重。
 SKIP_TOKENS = ("visual.", "mtp.", "conv1d", "lm_head", "embed_tokens")
-
 ADAPTER_WEIGHT_FILE = "adapter_model.safetensors"
 ADAPTER_CONFIG_FILE = "adapter_config.json"
 
@@ -171,8 +130,6 @@ def detect_base_dtype(base_dir: str) -> tuple[str, str]:
             if name in DTYPES:
                 return name, f"{where} 的 {key}={value}"
     return "bfloat16", "config.json 未声明 dtype，按 bfloat16 兜底"
-
-
 _PATTERN_NUM = re.compile(r"\.\d+\.")
 
 
@@ -237,7 +194,6 @@ def adapter_scaling(meta: dict, module: str) -> float:
 def load_adapter_tensors(path: str):
     """读适配器，返回 ({模块名: (A[r,in], B[out,r])}, 跳过列表)；张量保持 fp32。"""
     from safetensors import safe_open
-
     weight_file = os.path.join(path, ADAPTER_WEIGHT_FILE)
     if not os.path.isfile(weight_file):
         raise MergeError(f"适配器缺少 {ADAPTER_WEIGHT_FILE}: {path}")
@@ -278,7 +234,6 @@ def load_adapter_tensors(path: str):
 
 class BaseCheckpoint:
     """基座 safetensors 分片视图（支持 index.json 与单文件两种布局）。"""
-
     def __init__(self, path: str):
         self.path = path
         index_path = os.path.join(path, "model.safetensors.index.json")
@@ -292,7 +247,6 @@ class BaseCheckpoint:
             if not os.path.isfile(single):
                 raise MergeError(f"基座目录既无 index.json 也无 model.safetensors: {path}")
             from safetensors import safe_open
-
             with safe_open(single, framework="pt", device="cpu") as handle:
                 weight_map = {key: "model.safetensors" for key in handle.keys()}
             shards = ["model.safetensors"]
@@ -300,15 +254,12 @@ class BaseCheckpoint:
         self.weight_map = weight_map
         self.shard_files = shards
         self.keys = set(weight_map)
-
     def key_bytes(self, key: str) -> int:
         return 0  # 仅在无 index 元数据时用于粗估，见 estimate_bytes()
-
     def estimate_bytes(self) -> int:
         if self.total_bytes:
             return self.total_bytes
         from safetensors import safe_open
-
         total = 0
         for shard in self.shard_files:
             with safe_open(os.path.join(self.path, shard), framework="pt", device="cpu") as handle:
@@ -319,17 +270,14 @@ class BaseCheckpoint:
                     total += count * 2
         self.total_bytes = total
         return total
-
     def resolve(self, module: str) -> str | None:
         for candidate in _candidate_prefixes(module):
             key = candidate + ".weight"
             if key in self.keys:
                 return key
         return None
-
     def open_shard(self, shard: str):
         from safetensors import safe_open
-
         return safe_open(os.path.join(self.path, shard), framework="pt", device="cpu")
 
 
@@ -371,20 +319,16 @@ def merge_checkpoint(base: BaseCheckpoint, tensors: dict, meta: dict, planned: d
                      shapes: dict, out_dir: str, dtype_name: str, shard_gb: float,
                      overwrite: bool) -> dict:
     from safetensors.torch import save_file
-
     dtype = DTYPES[dtype_name]
     shard_bytes = int(shard_gb * (1 << 30))
     if os.path.isdir(out_dir) and os.listdir(out_dir) and not overwrite:
         raise MergeError(f"输出目录非空（加 --overwrite 覆盖）: {out_dir}")
     os.makedirs(out_dir, exist_ok=True)
-
-    # 逐分片流式写出：先写临时名，全部完成后再按最终分片数重命名。
     pending: dict[str, torch.Tensor] = {}
     pending_bytes = 0
     written: list[tuple[str, list[str], int]] = []
     merged_keys: list[str] = []
     written_keys: set[str] = set()
-
     def flush() -> None:
         nonlocal pending, pending_bytes
         if not pending:
@@ -394,7 +338,6 @@ def merge_checkpoint(base: BaseCheckpoint, tensors: dict, meta: dict, planned: d
         written.append((name, list(pending), pending_bytes))
         pending = {}
         pending_bytes = 0
-
     for shard in base.shard_files:
         handle = base.open_shard(shard)
         for key in sorted(k for k in handle.keys() if k not in written_keys):
@@ -416,8 +359,6 @@ def merge_checkpoint(base: BaseCheckpoint, tensors: dict, meta: dict, planned: d
                 weight = (weight.to(torch.float32) + delta).to(dtype)
                 merged_keys.append(key)
             elif weight.dtype != dtype:
-                # 未融合的张量也统一到目标 dtype：产物是单 dtype 模型，避免
-                # 「语言层 fp16 + 视觉塔 bf16」的混合产物在设备侧二次转换。
                 weight = weight.to(dtype)
             pending[key] = weight
             written_keys.add(key)
@@ -426,11 +367,9 @@ def merge_checkpoint(base: BaseCheckpoint, tensors: dict, meta: dict, planned: d
                 flush()
         del handle
     flush()
-
     missing = sorted(set(planned) - set(merged_keys))
     if missing:
         raise MergeError("以下张量在基座分片里没有出现（索引与文件不一致）：" + ", ".join(missing[:8]))
-
     total = len(written)
     weight_map: dict[str, str] = {}
     total_bytes = 0
@@ -488,7 +427,6 @@ def _disk_guard(out_dir: str, needed: int) -> None:
             break
         probe = nxt
     free = shutil.disk_usage(probe).free
-    # 输出与基座同量级，另需 5% 余量给 index/辅助文件与文件系统开销。
     requirement = int(needed * 1.05)
     if free < requirement:
         raise MergeError(
@@ -501,7 +439,6 @@ def verify_tensors(base: BaseCheckpoint, tensors: dict, planned: dict, out_dir: 
                    picks: list[str], dtype_name: str) -> float:
     """回读抽样张量，重算 base + delta 并与写出值比对，返回最大绝对误差。"""
     from safetensors import safe_open
-
     out_index = _read_json(os.path.join(out_dir, "model.safetensors.index.json"))
     weight_map = out_index["weight_map"]
     keys = [key for key in picks if key in weight_map]
@@ -540,11 +477,7 @@ def _adapter_dirs(root: str) -> list[tuple[str, str]]:
 
 
 def audit_adapter(adapter_dir: str) -> dict:
-    """不需要基座的自检：报模块模式、缩放、参数量与不支持项，并给出结论。
-
-    覆盖 dense（如 Qwen3.5-9B）与 MoE（如 Qwen3.5-35B-A3B，含 shared_expert /
-    shared_expert_gate；若适配器按 ``mlp.experts.<i>.<proj>`` 逐专家训练也能识别）。
-    """
+    '不需要基座的自检：报模块模式、缩放、参数量与不支持项，并给出结论。'
     meta = read_adapter_meta(adapter_dir)
     tensors, skipped = load_adapter_tensors(adapter_dir)
     pattern_counts: dict[str, int] = {}
@@ -759,7 +692,5 @@ def main(argv: list[str] | None = None) -> int:
     except MergeError as exc:
         print(f"[merge_lora][ERROR] {exc}", file=sys.stderr, flush=True)
         return 2
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

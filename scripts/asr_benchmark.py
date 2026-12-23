@@ -1,66 +1,18 @@
-"""Qwen3-ASR 转写基准 / 批量转写脚本。
-
-目标模型：Qwen3-ASR-1.7B（``models/registry.py`` 注册为 ``qwen3_asr``，只支持
-``spec=none`` + ``quantization=none`` + CUDA / CoreX / Ascend 310P 三后端）。
-
-口径（与 ``scripts/benchmark.py`` 的扁平 CLI 风格一致）：
-
-* **TTFT** = 从提交请求（``engine.add_request`` 调用前一刻）到该请求首个新 token
-  被本进程 ``engine.step()`` 收上来的时刻。粒度 = 一个调度步，含排队与 prefill，
-  不含 HTTP / tokenize / 音频 mel 计算（那部分在计时窗之前完成）。
-* **单条总耗时** = 该请求从提交到 ``finish`` 的墙钟；批量时各请求并发推进，
-  所以单条耗时彼此重叠。
-* **RTF** = 墙钟 / 音频秒数。逐条报 ``RTF(mean)``（先算每条 RTF 再平均），批量再报
-  ``RTF(aggregate) = 整批墙钟 / Σ音频秒``——批内并发会让它显著小于单条 RTF，
-  这是吞吐视角，不能当成"单请求延迟"。
-* **TPS** = 该请求生成 token 数 / 该请求墙钟；``TPS(aggregate)`` = Σ生成 token /
-  整批墙钟。
-
-音频读取统一走 ``flashengine.asr_processor`` 的 ``load_audio`` / ``decode_wav_bytes``
-（抗混叠多相重采样到 16 kHz 单声道，与 HF feature extractor 同口径）；输入只支持
-RIFF/WAVE PCM（8/16/24/32-bit），其它格式请先用 ffmpeg 转成 wav。
-
-CER：自实现编辑距离，不依赖 jiwer。归一化 = NFKC → casefold → 去掉所有空白与
-Unicode 标点符号；中文按字符计数，英文按字符（空格被删掉，因此 "hello world"
-与 "helloworld" 视为同一串）。CER = 编辑距离 / 参考串字符数；参考串为空时记
-``None``（不参与汇总）。
-
-用法::
-
-    # 单条
-    python3 -m scripts.asr_benchmark /path/to/Qwen3-ASR-1.7B \\
-        --wav bench_data/asr/asr_en.wav
-    # 目录 + 强制语言 + 参考转写
-    python3 -m scripts.asr_benchmark /path/to/Qwen3-ASR-1.7B \\
-        --wav-dir bench_data/asr --language Chinese \\
-        --reference-jsonl bench_data/asr/reference.jsonl --max-tokens 256
-"""
-
+'Qwen3-ASR 转写基准 / 批量转写脚本。'
 import argparse
 import json
 import os
 import sys
 import time
 import unicodedata
-
 import numpy as np
 from flashengine.asr_processor import audio_kwargs
-
 AUDIO_SAMPLE_RATE = 16000
-
-# 参考转写 JSONL：每行一个 {"path"/"file"/"wav": <路径或文件名>, "text"/"transcription": <参考>,
-# 可选 "language": <语言名>}。路径先按原样匹配，再按 basename 匹配，最后退化为
 # 「与 wav 列表同序」——后者只在条数完全一致时启用。
 DEFAULT_REFERENCE_JSONL = os.path.join("bench_data", "asr", "reference.jsonl")
-
-
-# ----------------------------------------------------------------------------
-# 音频读取（统一走 flashengine.asr_processor）
-# ----------------------------------------------------------------------------
 def load_wav(path):
     """读本地 wav → (float32 单声道 16k 波形, 秒数)。"""
     from flashengine.asr_processor import load_audio
-
     data = np.ascontiguousarray(load_audio(path), dtype=np.float32)
     return data, len(data) / float(AUDIO_SAMPLE_RATE)
 
@@ -68,20 +20,9 @@ def load_wav(path):
 def decode_audio_bytes(data):
     """读内存里的 wav 字节（HTTP multipart 上传）→ float32 单声道 16k。"""
     from flashengine.asr_processor import decode_wav_bytes
-
     return np.ascontiguousarray(decode_wav_bytes(data), dtype=np.float32)
-
-
-# ----------------------------------------------------------------------------
-# 文本归一化 / CER（自实现，不引 jiwer）
-# ----------------------------------------------------------------------------
 def normalize_text(text):
-    """ASR 评分归一化：NFKC、小写、去掉空白与标点（保留字母/数字/汉字）。
-
-    Qwen3-ASR 输出可能带 ``language Chinese<asr_text>`` 标记；调用方应先用
-    ``AsrProcessor.parse`` 取 transcription 再送进来。这里额外兜底：若文本里
-    还有 ``<asr_text>``，只取它后面的部分。
-    """
+    'ASR 评分归一化：NFKC、小写、去掉空白与标点（保留字母/数字/汉字）。'
     if not text:
         return ""
     lower = text.lower()
@@ -107,7 +48,6 @@ def edit_distance(ref, hyp):
         return len(hyp)
     if not hyp:
         return len(ref)
-    # 让 hyp 是较短的一维，省内存。
     if len(hyp) > len(ref):
         ref, hyp = hyp, ref
     prev = list(range(len(hyp) + 1))
@@ -128,16 +68,8 @@ def character_error_rate(reference, hypothesis):
     return edit_distance(ref, hyp) / float(len(ref))
 
 
-# ----------------------------------------------------------------------------
-# processor.build() → 引擎 audio 参数
-# ----------------------------------------------------------------------------
-
-
 def parse_transcription(processor, text):
-    """优先用 processor.parse()（官方输出格式），失败则退回原文。
-
-    返回值 (language, transcription)。processor.parse 契约见设计文档 §3.1。
-    """
+    '优先用 processor.parse()（官方输出格式），失败则退回原文。'
     if processor is not None:
         try:
             parsed = processor.parse(text)
@@ -149,11 +81,6 @@ def parse_transcription(processor, text):
         except Exception as exc:  # parse 是纯字符串处理，出错说明输出格式异常
             print(f"[WARN ] AsrProcessor.parse() 失败，按原文计: {exc}", flush=True)
     return None, (text or "").strip()
-
-
-# ----------------------------------------------------------------------------
-# 参考转写加载
-# ----------------------------------------------------------------------------
 def _ref_key(entry):
     return entry.get("path") or entry.get("file") or entry.get("wav") or entry.get("audio")
 
@@ -166,11 +93,7 @@ def _ref_text(entry):
 
 
 def load_references(path, wav_paths):
-    """读参考 JSONL，返回 {wav 绝对路径: {"text":..., "language":...}}。
-
-    匹配优先级：完整路径 → 规范化路径 → basename（重名取第一个）→ 同序号兜底。
-    找不到参考的 wav 不打 CER，只打转写文本。
-    """
+    '读参考 JSONL，返回 {wav 绝对路径: {"text":..., "language":...}}。'
     refs = {}
     with open(path, "r", encoding="utf-8") as fh:
         rows = []
@@ -182,7 +105,6 @@ def load_references(path, wav_paths):
                 rows.append(json.loads(line))
             except json.JSONDecodeError as exc:
                 raise ValueError(f"{path}:{lineno} 不是合法 JSON: {exc}") from exc
-
     by_full, by_base = {}, {}
     for entry in rows:
         key = _ref_key(entry)
@@ -193,7 +115,6 @@ def load_references(path, wav_paths):
         by_full[os.path.normpath(str(key))] = item
         base = os.path.basename(str(key).replace("\\", "/"))
         by_base.setdefault(base, item)
-
     ordered = list(rows)
     for idx, wav in enumerate(wav_paths):
         norm = os.path.normpath(wav)
@@ -225,7 +146,6 @@ def collect_wavs(args):
                 wavs.append(path)
     if not wavs:
         raise SystemExit("必须提供 --wav 或 --wav-dir（至少一个 wav 文件）")
-
     seen, unique = set(), []
     for path in wavs:
         norm = os.path.normpath(path)
@@ -239,28 +159,12 @@ def collect_wavs(args):
     if args.num_prompts and args.num_prompts > 0:
         unique = unique[:args.num_prompts]
     return unique
-
-
-# ----------------------------------------------------------------------------
-# 引擎批跑（手动 step，才能拿到逐请求 TTFT）
-# ----------------------------------------------------------------------------
 def run_batch(engine, requests, sampling_params):
-    """提交一批请求并驱动到全部完成。
-
-    requests: [(prompt_ids, audio_dict, item), ...]
-    返回 [(generated_ids, ttft_seconds|None, wall_seconds), ...]，顺序与输入一致。
-
-    提交走 ``engine.add_request``（= EngineRequests.add_request）：它会做
-    audio 字段校验（mel 二维 / span 在 prompt 内 / num_audio_tokens 对齐）并给
-    序列打上 ``skip_prefix_cache``，比直接 ``scheduler.add`` 安全。计时从第一次
-    add_request 之前开始，因此同一批里后提交的请求 TTFT 含等待前序提交的时间
-    （可忽略）。
-    """
+    '提交一批请求并驱动到全部完成。'
     t0 = time.perf_counter()
     seqs = []
     for prompt_ids, audio, _item in requests:
         seqs.append(engine.add_request(prompt_ids, sampling_params, audio=audio))
-
     first = {seq.seq_id: None for seq in seqs}
     seen = {seq.seq_id: 0 for seq in seqs}
     finished = {seq.seq_id: None for seq in seqs}
@@ -275,7 +179,6 @@ def run_batch(engine, requests, sampling_params):
                 seen[seq.seq_id] = n
             if finished[seq.seq_id] is None and seq.is_finished:
                 finished[seq.seq_id] = now - t0
-
     eos = engine.eos_token_id
     out = []
     for seq in seqs:
@@ -283,11 +186,6 @@ def run_batch(engine, requests, sampling_params):
         tokens = [t for t in seq.completion_token_ids if t != eos]
         out.append((tokens, first[seq.seq_id], t_done))
     return out
-
-
-# ----------------------------------------------------------------------------
-# CLI
-# ----------------------------------------------------------------------------
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Qwen3-ASR 转写 / 基准（TTFT、RTF、TPS、CER）。"
@@ -347,10 +245,7 @@ def _mean(values):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-
-
     from scripts.bench_utils import percentile
-
     wav_paths = collect_wavs(args)
     references = {}
     ref_source = args.reference_jsonl
@@ -360,15 +255,11 @@ def main(argv=None):
         if not os.path.isfile(ref_source):
             raise SystemExit(f"--reference-jsonl 不存在: {ref_source}")
         references = load_references(ref_source, wav_paths)
-
-    # 先给一行反馈：torch/torch_npu 导入在板卡上需 ~20s，期间没有任何输出。
     print("[FlashEngine] Importing runtime (torch / torch_npu / transformers / audio tower, "
           "may take ~20s on Ascend boards) ...", flush=True)
     from flashengine import LLM, SamplingParams
     from flashengine.asr_processor import AsrProcessor
-
     processor = AsrProcessor.from_pretrained(args.model)
-
     # 先把所有音频过一遍 processor（mel + prompt），计时窗只包住引擎。
     items = []
     for path in wav_paths:
@@ -383,7 +274,6 @@ def main(argv=None):
                       "built": built, "audio": audio,
                       "ref": ref["text"] if ref else None,
                       "ref_language": ref.get("language") if ref else None})
-
     max_num_seqs = args.max_num_seqs or max(1, args.batch_size)
     kwargs = dict(enforce_eager=args.eager, tensor_parallel_size=1, backend=args.backend,
                   max_model_len=args.max_model_len, max_num_seqs=max_num_seqs,
@@ -397,22 +287,18 @@ def main(argv=None):
     if args.dtype:
         kwargs["dtype"] = args.dtype
     engine = LLM(args.model, **kwargs)
-
     sampling = SamplingParams(temperature=args.temperature, top_p=args.top_p,
                               top_k=args.top_k, max_tokens=args.max_tokens)
-
     print(f"[Config] backend={args.backend} eager={args.eager} "
           f"max_model_len={args.max_model_len} max_num_seqs={max_num_seqs} "
           f"batch_size={args.batch_size} language={args.language or 'auto'} "
           f"max_tokens={args.max_tokens} wavs={len(items)}", flush=True)
-
     # 预热：复用第一条，让图捕获 / 权重加载后的首个 kernel 冷启动落在统计外。
     if args.warmup > 0 and items:
         warm = items[:max(1, min(args.warmup, len(items)))]
         requests = [(it["built"]["input_ids"], it["audio"], it) for it in warm]
         run_batch(engine, requests, sampling)
         print(f"[Warmup] {len(warm)} 条完成（不计入统计）", flush=True)
-
     per_item, batch_walls, batch_audio, batch_tokens = [], [], [], []
     cursor = 0
     batch_index = 0
@@ -427,7 +313,6 @@ def main(argv=None):
         batch_walls.append(batch_wall)
         batch_audio.append(sum(it["seconds"] for it in batch))
         batch_tokens.append(sum(len(tokens) for tokens, _t, _w in outputs))
-
         print(f"\n--- batch {batch_index}: {len(batch)} 条, 墙钟 {batch_wall:.3f}s ---")
         for it, (tokens, ttft, wall) in zip(batch, outputs):
             text = engine.tokenizer.decode(tokens, skip_special_tokens=True)
@@ -455,8 +340,6 @@ def main(argv=None):
             if ref is not None:
                 print(f"  ref : {ref!r}")
                 print(f"  CER : {_format_pct(cer)}")
-
-    # ---- 汇总 ----
     ttfts = [row["ttft_ms"] for row in per_item]
     walls = [row["wall_seconds"] for row in per_item]
     rtfs = [row["rtf"] for row in per_item]
@@ -473,7 +356,6 @@ def main(argv=None):
         if ref_norm:
             corpus_ref += len(ref_norm)
             corpus_edits += edit_distance(ref_norm, normalize_text(row["transcription"]))
-
     def _fmt_p(values, fmt, suffix=""):
         values = [v for v in values if v is not None]
         if not values:
@@ -481,7 +363,6 @@ def main(argv=None):
         return (f"mean={format(_mean(values), fmt)}{suffix} "
                 f"p50={format(percentile(values, 50), fmt)}{suffix} "
                 f"p95={format(percentile(values, 95), fmt)}{suffix}")
-
     print("\n===== ASR Benchmark Result =====")
     print(f"model={args.model} backend={args.backend} eager={args.eager} "
           f"batch_size={args.batch_size} language={args.language or 'auto'} "
@@ -502,15 +383,11 @@ def main(argv=None):
         print("CER: 参考 JSONL 已加载，但没有条目匹配到本次音频（检查 path/file 字段）")
     else:
         print("CER: 无参考转写（--reference-jsonl），跳过")
-
     if args.save_jsonl:
         with open(args.save_jsonl, "w", encoding="utf-8") as fh:
             for row in per_item:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(f"[Saved] {args.save_jsonl}")
-
     return 0
-
-
 if __name__ == "__main__":
     sys.exit(main())

@@ -1,16 +1,4 @@
-"""Linux 容器内的服务托管：只管理本目录、记录过启动时间的单个进程。
-
-安全边界（误停别的服务是这里唯一的风险）：
-- 状态文件只记录**本框架**启动的子进程：``python -u -m flashengine serve --config ...``；
-- 停止前同时核对 PID、内核启动计数（``/proc/<pid>/stat`` 第 22 字段）、cwd、完整 argv
-  与记录里的源码根目录，任意一项不符即拒绝发送信号（PID 被复用时不误杀）；
-- 有 ``os.pidfd_open`` 时经 pidfd 发 SIGTERM，彻底避开「校验后 PID 被复用」的竞态；
-- 不扫描全局进程、不发送 SIGKILL，也不停止占用端口的其他服务。
-
-本模块只依赖标准库与 ``flashengine.version``（该模块纯标准库、不 import torch），
-``python -c "import scripts.service_control"`` 在无 torch 的机器上可用。
-"""
-
+'Linux 容器内的服务托管：只管理本目录、记录过启动时间的单个进程。'
 import json
 import math
 import os
@@ -22,12 +10,8 @@ import sys
 import time
 from urllib.request import urlopen
 import uuid
-
 from flashengine.version import SERVICE_NAME, VERSION
-
-
 ROOT = Path(__file__).resolve().parents[1]
-# 运行期状态（PID/日志/一次性配置）默认落在源码根的 runtime/；可用环境变量改到 tmpfs。
 RUNTIME_DIR_ENV = "FLASHENGINE_RUNTIME_DIR"
 
 
@@ -38,11 +22,7 @@ def runtime_dir(root=ROOT):
 
 
 def process_identity(pid):
-    """读取 PID 的启动计数、cwd 与 argv；进程不存在或已成僵尸时返回 None。
-
-    ``start_ticks`` 是内核为每个进程分配的启动时间（jiffies），PID 复用时必然不同，
-    因此它是「同一个进程」最可靠的判据。
-    """
+    '读取 PID 的启动计数、cwd 与 argv；进程不存在或已成僵尸时返回 None。'
     try:
         proc = Path("/proc") / str(pid)
         values = (proc / "stat").read_text().rsplit(") ", 1)[1].split()
@@ -101,7 +81,6 @@ def control(command, settings, timeout):
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout 必须为有限正数")
     import fcntl
-
     folder = runtime_dir()
     state_path = folder / "service.json"
     with (folder / "service.lock").open("a") as lock:
@@ -127,7 +106,6 @@ def control(command, settings, timeout):
                     raise RuntimeError("状态记录的进程身份异常，拒绝覆盖状态文件")
                 print(f"FRAMEWORK_SERVICE_ALREADY_RUNNING PID={state['pid']} LOG={state['log']}", flush=True)
                 return 0 if ready(state) else 1
-            # 不停止占用端口的其他服务；绑定检查失败则直接报告。
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                 probe.bind((settings.host, settings.port))
             config_path = folder / "service_config.json"
@@ -154,7 +132,6 @@ def control(command, settings, timeout):
                      "probe_host": "127.0.0.1" if settings.host == "0.0.0.0" else settings.host}
             state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"FRAMEWORK_SERVICE_STARTING PID={state['pid']} LOG={log_path}", flush=True)
-    # 就绪/退出等待不持有文件锁，允许用户在启动期间查询或停止。
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         current = process_identity(state["pid"])

@@ -3,8 +3,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from datetime import timedelta
 import tempfile
-
-# 权重加载期允许先按 config 声明的 rank/world_size 构建模型（TP 分片依据），
 # 待两 rank 各自完成权重装载后再初始化 HCCL；此时用显式覆盖避免 dist 未初始化报错。
 _OVERRIDE = None
 
@@ -27,7 +25,6 @@ class ParallelContext:
     backend: object
     store_dir: object = None
     owns_group: bool = False
-
     @classmethod
     def start(cls, config, rank):
         import torch.distributed as dist

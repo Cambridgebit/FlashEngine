@@ -1,5 +1,4 @@
 """外部 Triton Python Backend 可直接导入的薄适配入口。"""
-
 import importlib
 import json
 import math
@@ -7,9 +6,7 @@ import os
 from dataclasses import fields
 from threading import Event
 from time import monotonic, sleep
-
 import numpy as np
-
 from flashengine.sampling_params import SamplingParams
 from flashengine.serving import EngineService, ServiceUnavailable
 from flashengine.engine.requests import RequestCapacityError
@@ -33,10 +30,8 @@ class TritonPythonModel:
             raise ValueError("请设置 max_batch_size: 0；请求由引擎连续批处理")
         self._decoupled = bool(config.get("model_transaction_policy", {}).get("decoupled", False))
         parameters = config.get("parameters", {})
-
         def parameter(name, default=None):
             return parameters.get(name, {}).get("string_value", default)
-
         model = parameter("model_path")
         if not model:
             raise ValueError("parameters.model_path 必须指定本地模型目录")
@@ -72,15 +67,12 @@ class TritonPythonModel:
                 if get_backend().device_name != "cuda":
                     raise ValueError("该设备运行时必须使用 CPU 实例及显式 device_ids")
             return _create_engine(model, options)
-
         self._service = EngineService(factory,
                                       max_pending=int(options.get("max_pending_requests", 1024)),
                                       **timeouts)
-
     def _input(self, request, name):
         tensor = self._pb.get_input_tensor_by_name(request, name)
         return None if tensor is None else tensor.as_numpy()
-
     def _parse(self, request):
         text, ids = self._input(request, "PROMPT"), self._input(request, "INPUT_IDS")
         if (text is None) == (ids is None):
@@ -105,7 +97,6 @@ class TritonPythonModel:
         if stream and not self._decoupled:
             raise ValueError("流式请求需要 decoupled 模型配置")
         return prompt, sampling, stream
-
     def _response(self, result=None, error=None):
         pb = self._pb
         if error is not None:
@@ -121,7 +112,6 @@ class TritonPythonModel:
                   ("COMPLETION_TOKENS", [result["completion_tokens"]], np.int64)]
         return pb.InferenceResponse(output_tensors=[pb.Tensor(name, np.array(value, dtype=dtype))
                                                     for name, value, dtype in values])
-
     def execute(self, requests):
         pending = []
         for request in requests:
@@ -167,7 +157,6 @@ class TritonPythonModel:
             if any(response is None for response in responses):
                 sleep(0.01)
         return responses
-
     def finalize(self):
         service = getattr(self, "_service", None)
         if service is not None:

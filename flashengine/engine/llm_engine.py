@@ -8,7 +8,6 @@ from time import perf_counter
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 import torch.distributed as dist
-
 from flashengine.config import Config, collect_eos_token_ids
 from flashengine.sampling_params import SamplingParams
 from flashengine.engine.sequence import Sequence
@@ -16,13 +15,10 @@ from flashengine.engine.scheduler import Scheduler
 from flashengine.engine.model_runner import ModelRunner
 from flashengine.engine.observer import EngineObserver
 from flashengine.engine.requests import EngineRequests
-
-
 _ENGINE_SLOT = Lock()
 
 
 def _worker_config(model, config_kwargs, shm_name, hccl_port, rank):
-    # Reconstruct process-local backend instead of pickling runtime operator handles.
     config = Config(model, **config_kwargs)
     config.shm_name = shm_name
     config.hccl_port = hccl_port
@@ -32,11 +28,6 @@ def _worker_config(model, config_kwargs, shm_name, hccl_port, rank):
 
 def _tp_worker_run(config, rank, event):
     ModelRunner(config, rank, event)
-
-
-def _tp_worker(model, config_kwargs, shm_name, hccl_port, rank, event):
-    config = _worker_config(model, config_kwargs, shm_name, hccl_port, rank)
-    _tp_worker_run(config, rank, event)
 
 
 def _spec_context_note(config) -> str:
@@ -50,7 +41,6 @@ def _spec_context_note(config) -> str:
 class LLMEngine(EngineRequests):
 
     def __init__(self, model, **kwargs):
-        # 在 Config/Sequence/后端全局状态产生副作用前拒绝同进程第二份引擎。
         if not _ENGINE_SLOT.acquire(blocking=False):
             raise RuntimeError("每个引擎必须在独立进程中运行")
         if dist.is_initialized():
@@ -78,8 +68,6 @@ class LLMEngine(EngineRequests):
         shm_name = f"flashengine-{uuid4().hex}"
         hccl_port = 0
         # Ascend310P socket transport: spawn TP workers before main Config
-        # build. Workers import torch_npu and build their own Config in
-        # parallel with rank0, removing the ~Config-build skew that used to
         # stall HCCL init and desynchronize weight page-cache access.
         tp_size = int(config_kwargs.get("tensor_parallel_size", 1) or 1)
         if tp_size > 1:
@@ -120,8 +108,6 @@ class LLMEngine(EngineRequests):
             flush=True,
         )
         Sequence.block_size = config.kvcache_block_size
-        # Load the tokenizer in parallel with worker startup/model loading
-        # (CPU-only) so the 1.5-2.5 s board load is not on the critical path.
         tokenizer_load_s = 0.0
         tokenizer_box: dict = {}
 
@@ -135,14 +121,12 @@ class LLMEngine(EngineRequests):
                 tokenizer_box["error"] = exc
             finally:
                 tokenizer_load_s = perf_counter() - tokenizer_t0
-
         tokenizer_thread = Thread(
             target=_load_tokenizer, name="flashengine-tokenizer", daemon=True)
         tokenizer_thread.start()
         workers_t0 = perf_counter()
         if early_socket:
             from flashengine.parallel.worker import wait_socket_workers
-            # 不在此处等 worker ready：rank0 立刻进入 ModelRunner 构建/装载，
             # rank1 在后台导入并装载；两 rank 在 HCCL init 处自然汇合。
             worker_ready_wait = True
         else:
@@ -191,8 +175,6 @@ class LLMEngine(EngineRequests):
                 self.model_runner.state_runtime.pin
             )
         if config.tensor_parallel_size > 1 and config.backend_impl.parallel_policy.transport == "socket":
-            # Scheduler is rank zero; query rank-local draft/recurrent snapshots via
-            # the control channel. Do not run device collectives from the scheduler.
             manager = self.scheduler.block_manager
             runner = self.model_runner
             if manager.cache_hit_validator is not None:
@@ -205,7 +187,6 @@ class LLMEngine(EngineRequests):
                 manager.lease_listener = lambda block_id, h, expiry: runner.call("tp_pin_prefix", block_id, h, expiry)
                 manager.lease_listener_batch = lambda items: runner.call("tp_pin_prefix_many", items)
         self.scheduler.on_preempt = self._on_preempt_release
-        # Enqueue GPU work first, then prepare immutable hashes for the next
         # waiting request while the graph is running. Commit remains ordered.
         # prepare_waiting_prefix 只做纯 CPU 的不可变 token hash（不调用 device
         # validator/collective），TP>1 下同样是 host-only，可与 NPU 执行重叠。
@@ -251,23 +232,14 @@ class LLMEngine(EngineRequests):
         )
 
     def _warmup_lora_prefill(self, config):
-        """用真实适配器预热 LoRA 前向，避免服务端第一条请求白等算子编译。
-
-        310P 上 aclnn 的小 GEMM 按**行数**各自编译：LoRA 每个 binding 两次 GEMM，
-        Qwen3.5-9B 有 248 个 binding，一个没见过的前向行数首次要花约 0.4-0.5 s
-        （实测 spec 单请求 TTFT 因此比纯 DFlash 多 450 ms）。上面那条 "warmup"
-        只有 1 行，覆盖不到真实提示长度，所以这里再跑几个代表长度；只做前向、
-        max_tokens=1，不写 KV 之外的任何状态，也不影响后续前缀缓存。
-        """
+        '用真实适配器预热 LoRA 前向，避免服务端第一条请求白等算子编译。'
         manager = getattr(self.model_runner, "lora", None)
         if not getattr(config, "enable_lora", False) or manager is None or not manager.slots:
             return
         from flashengine.lora import LoRARequest
-
         name = sorted(manager.slots)[0]
         request = LoRARequest(lora_name=name)
         seed = self.tokenizer.encode("warmup") or [0]
-        # 短到长各一次：短提示覆盖闲聊，长提示覆盖 RAG/系统提示词。
         for length in (16, max(64, config.max_model_len // 2)):
             length = min(length, max(1, config.max_model_len - 2))
             prompt = (seed * (length // len(seed) + 1))[:length]
@@ -322,7 +294,6 @@ class LLMEngine(EngineRequests):
         print("[FlashEngine] Engine configuration:", flush=True)
         for key, value in fields:
             print(f"[FlashEngine]   {key}: {value}", flush=True)
-
         print("[FlashEngine] Startup timings:", flush=True)
         timings = (
             ("Model loading", stats["model_load_s"]),
@@ -340,7 +311,6 @@ class LLMEngine(EngineRequests):
                 print(f"[FlashEngine]   {label}: {seconds:.3f} s", flush=True)
         print(f"[FlashEngine] Engine ready in {engine_startup_s:.3f} s", flush=True)
         # KV 池过小是大面积抢占的直接原因（310P 上重启 server 不释放 NPU 显存，
-        # 上次运行的残留会把 util 预算吃掉，池子缩到几十个块，表现为「并发就卡」）。
         need_tokens = config.max_num_seqs * min(config.max_model_len, 256)
         if kv_capacity_tokens < need_tokens:
             print(f"[FlashEngine] [WARN] KV 池只有 {kv_capacity_tokens} tokens，"
@@ -366,7 +336,6 @@ class LLMEngine(EngineRequests):
                 atexit.unregister(callback)
             except Exception:
                 pass
-
         runner = getattr(self, "model_runner", None)
         if runner is not None:
             scheduler = getattr(self, "scheduler", None)
@@ -376,7 +345,6 @@ class LLMEngine(EngineRequests):
                         self.cancel_request(seq)
                     except Exception as exc:
                         print(f"[FlashEngine] Warning: request cleanup failed: {exc}", flush=True)
-                # 状态验证器是绑定方法；卸载时断开，避免间接持有整份模型与状态池。
                 scheduler.block_manager.cache_hit_validator = None
                 scheduler.block_manager.prefix_state_validator = None
                 scheduler.block_manager.prefix_tail_validator = None
@@ -391,7 +359,6 @@ class LLMEngine(EngineRequests):
                 print(f"[FlashEngine] Warning: model runner shutdown failed: {exc}", flush=True)
             finally:
                 del self.model_runner
-
         for process in getattr(self, "ps", []):
             if runner is None and process.is_alive():
                 process.terminate()
@@ -530,7 +497,6 @@ class LLMEngine(EngineRequests):
             hook = getattr(self.model_runner, "commit_spec_prefix", None)
             if hook is not None:
                 if self.config.tensor_parallel_size > 1:
-                    # The shared scheduler must not publish a page until every
                     # rank has materialized accepted draft KV on that page.
                     if (self.config.enable_prefix_cache and not seq.skip_prefix_cache
                             and end // self.config.kvcache_block_size > start // self.config.kvcache_block_size):
@@ -594,7 +560,6 @@ class LLMEngine(EngineRequests):
                 **block_manager.get_prefix_stats(),
                 "used_blocks": len(block_manager.used_block_ids),
                 "total_blocks": len(block_manager.blocks),
-                # 会话租约 / 深度加权驱逐的命中计数（BS=1 Agent 负载观测用）。
                 "evict": block_manager.get_evict_stats(),
                 "lease": {
                     "ttl_s": block_manager.lease_ttl,
@@ -644,11 +609,7 @@ class LLMEngine(EngineRequests):
         self.model_runner.backend.synchronize()
 
     def _trim_stop_tokens(self, token_ids: list[int]) -> list[int]:
-        """去掉末尾的终止 token（如 <|im_end|> / <|endoftext|>），只影响文本解码。
-
-        `completion_token_ids` 本身保留终止 token（调度与统计口径不变），仅返回文本时
-        裁剪，避免把 `<|im_end|>` 之类的特殊标记写进用户可见的转写/回答里。
-        """
+        '去掉末尾的终止 token（如 <|im_end|> / <|endoftext|>），只影响文本解码。'
         if not token_ids:
             return token_ids
         stops = set(getattr(self.config, "eos_ids", ()) or ())

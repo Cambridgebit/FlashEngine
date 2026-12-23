@@ -1,10 +1,7 @@
-
 import os
 from glob import glob
-
 import torch
 from torch import nn
-
 from flashengine.parallel.context import (
     rank as parallel_rank,
     world_size as parallel_world_size,
@@ -44,7 +41,6 @@ def block_attention_mask(ctx_lens, max_ctx, rows, causal=False, window=None):
 
 
 class DFlashBlockAttention(nn.Module):
-
     def __init__(self, config, rotary_emb, layer_idx=0) -> None:
         super().__init__()
         self.is_causal, self.sliding_window = block_draft_attention(config)[layer_idx]
@@ -76,7 +72,6 @@ class DFlashBlockAttention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_cache = self.v_cache = torch.tensor([])
-
     def forward(
         self,
         hidden_states: torch.Tensor,      # [n*rows, h]
@@ -157,14 +152,12 @@ class DFlashBlockAttention(nn.Module):
 
 
 class DFlashDecoderLayer(nn.Module):
-
     def __init__(self, config, rotary_emb, layer_idx=0) -> None:
         super().__init__()
         self.self_attn = DFlashBlockAttention(config, rotary_emb, layer_idx)
         self.mlp = Qwen3MLP(config.hidden_size, config.intermediate_size, config.hidden_act)
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
     def forward(self, hidden_states, residual, positions, n, rows, k_ctx, v_ctx, mask,
                 query_slots=None, block_tables=None, context_lens=None,
                 max_seq_len=None, dense_context_lens=None, paged_mask=None, ring_slots=None):
@@ -188,9 +181,7 @@ class DFlashDecoderLayer(nn.Module):
 
 
 class DFlashDraftModel(nn.Module):
-
     packed_modules_mapping = PACKED_MODULES_MAPPING
-
     def __init__(self, config, target_embed_tokens: nn.Module,
                  target_lm_head_weight: torch.Tensor, max_position: int | None = None) -> None:
         super().__init__()
@@ -207,9 +198,6 @@ class DFlashDraftModel(nn.Module):
         self.lm_head_weight = target_lm_head_weight
         self.tp_size = parallel_world_size()
         self.tp_rank = parallel_rank()
-        # 缩减词表（speculators 格式）：draft 词表小于目标词表，d2t 为增量映射表
-        # （target_id = draft_id + d2t[draft_id]，与 EAGLE3 同口径）；全词表时
-        # 增量恒为 0，映射退化为恒等。
         draft_vocab = int(getattr(config, "draft_vocab_size", None) or config.vocab_size)
         self.draft_vocab_size = draft_vocab
         self.reduced_vocab = draft_vocab != int(config.vocab_size)
@@ -235,7 +223,6 @@ class DFlashDraftModel(nn.Module):
         self.draft_ring = None
         self.ctx_k_cache = torch.tensor([])
         self.ctx_v_cache = torch.tensor([])
-
     def _build_fused_kv_buffers(self) -> None:
         attns = [layer.self_attn for layer in self.layers]
         a0 = attns[0]
@@ -253,10 +240,8 @@ class DFlashDraftModel(nn.Module):
         self._mask_embed = self.embed_tokens(torch.tensor(
             [self.mask_token_id], dtype=torch.int64,
             device=self.embed_tokens.weight.device))  # [1, h]
-
     def query_rows(self, num_tokens: int) -> int:
         return num_tokens + (not self.sample_from_anchor)
-
     def sample_proposals(self, logits, anchor_ids, num_tokens, temperatures,
                          top_ps, top_ks, sample):
         ids = sample(
@@ -266,11 +251,8 @@ class DFlashDraftModel(nn.Module):
             top_ks.repeat_interleave(num_tokens),
         )
         return ids.view(anchor_ids.numel(), num_tokens)
-
     def map_to_target_ids(self, draft_ids: torch.Tensor) -> torch.Tensor:
-        # d2t 为增量映射表：target = draft + d2t[draft]（全词表时增量为 0）。
         return draft_ids + self.d2t[draft_ids]
-
     def project_context_kv(self, aux: torch.Tensor, positions: torch.Tensor,
                            slots: torch.Tensor) -> None:
         T = aux.size(0)
@@ -300,7 +282,6 @@ class DFlashDraftModel(nn.Module):
             else:
                 self.ctx_k_cache[slots, physical, lid] = k_lid.reshape(T, self._num_kv_heads, hd)
                 self.ctx_v_cache[slots, physical, lid] = v_all[:, lid]
-
     def forward_block(self, last_token_ids: torch.Tensor, positions: torch.Tensor,
                       ctx_slots: torch.Tensor, ctx_lens: torch.Tensor,
                       max_ctx: int, rows: int,
@@ -330,8 +311,6 @@ class DFlashDraftModel(nn.Module):
             if self.draft_ring is not None:
                 max_ctx = min(max_ctx, self.draft_ring.window)
                 if direct_ring:
-                    # Pass raw strided per-layer storage plus absolute ends.
-                    # Triton consumes the ring directly; no all-layer gather.
                     k_all, v_all = self.ctx_k_cache, self.ctx_v_cache
                     ring_slots = ctx_slots
                 else:
@@ -380,20 +359,17 @@ def load_dflash_draft(model: DFlashDraftModel, path: str) -> None:
     bin_path = os.path.join(path, "pytorch_model.bin")
     if os.path.exists(bin_path):
         state = torch.load(bin_path, map_location="cpu", weights_only=True)
-
         def items():
             yield from state.items()
     else:
         from safetensors import safe_open
         files = glob(os.path.join(path, "*.safetensors"))
         assert files, f"No DFlash draft weight files found in {path}."
-
         def items():
             for file in files:
                 with safe_open(file, "pt", "cpu") as f:
                     for name in f.keys():
                         yield name, get_cpu_tensor(f, name)
-
     total_bytes = safetensors_total_bytes(path)
     profile = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
     timed = None
@@ -439,8 +415,6 @@ def _load_dflash_items(model, source) -> None:
         if name == "embed_tokens.weight":
             if model.embed_tokens.weight.shape != tensor.shape:
                 raise ValueError("DFlash embedding size differs from the target vocabulary")
-            # 不做默认随机初始化：ARM CPU 上 6 亿元素 normal_ 约 40s（实测），
-            # 且随后会被 checkpoint 覆盖；直接在目标设备上建空权重交给下方加载器。
             _emb = nn.Embedding(tensor.shape[0], tensor.shape[1],
                                 dtype=model.fc.weight.dtype,
                                 _weight=torch.empty(tensor.shape,

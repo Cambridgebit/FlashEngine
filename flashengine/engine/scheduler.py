@@ -1,11 +1,8 @@
 from __future__ import annotations
-
 from collections import deque
 from typing import TYPE_CHECKING
-
 if TYPE_CHECKING:
     from flashengine.config import Config
-
 from flashengine.engine.block_manager import BlockManager
 from flashengine.engine.sequence import Sequence, SequenceStatus
 
@@ -18,7 +15,6 @@ class Scheduler:
         self.enable_chunked_prefill = config.enable_chunked_prefill
         self.max_num_partial_prefills = config.max_num_partial_prefills
         self.eos = config.eos
-        # 多值 eos（Qwen3-ASR 有 {151643, 151645} 两个结束符）：任一命中即停。
         self.eos_ids = frozenset(getattr(config, "eos_ids", ()) or ())
         if not self.eos_ids and self.eos is not None and self.eos >= 0:
             self.eos_ids = frozenset({self.eos})
@@ -41,7 +37,6 @@ class Scheduler:
             "overlap_prefix_blocks": 0,
             "overlap_readbacks": 0,
         }
-
         num_blocks = config.num_kvcache_blocks
         backend = config.backend_impl
         if backend.reserve_dummy_kv_block():
@@ -125,7 +120,6 @@ class Scheduler:
         num_batched_tokens = 0
         partial_prefills = self._num_partial_prefills()
         active = len(self.running) + partial_prefills
-
         while self.waiting and len(scheduled) < self.max_num_seqs:
             seq = self.waiting[0]
             head_hit = None
@@ -150,23 +144,17 @@ class Scheduler:
             was_partial = bool(seq.block_table)
             if not was_partial and active >= self.max_num_seqs:
                 break
-
             remaining_budget = self.max_num_batched_tokens - num_batched_tokens
             if remaining_budget <= 0:
                 break
-
             if not was_partial:
                 num_cached_blocks = head_hit if head_hit is not None else self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
-                    # Do not evict a decoding request merely to admit a waiting
-                    # request: under pressure this can cause endless re-prefill.
-                    # Decode (or finish the partial prefill) frees pages first.
                     break
                 remaining_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_cached_blocks = 0
                 remaining_tokens = seq.num_tokens - seq.num_cached_tokens
-
             if self.canonical_prefix:
                 from flashengine.parallel.prefix import canonical_query_tokens
                 start = seq.num_cached_tokens if was_partial else num_cached_blocks * self.block_size
@@ -177,12 +165,10 @@ class Scheduler:
                     break
                 if not was_partial and partial_prefills >= self.max_num_partial_prefills:
                     break
-
             if not was_partial:
                 self.block_manager.allocate(seq, num_cached_blocks)
                 active += 1
                 self.stats["admitted_requests"] += 1
-
             seq.num_scheduled_tokens = min(remaining_tokens, remaining_budget)
             if seq.num_scheduled_tokens <= 0:
                 raise RuntimeError(
@@ -191,7 +177,6 @@ class Scheduler:
             num_batched_tokens += seq.num_scheduled_tokens
             scheduled.append(seq)
             self._touch(seq)
-
             complete = (
                 seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens
             )
@@ -207,7 +192,6 @@ class Scheduler:
                 break
             if self.canonical_prefix:
                 break  # isolate prefill GEMM and attention query shape
-
         if scheduled:
             self.stats["steps"] += 1
             self.stats["prefill_steps"] += 1
@@ -251,17 +235,14 @@ class Scheduler:
             if prefills:
                 self._prefer_decode = bool(self.running)
                 return prefills, True
-
         decodes = self._schedule_decode()
         if decodes:
             self._prefer_decode = False
             return decodes, False
-
         prefills = self._schedule_prefill()
         if prefills:
             self._prefer_decode = bool(self.running)
             return prefills, True
-
         raise RuntimeError(
             "Scheduler cannot make progress: no KV capacity is available for "
             "the waiting request and no running request can be decoded."
@@ -301,20 +282,15 @@ class Scheduler:
                 continue
             width = num_draft_tokens + 1
             # Preserve the existing context/backend-limit path. KV pressure and
-            # remaining output budget must NEVER disable speculative decoding.
             target_only = (
                 self.max_model_len - len(seq) < width
                 or (needs_target_only is not None and needs_target_only(seq))
             )
-            # Verify writes anchor + k proposals (positions len-1 .. len+k-1).
-            # The sampled bonus token is consumed only by the next round.
             target = len(seq) if target_only else len(seq) + num_draft_tokens
             while not self.block_manager.ensure_capacity(seq, target):
                 if not self.running:
                     self.preempt(seq)
                     break
-                # No model work has started yet; free an unselected sequence
-                # instead of sacrificing the full speculative round.
                 victim = min(self.running, key=lambda item: getattr(item, "_lru_tick", 0))
                 self.running.remove(victim)
                 self.preempt(victim)
@@ -342,8 +318,6 @@ class Scheduler:
                 if self._maybe_finish(seq, token_id):
                     seq.status = SequenceStatus.FINISHED
                     break
-            # The final emitted token is not yet computed. Publish only the
-            # verified input rows, never rejected proposals or the bonus.
             end = len(seq) - 1
             if end > start and not self.canonical_prefix:
                 if cache_commit is None or cache_commit(seq, start, end) is not False:
@@ -363,8 +337,6 @@ class Scheduler:
             if not self.canonical_prefix:
                 self.block_manager.hash_blocks(seq)
             elif is_prefill:
-                # Only canonical prompt rows may seed reusable pages. Decode
-                # and preemption-generated suffixes are not cache publishers.
                 self.block_manager.hash_blocks(seq, end=min(seq.num_prompt_tokens,
                     seq.num_cached_tokens + seq.num_scheduled_tokens))
             seq.num_cached_tokens += seq.num_scheduled_tokens

@@ -1,7 +1,5 @@
 """将 Python 已确认的 Qwen3 行为冻结为无 Python 部署 bundle。"""
-
 from __future__ import annotations
-
 import gzip
 import hashlib
 import json
@@ -11,7 +9,6 @@ import shutil
 import struct
 import subprocess
 import tarfile
-
 CONTRACT_VERSION = "0.4.0"
 BUNDLE_FORMAT = "1.3.0"
 DTYPE_BYTES = {"F16": 2, "BF16": 2, "F32": 4, "I64": 8, "I8": 1, "BOOL": 1}
@@ -428,7 +425,6 @@ def export_bundle(model, output, *, draft=None, spec_num_tokens=None, hardlink=F
             configure_dflash(dc,raw,target,spec_num_tokens)
             config["draft"] = dc
             sources.append(("draft",draft,dc))
-    # 在复制大权重前完成所有结构验证。
     for kind, directory, mc in sources:
         plans[kind] = weight_plan(directory, mc, draft=kind == "draft")
     return _write_bundle(model,output,target,config,sources,plans,token_data,AutoTokenizer,hardlink,verifier)

@@ -1,11 +1,6 @@
-
 from __future__ import annotations
-
 from dataclasses import dataclass
-
 import torch
-
-
 _CAPTURING = False
 _PENDING: list["PagedAttnCapture"] = []
 _SUPPORT_CACHE: bool | None = None
@@ -31,16 +26,13 @@ def supports_pa_graph_update() -> bool:
     global _SUPPORT_CACHE
     if _SUPPORT_CACHE is not None:
         return _SUPPORT_CACHE
-
     import os
     import torch_npu
-
     flag = os.getenv("FLASHENGINE_ACLGRAPH_PA_UPDATE", "auto").strip().lower()
     if flag in {"0", "false", "off", "no"}:
         _SUPPORT_CACHE = False
         print("[FlashEngine] Paged-attention graph-task updates disabled by environment.")
         return _SUPPORT_CACHE
-
     apis_ok = (
         hasattr(torch.npu, "graph_task_group_begin")
         and hasattr(torch.npu, "graph_task_group_end")
@@ -55,12 +47,10 @@ def supports_pa_graph_update() -> bool:
             "using copy-only graph capture."
         )
         return _SUPPORT_CACHE
-
     if flag in {"1", "true", "on", "yes"}:
         _SUPPORT_CACHE = True
         print("[FlashEngine] Paged-attention graph-task updates force-enabled by environment.")
         return _SUPPORT_CACHE
-
     _SUPPORT_CACHE = False
     return _SUPPORT_CACHE
 
@@ -114,7 +104,6 @@ def capture_paged_attention(
             event = torch.npu.ExternalEvent()
         except Exception:  # pragma: no cover - env dependent
             event = None
-
     torch.npu.graph_task_group_begin(stream)
     torch_npu._npu_paged_attention(
         query=query,
@@ -129,7 +118,6 @@ def capture_paged_attention(
         workspace=workspace,
     )
     handle = torch.npu.graph_task_group_end(stream)
-
     _PENDING.append(
         PagedAttnCapture(
             query=query,

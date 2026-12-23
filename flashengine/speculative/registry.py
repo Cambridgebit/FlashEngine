@@ -1,6 +1,4 @@
-
 from __future__ import annotations
-
 from dataclasses import dataclass
 import os
 import time
@@ -44,9 +42,6 @@ def _normalize_block_draft(draft_config: Any) -> None:
         if target_layer_ids is None:
             aux_layer_ids = getattr(draft_config, "aux_hidden_state_layer_ids", None)
             if aux_layer_ids:
-                # speculators 格式：aux_hidden_state_layer_ids 是 vLLM/eagle 口径的
-                # 捕获层号；DFlash 主体的 target_layer_ids 比它小一（对齐 vLLM 对
-                # speculators 的转换），本仓按 Qwen3 做 +1 换算后正好还原捕获层号。
                 target_layer_ids = [int(i) - 1 for i in aux_layer_ids]
         dflash_config = {
             "block_size": getattr(draft_config, "block_size", None),
@@ -76,17 +71,10 @@ def _normalize_dspark(draft_config: Any) -> None:
 
 
 def load_draft_config(path: str) -> Any:
-    """加载草稿模型配置：标准 HF 自动解析优先，回退 speculators 平铺格式。
-
-    vllm-project/speculators 导出的 DFlash 草稿没有 ``model_type``，
-    ``AutoConfig`` 无法识别；这里按官方转换口径（vLLM 对 speculators 的处理）
-    从 ``transformer_layer_config`` 重建配置，并透传顶层字段供归一化使用。
-    """
+    '加载草稿模型配置：标准 HF 自动解析优先，回退 speculators 平铺格式。'
     import json
     import os
-
     from transformers import AutoConfig, PretrainedConfig
-
     try:
         return AutoConfig.from_pretrained(path)
     except Exception:
@@ -106,7 +94,6 @@ def load_draft_config(path: str) -> Any:
             data.get("architectures") or ["DFlashDraftModel"])
         # speculators 把草稿侧字段放在顶层，`transformer_layer_config` 只含文本骨干。
         # 这些字段必须原样透传，否则 DSpark 在构造 Markov head 时读 markov_rank 会
-        # AttributeError（Qwen3-0.6B-Dspark_1 就是 model_type 缺失 + 该类检查点）。
         for key in (
             "block_size",
             "mask_token_id",
@@ -175,12 +162,10 @@ class SpecMethodAdapter:
     can_sample_from_anchor: bool = False
     tp_shard_plan: Any = None
     tp_candidate_plan: Any = None
-
     def build_runtime(self, runner):
         runtime = import_module("flashengine.speculative.runtime")
         cls = runtime.BlockDraftRuntime if self.block_draft else runtime.SpecRuntime
         return cls(runner)
-
     def matches(self, draft_config: Any) -> bool:
         architectures = tuple(
             str(a) for a in (getattr(draft_config, "architectures", None) or ())
@@ -190,13 +175,10 @@ class SpecMethodAdapter:
             for marker in self.architectures
             for architecture in architectures
         )
-
     def normalize_config(self, draft_config: Any) -> None:
         self.normalizer(draft_config)
-
     def configure_num_tokens(self, draft_config: Any, requested: int) -> int:
         return self.num_tokens_resolver(draft_config, requested)
-
     def build_draft(self, config, target_model):
         module = import_module(self.module)
         cls = getattr(module, self.class_name)
@@ -222,8 +204,6 @@ class SpecMethodAdapter:
                 flush=True,
             )
         return model
-
-
 _SPEC_METHODS: dict[str, SpecMethodAdapter] = {}
 
 
@@ -269,8 +249,6 @@ def block_draft_methods() -> frozenset[str]:
 
 def registered_spec_methods() -> tuple[str, ...]:
     return tuple(_SPEC_METHODS)
-
-
 register_spec_method(
     SpecMethodAdapter(
         name="eagle3",

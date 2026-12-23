@@ -1,19 +1,5 @@
-"""工具调用协议 → 字节级生成语法。
-
-支持三种协议（都只约束"调用的形状"：名字必须是给定工具之一，参数按工具 schema 生成）：
-
-- ``xml_function``：MiniCPM5 系模板的 XML 形态，
-  ``<function name="f"><param name="p">v</param></function>``，多个调用换行分隔；
-- ``hermes``：Qwen3 / Hermes 系，
-  ``<tool_call>\\n{"name":"f","arguments":{...}}\\n</tool_call>``；
-- ``deepseek_v3``：DeepSeek V3.1+ 的专用 token 形态，
-  ``<｜｜tool▁calls▁begin｜｜><｜｜tool▁call▁begin｜｜>function<｜｜tool▁sep｜｜>f...``。
-
-另外提供 ``response_format`` 用的纯 JSON 语法（整个输出就是一个符合 schema 的 JSON 值）。
-"""
-
+'工具调用协议 → 字节级生成语法。'
 from __future__ import annotations
-
 from flashengine.structured.json_schema import JsonValue, compile_schema, text_literals
 from flashengine.structured.machines import (
     END,
@@ -22,9 +8,7 @@ from flashengine.structured.machines import (
     Literal,
     NumberText,
 )
-
 PROTOCOLS = ("xml_function", "hermes", "deepseek_v3")
-
 _CALLS_BEGIN = "<｜｜tool▁calls▁begin｜｜>"
 _CALL_BEGIN = "<｜｜tool▁call▁begin｜｜>"
 _SEP = "<｜｜tool▁sep｜｜>"
@@ -34,14 +18,11 @@ _CALLS_END = "<｜｜tool▁calls▁end｜｜>"
 
 class _Builder:
     """段表 + 后继边；返回段 id，后继可以先建后回填。"""
-
     def __init__(self):
         self.items = []
-
     def add(self, segment, succs=()):
         self.items.append((segment, tuple(succs)))
         return len(self.items) - 1
-
     def set_succ(self, seg_id, succs):
         self.items[seg_id] = (self.items[seg_id][0], tuple(succs))
 
@@ -78,17 +59,8 @@ def tool_pairs(tools, choice=None):
         pairs = [(name, schema) for name, schema in pairs if name == choice]
     return pairs
 
-
-# ---------------------------------------------------------------------------
-# XML（MiniCPM5）
-# ---------------------------------------------------------------------------
-
 def _xml_value_alternatives(builder, node, next_succs):
-    """XML 参数值的一/多个候选段；所有段的"值结束"后继都接到 ``next_succs``。
-
-    字符串与数值段自己吃掉终止符 ``</param>``（匹配终止符本身就是它们的状态）；枚举、
-    布尔、JSON 值不带终止符，统一再挂一个字面量 ``</param>``。
-    """
+    'XML 参数值的一/多个候选段；所有段的"值结束"后继都接到 ``next_succs``。'
     literals = text_literals(node.raw or {})
     if literals is not None:
         return tuple(
@@ -109,7 +81,6 @@ def _xml_value_alternatives(builder, node, next_succs):
         close = builder.add(Literal(b"</param>"), next_succs)
         return (builder.add(JsonValue(node), (close,)),)
     if node.kind == "union":
-        # XML 参数值不支持取并集，退化成自由文本（解析时按 schema 再转类型）。
         return (builder.add(FreeText(b"</param>", forbidden=b"&"), next_succs),)
     raise ValueError(f"不支持的 XML 参数类型：{node.kind}")
 
@@ -117,7 +88,6 @@ def _xml_value_alternatives(builder, node, next_succs):
 def _xml_tool_successors(builder, node, call_end):
     """按参数声明顺序铺参数链；必填参数不能跳过，可选参数可以跳过。"""
     memo = {}
-
     def chain(index):
         if index in memo:
             return memo[index]
@@ -142,7 +112,6 @@ def _xml_tool_successors(builder, node, call_end):
             succs.append(end)
         memo[index] = tuple(succs)
         return memo[index]
-
     return chain(0)
 
 
@@ -153,7 +122,6 @@ def _xml_grammar(pairs):
         entries[name] = builder.add(
             Literal(b'<function name="' + name.encode("utf-8") + b'">')
         )
-    # 多个调用之间允许换行；调用块也可以直接结束。
     separator = builder.add(Literal(b"\n"))
     call_end = tuple(entries.values()) + (separator, END)
     builder.set_succ(separator, call_end)
@@ -162,11 +130,6 @@ def _xml_grammar(pairs):
         successors = _xml_tool_successors(builder, node, call_end)
         builder.set_succ(entries[name], successors)
     return builder.items, tuple(entries.values())
-
-
-# ---------------------------------------------------------------------------
-# Hermes / Qwen3
-# ---------------------------------------------------------------------------
 
 def _hermes_grammar(pairs):
     builder = _Builder()
@@ -185,11 +148,6 @@ def _hermes_grammar(pairs):
         )
     builder.set_succ(head, tuple(entries))
     return builder.items, (head,)
-
-
-# ---------------------------------------------------------------------------
-# DeepSeek V3.1+ 专用 token 形态
-# ---------------------------------------------------------------------------
 
 def _deepseek_grammar(pairs):
     builder = _Builder()
@@ -213,11 +171,6 @@ def _deepseek_grammar(pairs):
     builder.set_succ(call_head, tuple(entries))
     builder.set_succ(calls_begin, (call_head,))
     return builder.items, (calls_begin,)
-
-
-# ---------------------------------------------------------------------------
-# 入口
-# ---------------------------------------------------------------------------
 
 def build_tool_grammar(tools, protocol, vocab, eos_ids, *, choice=None, name=None):
     if protocol not in PROTOCOLS:

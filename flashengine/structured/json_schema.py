@@ -1,37 +1,19 @@
-"""JSON Schema（实用子集）→ 字节级生成语法。
-
-设计取舍（与 vLLM/xgrammar 一类实现同向）：生成"规范形状"的 JSON，而不是穷举 schema 允许
-的所有写法——对象按 ``properties`` 声明顺序出键，必填键必须出现、可选键可以跳过，键集合
-之外不允许额外键；字符串/数值紧凑输出、不带空白；数组按 ``items`` 生成，``minItems`` /
-``maxItems`` 生效。``pattern`` / ``minLength`` / ``format`` / ``minimum`` 等"内容约束"忽略，
-它们不影响产出的 JSON 是否合法。
-
-不支持的结构在编译期就明确报错（而不是生成期静默放宽）：任意 JSON（空 schema）、
-``additionalProperties`` 为真的对象、``anyOf`` 分支首字节重叠、递归 ``$ref``。
-"""
-
+'JSON Schema（实用子集）→ 字节级生成语法。'
 from __future__ import annotations
-
 import json
-
 from flashengine.constraints import Utf8Tracker
 from flashengine.structured.machines import DONE, PENDING, Segment
-
-# JSON 字符串内容里不允许直接出现的字节：控制字符、引号、反斜杠（后两者另走语法分支）。
 _STRING_FORBIDDEN = frozenset(range(0x20)) | {0x22, 0x5C}
-
 _HEX = frozenset(b"0123456789abcdefABCDEF")
 
 
 class Node:
     """编译后的 schema 节点；状态机里按对象身份判等（同一份 schema 只编译一次）。"""
-
     __slots__ = (
         "kind", "label", "start_bytes", "props", "key_bytes", "cand_end",
         "required_tail", "items", "min_items", "max_items", "literals",
         "branches", "integer", "raw",
     )
-
     def __init__(
         self, kind, *, label="", start_bytes=frozenset(), props=(), key_bytes=(),
         cand_end=(), required_tail=(), items=None, min_items=0, max_items=0,
@@ -51,15 +33,8 @@ class Node:
         self.literals = tuple(literals)
         self.branches = tuple(branches)
         self.integer = bool(integer)
-
     def __repr__(self):
         return f"Node({self.kind}{':' + self.label if self.label else ''})"
-
-
-# ---------------------------------------------------------------------------
-# schema → Node
-# ---------------------------------------------------------------------------
-
 _IGNORED_KEYWORDS = frozenset({
     "title", "description", "default", "examples", "example", "$comment",
     "deprecated", "format", "pattern", "minLength", "maxLength", "minimum",
@@ -69,7 +44,6 @@ _IGNORED_KEYWORDS = frozenset({
     "if", "then", "else", "not", "dependentRequired", "dependentSchemas",
     "propertyNames", "patternProperties", "contentMediaType", "contentEncoding",
 })
-
 _DEFAULT_MAX_ITEMS = 32
 _MAX_ITEMS_CAP = 128
 _MAX_DEPTH = 12
@@ -113,18 +87,13 @@ class _Compiler:
         self.defs = schema.get("$defs") or schema.get("definitions") or {}
         if not isinstance(self.defs, dict):
             raise ValueError(f"{name}：$defs / definitions 必须是对象")
-
     def compile(self):
         return self._node(self.root, path="#", depth=0)
-
-    # -- 内部 -------------------------------------------------------------
-
     def _node(self, schema, path, depth):
         """编译入口：顺带把原始 schema 挂在节点上（纯文本协议要拿枚举的文本写法）。"""
         node = self._compile_node(schema, path, depth)
         node.raw = schema
         return node
-
     def _resolve(self, ref, path, depth):
         if not isinstance(ref, str) or not ref.startswith("#"):
             raise ValueError(f"{self.name}：只支持本地 $ref（以 # 开头），收到 {ref!r}")
@@ -143,7 +112,6 @@ class _Compiler:
         if key not in self.defs:
             raise ValueError(f"{self.name}：$ref 指向的 {key!r} 不在 $defs 里")
         return self.defs[key]
-
     def _compile_node(self, schema, path, depth):
         if depth > _MAX_DEPTH:
             raise ValueError(f"{self.name}：schema 嵌套超过 {_MAX_DEPTH} 层")
@@ -172,7 +140,6 @@ class _Compiler:
             if not isinstance(values, list) or not values:
                 raise ValueError(f"{self.name}@{path}：enum 必须是非空数组")
             return _literal_node(values, path)
-
         type_ = schema.get("type")
         if isinstance(type_, list):
             if len(type_) == 1:
@@ -202,7 +169,6 @@ class _Compiler:
         if type_ in ("string", "number", "integer", "boolean", "null"):
             return self._scalar(type_, schema, path)
         raise ValueError(f"{self.name}@{path}：不支持的 type {type_!r}")
-
     def _scalar(self, type_, schema, path):
         if type_ == "string":
             return Node("string", label=path, start_bytes={0x22})
@@ -213,7 +179,6 @@ class _Compiler:
             return Node("literal", label=path, start_bytes={0x74, 0x66},
                         literals=(b"true", b"false"))
         return Node("literal", label=path, start_bytes={0x6E}, literals=(b"null",))
-
     def _object(self, schema, path, depth):
         props_schema = schema.get("properties") or {}
         if not isinstance(props_schema, dict):
@@ -268,7 +233,6 @@ class _Compiler:
             cand_end=cand_end,
             required_tail=required_tail,
         )
-
     def _array(self, schema, path, depth):
         items = schema.get("items")
         if items is None:
@@ -290,7 +254,6 @@ class _Compiler:
             "array", label=path, start_bytes={0x5B}, items=item_node,
             min_items=min_items, max_items=max_items,
         )
-
     def _merge_all_of(self, schema, path, depth):
         """allOf 只支持"多个对象 schema 合并"这一种常见形态（属性名不能重复）。"""
         branches = schema["allOf"]
@@ -317,7 +280,6 @@ class _Compiler:
                 if key not in merged["required"]:
                     merged["required"].append(key)
         return self._object(merged, path, depth)
-
     def _union(self, schema, path, depth):
         branches = schema.get("anyOf") or schema.get("oneOf")
         if not isinstance(branches, list) or not branches:
@@ -327,7 +289,6 @@ class _Compiler:
             for index, branch in enumerate(branches)
         ]
         return self._union_node(nodes, path)
-
     def _union_node(self, nodes, path):
         seen = {}
         for index, node in enumerate(nodes):
@@ -343,12 +304,6 @@ class _Compiler:
         return Node(
             "union", label=path, start_bytes=seen.keys(), branches=tuple(nodes)
         )
-
-
-# ---------------------------------------------------------------------------
-# 状态机
-# ---------------------------------------------------------------------------
-
 _M_START = 0
 _M_KEY_START = 1
 _M_KEY_NEED = 2
@@ -367,11 +322,8 @@ _M_LIT = 13
 
 class _Marker:
     __slots__ = ("name",)
-
     def __init__(self, name):
         self.name = name
-
-
 JSON_DONE = _Marker("json_done")
 JSON_PENDING = _Marker("json_pending")
 
@@ -392,11 +344,7 @@ def _resume(stack):
 
 
 def _pending(stack, byte):
-    """标量（数值/字面量）在"已完整"状态下遇到的下一个字节。
-
-    标量值的结束不消费字节：先回到外层状态，再把同一个字节喂给它。外层只剩根节点时
-    返回 ``JSON_PENDING``，交给语法层的后继段处理（例如外层还有 ``}``）。
-    """
+    '标量（数值/字面量）在"已完整"状态下遇到的下一个字节。'
     resumed = _resume(stack)
     if resumed is JSON_DONE:
         return JSON_PENDING
@@ -407,8 +355,6 @@ def _value_done(stack):
     """一个值（字面量）刚消费完最后一个字节后的状态：回到外层，或整个 JSON 结束。"""
     resumed = _resume(stack)
     return JSON_DONE if resumed is JSON_DONE else resumed
-
-
 _NUM_END_OK = frozenset({"zero", "int", "frac", "exp"})
 
 
@@ -467,7 +413,6 @@ def step(state, byte):
     mode = state[0]
     if mode == _M_START:
         return _enter_value(state[1], state[2], byte)
-
     if mode == _M_KEY_START:
         _, node, index, stack = state
         if byte == 0x7D:  # '}'
@@ -477,13 +422,11 @@ def step(state, byte):
         if byte == 0x22 and index < len(node.props):
             return _key_match(node, index, stack)
         return None
-
     if mode == _M_KEY_NEED:
         _, node, index, stack = state
         if byte == 0x22 and index < len(node.props):
             return _key_match(node, index, stack)
         return None
-
     if mode == _M_KEY_MATCH:
         _, node, candidates, stack = state
         if byte == 0x22:
@@ -499,14 +442,12 @@ def step(state, byte):
         if not advanced:
             return None
         return (_M_KEY_MATCH, node, tuple(advanced), stack)
-
     if mode == _M_COLON:
         _, node, next_index, stack = state
         if byte != 0x3A:  # ':'
             return None
         child = node.props[next_index - 1][1]
         return (_M_START, child, stack + (("obj", node, next_index),))
-
     if mode == _M_OBJ_END:
         _, node, index, stack = state
         if byte == 0x7D and not node.required_tail[index]:
@@ -514,7 +455,6 @@ def step(state, byte):
         if byte == 0x2C and index < len(node.props):  # ','
             return (_M_KEY_NEED, node, index, stack)
         return None
-
     if mode == _M_ARR_START:
         _, node, count, stack = state
         if byte == 0x5D and count >= node.min_items:  # ']'
@@ -522,11 +462,9 @@ def step(state, byte):
         if count >= node.max_items:
             return None
         return _enter_value(node.items, stack + (("arr", node, count + 1),), byte)
-
     if mode == _M_ARR_NEED:
         _, node, count, stack = state
         return _enter_value(node.items, stack + (("arr", node, count + 1),), byte)
-
     if mode == _M_ARR_END:
         _, node, count, stack = state
         if byte == 0x5D and count >= node.min_items:
@@ -534,7 +472,6 @@ def step(state, byte):
         if byte == 0x2C and count < node.max_items:
             return (_M_ARR_NEED, node, count, stack)
         return None
-
     if mode == _M_STR:
         _, utf8, stack = state
         if byte == 0x22:
@@ -547,7 +484,6 @@ def step(state, byte):
         if nxt is None:
             return None
         return (_M_STR, nxt, stack)
-
     if mode == _M_ESC:
         stack = state[1]
         if byte in b'"\\/bfnrt':
@@ -555,7 +491,6 @@ def step(state, byte):
         if byte == 0x75:  # 'u'
             return (_M_U, 0, stack)
         return None
-
     if mode == _M_U:
         _, position, stack = state
         if byte not in _HEX:
@@ -564,7 +499,6 @@ def step(state, byte):
         if position == 4:
             return (_M_STR, 0, stack)
         return (_M_U, position, stack)
-
     if mode == _M_NUM:
         _, sub, integer, stack = state
         if sub == "sign":
@@ -612,7 +546,6 @@ def step(state, byte):
                 return (_M_NUM, "exp", integer, stack)
             return _pending(stack, byte)
         return None
-
     if mode == _M_LIT:
         _, candidates, stack = state
         advanced = [
@@ -627,7 +560,6 @@ def step(state, byte):
         if any(matched == len(lit) for lit, matched in candidates):
             return _pending(stack, byte)
         return None
-
     raise ValueError(f"未知的 JSON 状态 {state!r}")
 
 
@@ -639,15 +571,11 @@ def _key_match(node, index, stack):
 
 class JsonValue(Segment):
     """把 JSON 值包装成语法段，供工具调用协议的外层序列复用。"""
-
     __slots__ = ("node",)
-
     def __init__(self, node):
         self.node = node
-
     def start(self):
         return initial_state(self.node)
-
     def step(self, state, byte):
         result = step(state, byte)
         if result is JSON_DONE:
@@ -655,13 +583,10 @@ class JsonValue(Segment):
         if result is JSON_PENDING:
             return PENDING
         return result
-
     def accepting(self, state):
         return accepting(state)
-
     def opaque(self, state):
         return opaque(state)
-
     def __repr__(self):
         return f"JsonValue({self.node!r})"
 

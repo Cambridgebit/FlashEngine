@@ -1,5 +1,4 @@
 """跨后端的启动显存预算；这是容量规划，不是进程显存硬隔离。"""
-
 from dataclasses import asdict, dataclass
 import math
 
@@ -33,7 +32,6 @@ class MemoryPlan:
     engine_budget_bytes: int
     block_bytes: int
     num_blocks: int
-
     def snapshot(self):
         return {**asdict(self), "kv_bytes": self.block_bytes * self.num_blocks}
 
@@ -46,8 +44,6 @@ def plan_kv_memory(*, total, free, resident, workspace, block_bytes, utilization
                             graph_bytes, requested_blocks)
     if total <= 0 or not 0 <= free <= total or resident < 0 or block_bytes <= 0:
         raise ValueError("显存快照或 KV 块大小无效")
-    # Engine-local quota and physical free memory are independent limits.
-    # Other processes are not charged twice against this engine's quota.
     engine_budget = int(total * utilization)
     if budget_bytes:
         engine_budget = min(engine_budget, budget_bytes)
@@ -76,7 +72,6 @@ def audit_weight_storage(*models):
         entries = list(model.named_parameters(remove_duplicate=False))
         entries += list(model.named_buffers(remove_duplicate=False))
         registered = {name for name, _ in entries}
-        # Some backends keep converted weight layouts as plain Tensor attrs.
         for prefix, module in model.named_modules():
             for key, value in vars(module).items():
                 name = f"{prefix}.{key}" if prefix else key

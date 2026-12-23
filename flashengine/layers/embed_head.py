@@ -2,7 +2,6 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from flashengine.parallel.context import rank, world_size
-
 from flashengine.backends import get_backend
 from flashengine.utils.context import get_context
 
@@ -14,7 +13,6 @@ def gather_vocab_logits(logits):
 
 
 class VocabParallelEmbedding(nn.Module):
-
     def __init__(
         self,
         num_embeddings: int,
@@ -31,14 +29,12 @@ class VocabParallelEmbedding(nn.Module):
         self.vocab_end_idx = self.vocab_start_idx + self.num_embeddings_per_partition
         self.weight = nn.Parameter(torch.empty(self.num_embeddings_per_partition, embedding_dim))
         self.weight.weight_loader = self.weight_loader
-
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data
         shard_size = param_data.size(0)
         start_idx = self.tp_rank * shard_size
         loaded_weight = loaded_weight.narrow(0, start_idx, shard_size)
         param_data.copy_(loaded_weight)
-
     def forward(self, x: torch.Tensor):
         if self.tp_size > 1:
             mask = (x >= self.vocab_start_idx) & (x < self.vocab_end_idx)
@@ -51,7 +47,6 @@ class VocabParallelEmbedding(nn.Module):
 
 
 class ParallelLMHead(VocabParallelEmbedding):
-
     def __init__(
         self,
         num_embeddings: int,
@@ -60,7 +55,6 @@ class ParallelLMHead(VocabParallelEmbedding):
     ):
         assert not bias
         super().__init__(num_embeddings, embedding_dim)
-
     def forward(self, x: torch.Tensor):
         context = get_context()
         if context.is_prefill:

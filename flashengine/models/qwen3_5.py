@@ -1,13 +1,4 @@
-"""Qwen3.5 dense/MoE 文本模型：Gated DeltaNet + 门控全注意力。
-
-GDN 数学来自历史 qwen35-dflash 分支，按 Transformers 的 chunk/recurrent
-参考公式验证。全注意力、MLP、路由专家与共享专家走现有三后端接口；310P 的
-短卷积采用静态展开。多模态检查点只加载 language_model，视觉塔与 MTP 不加载。
-
-TargetModelAdapter 选择文本配置和层输出 aux；RecurrentStateRuntime 管理
-conv/SSM 主槽、投机行槽与接受后回滚。只有 full_attention 层分配分页 KV。
-"""
-
+'Qwen3.5 dense/MoE 文本模型：Gated DeltaNet + 门控全注意力。'
 import torch
 from flashengine.parallel.context import (
     rank as parallel_rank,
@@ -15,7 +6,6 @@ from flashengine.parallel.context import (
 )
 import torch.nn.functional as F
 from torch import nn
-
 from flashengine.layers.attention import Attention
 from flashengine.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from flashengine.layers.linear import MergedColumnParallelLinear, QKVParallelLinear, RowParallelLinear, ReplicatedLinear
@@ -26,7 +16,6 @@ from flashengine.models.qwen3_moe import Qwen3MoeSparseMoeBlock, Qwen3MoeForCaus
 from flashengine.backends import get_backend
 from flashengine.utils.context import get_context
 from flashengine.utils.loader import default_weight_loader
-
 from flashengine.layers import gdn_ops as _gdn_ops
 from flashengine.layers.gdn_ops import (
     _GDN_PROF,
@@ -40,12 +29,6 @@ from flashengine.layers.gdn_ops import (
     _gdn_split_heads,
     chunk_gated_delta_rule,
 )
-
-# Qwen3.5 packed 权重重映射（repo 格式：检查点子串 → (参数子串, 分片号)）。
-# qkv/gate_up 与 qwen3.py 相同；GDN 条目对应 vllm qwen3_5.py
-# packed_modules_mapping 的 "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"] /
-# "in_proj_ba": ["in_proj_b", "in_proj_a"]（检查点 [q,k,v,z] / [b,a] 非交织布局）。
-# in_proj_qkv（单张量 [q|k|v] → 前三分片）在 load_weights 特判，不放此表。
 PACKED_MODULES_MAPPING = {
     "q_proj": ("qkv_proj", "q"),
     "k_proj": ("qkv_proj", "k"),
@@ -56,30 +39,15 @@ PACKED_MODULES_MAPPING = {
     "in_proj_b": ("in_proj_ba", 0),
     "in_proj_a": ("in_proj_ba", 1),
 }
-
 # 检查点里跳过视觉塔和 MTP；lm_head 只在与 embedding 绑定时跳过。
 _SKIP_PREFIXES = ("mtp.", "model.mtp.", "model.visual.", "visual.")
-# 多模态壳内 text 权重前缀（index.json 实测：model.language_model.layers.N.* 等）。
 _TEXT_PREFIX = "model.language_model."
 
 
 
 
 class Qwen3_5Attention(nn.Module):
-    """门控全注意力（full_attention 层）。
-
-    出处：vllm qwen3_next.py Qwen3NextAttention（Qwen3.5 复用同结构）+ transformers
-    Qwen3_5Attention。要点：
-    - qkv 输出 2×q_size + 2×kv_size：检查点 q_proj 输出 2×q_size（q+gate 逐头配对，
-      config attn_output_gate=true），经 QKVParallelLinear 以 total_heads×(1+gate) 装载
-      （vllm qwen3_next.py L267-275）；
-    - q/gate 逐头拆分：q_gate.view(H, 2×head_dim) 后 chunk（transformers
-      Qwen3_5Attention.forward L667-670 同款，检查点行序 [head0_q|head0_gate|...]）；
-    - q_norm/k_norm 为 Gemma 式 RMSNorm（weight+1，transformers Qwen3_5RMSNorm），
-      作用于完整 head_dim、先 norm 后 rope；
-    - attn 输出 × sigmoid(gate)（vllm qwen3_next.py L397-398）后过 o_proj。
-    """
-
+    '门控全注意力（full_attention 层）。'
     def __init__(self, config) -> None:
         super().__init__()
         tp_size = parallel_world_size()
@@ -95,7 +63,6 @@ class Qwen3_5Attention(nn.Module):
         self.scaling = self.head_dim ** -0.5
         self.attn_output_gate = getattr(config, "attn_output_gate", True)
         assert self.attn_output_gate, "Qwen3.5 全注意力层为门控注意力（attn_output_gate=true）"
-
         # q 输出翻倍含 gate：QKVParallelLinear 的「总头数」按 total×(1+gate) 传
         self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
@@ -109,9 +76,7 @@ class Qwen3_5Attention(nn.Module):
             config.hidden_size,
             bias=False,
         )
-        # rope 参数：Qwen3.5 用新式 rope_parameters dict（rope_theta / partial_rotary_factor），
         # 兼容旧式顶层字段；mrope_section / mrope_interleaved 仅多模态有效（text-only
-        # 三行位置相同，见 PartialRotaryEmbedding 注释）。Qwen3.5-2B：256×0.25 → 64 维旋转。
         rp = getattr(config, "rope_parameters", None) or {}
         rope_theta = rp.get("rope_theta", getattr(config, "rope_theta", 10000000.0))
         partial = rp.get("partial_rotary_factor", getattr(config, "partial_rotary_factor", 1.0))
@@ -124,7 +89,6 @@ class Qwen3_5Attention(nn.Module):
         self.attn = Attention(self.num_heads, self.head_dim, self.scaling, self.num_kv_heads)
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-
     # attention 经后端算子执行，设备 Graph 不需要对整模型做 Dynamo 编译。
     def forward(
         self,
@@ -141,34 +105,14 @@ class Qwen3_5Attention(nn.Module):
         k = self.k_norm(k)
         q, k = self.rotary_emb(positions, q, k)
         o = self.attn(q, k, v)
-        # decode 路径 flash_attn_with_kvcache 返回 [n, 1, H, D]（prefill 为
-        # [n, H, D]）——统一回 [n, H, D] 再过门控，否则 sigmoid(gate) 广播会把
-        # 序列维错乘成 [n, H, H, D]（qwen3.py 用 view(-1, q_size) 侧身绕开，
         # 本层有逐头 gate 必须显式归形）。
         o = o.view(-1, self.num_heads, self.head_dim)
-        # 门控：attn 输出 × sigmoid(gate)（逐头广播）
         o = o * torch.sigmoid(gate)
         return self.o_proj(o.flatten(1, -1))
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
-    """Gated DeltaNet 线性注意力（linear_attention 层，纯 torch 实现）。
-
-    工程形态对齐 vllm qwen_gdn_linear_attn.py（Qwen3.5 非交织布局）：
-    - in_proj_qkvz = MergedColumnParallelLinear(hidden → [q,k,v,z] 四分片，
-      检查点 in_proj_qkv([q|k|v]) + in_proj_z 分片装入，见 load_weights）；
-    - in_proj_ba = MergedColumnParallelLinear(hidden → [b,a])；
-    - conv1d 深度可分离（groups=conv_dim，无 bias），检查点权重实测 [conv_dim, 1, K]
-      （transformers nn.Conv1d 保存形态），按列 narrow 进本地 [dim_local, 1, K]（兼容 2D）；
-    - conv 输出过 silu（activation = config.hidden_act，vllm gdn/base.py
-      self.activation = config.hidden_act，causal_conv1d_fn/update 应用之）；
-    - A_log / dt_bias 为 [num_v_heads] 的 fp32 参数（vllm A_log 显式 fp32；本任务
-      契约两者均 fp32，计算时 .float() 升精度，见 _gdn_gating）；
-    - 输出 norm = RMSNormGated（逐 v-head、norm 先 gate 后）→ out_proj。
-    状态：conv_cache [slots, conv_dim, K-1]（模型 dtype，存 raw 输入窗口）+
-    ssm_cache [slots, H, K, V]（fp32），均由引擎注入本层专属切片视图。
-    """
-
+    'Gated DeltaNet 线性注意力（linear_attention 层，纯 torch 实现）。'
     def __init__(self, config) -> None:
         super().__init__()
         self.tp_rank = parallel_rank()
@@ -190,10 +134,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.activation = config.hidden_act
         assert self.activation in ("silu", "swish"), f"不支持的 conv 激活 {self.activation}"
         self.rms_norm_eps = config.rms_norm_eps
-        # GQA 展开（transformers L500-502；Qwen3.5-2B 为 16/16=1，即无展开）
         self.gqa_ratio = self.total_num_v_heads // self.total_num_k_heads
-
-        # 投影（分片顺序 [q,k,v,z] / [b,a]，output_sizes 传完整尺寸、层内按 TP 切）
         self.in_proj_qkvz = MergedColumnParallelLinear(
             self.hidden_size,
             [
@@ -209,12 +150,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             [self.total_num_v_heads, self.total_num_v_heads],
             bias=False,
         )
-        # 深度可分离因果卷积：weight [conv_dim, 1, K]（本地分片），模块 forward 不用，
-        # 前向经 F.conv1d(·, weight, groups=conv_dim)（与 transformers nn.Conv1d 同构）。
         # 310P 注意：nn.Conv1d 默认 reset_parameters（kaiming uniform）会以
         # StatelessRandomUniformV2 走 AICPU，在 310P 旧驱动上直接报错（aicpu exception
-        # → 流污染 507018）；故先在 CPU 上建模块再搬到默认设备，权重随后由 checkpoint
-        # 覆盖（同 dspark 草稿的 CPU 建空权重模式）。
         with torch.device("cpu"):
             self.conv1d = nn.Conv1d(
                 self.conv_dim,
@@ -225,30 +162,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         self.conv1d = self.conv1d.to(torch.get_default_device())
         self.conv1d.weight.weight_loader = self._conv_weight_loader
-
-        # 离散化参数（fp32，见类注释）；检查点 [total_v_heads]，TP 按头 narrow
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads, dtype=torch.float32))
         self.A_log = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32))
         self.dt_bias.weight_loader = self._head_param_weight_loader
         self.A_log.weight_loader = self._head_param_weight_loader
-
-        # 输出：逐 v-head RMSNormGated（head_v_dim 作用域）+ RowParallel
         output_gate_type = getattr(config, "output_gate_type", "silu")
         if output_gate_type == "swish":
             output_gate_type = "silu"  # vllm L453-454 同款别名归一
         self.norm = RMSNormGated(self.head_v_dim, eps=self.rms_norm_eps, activation=output_gate_type)
         self.out_proj = RowParallelLinear(
             self.total_num_v_heads * self.head_v_dim, self.hidden_size, bias=False)
-
-        # 状态池切片（引擎注入；占位空张量与 Attention.k_cache 哨兵同款）
         self.backend = get_backend()
         self.conv_cache = torch.tensor([])
         self.ssm_cache = torch.tensor([])
-
     def _conv_weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
-        # 检查点实测 [conv_dim_full, 1, K]（transformers nn.Conv1d 保存形态，3D）；
         # 兼容 2D [conv_dim_full, K]（vllm 检查点口径）——统一到 3D 后按
-        # [q|k|v] 三段分别 TP 分片（与 in_proj_qkv 的打包分片顺序一致）；
         # 不能整段 contiguous chunk：TP=2 时前半会变成 [q_all|k_all]，v 丢失。
         w = loaded_weight.unsqueeze(1) if loaded_weight.ndim == 2 else loaded_weight
         total_key_dim = self.total_num_k_heads * self.head_k_dim
@@ -258,22 +186,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             part.chunk(self.tp_size, dim=0)[self.tp_rank] for part in (q, k, v)
         ], dim=0)
         param.data.copy_(local)
-
     def _head_param_weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
-        # A_log / dt_bias：检查点 [total_v_heads] → 本地 [v_heads]（逐头 narrow）
         shard = param.data.size(0)
         param.data.copy_(loaded_weight.narrow(0, self.tp_rank * shard, shard))
-
     def _act(self, x: torch.Tensor) -> torch.Tensor:
-        # conv 输出激活 = config.hidden_act（silu ≡ swish）
         return F.silu(x)
-
     # prefill 逐序列执行；decode 与 verify 行段在设备图中保持静态形状。
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         ctx = get_context()
         prof = _gdn_ops._GDN_PROF_ACTIVE and ctx.is_prefill
         t_prof = _gdn_prof_begin() if prof else 0.0
-
         # 消融/holding 缓存：-exp(A_log) 与 dt_bias 不随前向变化（权重加载后
         # 固定），按参数版本缓存；原式在 `g` 的乘法顺序保持逐位一致。
         gate_cache = getattr(self, "_gdn_gate_cache", None)
@@ -287,22 +209,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             self._gdn_gate_cache = gate_cache
         self._gdn_neg_exp_a, self._gdn_dt_bias = gate_cache[1], gate_cache[2]
-
-        # ---- 投影（整批一次）----
         qkvz = self.in_proj_qkvz(hidden_states)
         ba = self.in_proj_ba(hidden_states)
         qkv_size = self.key_dim * 2 + self.value_dim
-        # Qwen3.5 非交织布局：检查点/权重序即 [q,k,v,z]（vllm forward_cuda L856-863）
         mixed_qkv, z = qkvz.split([qkv_size, self.value_dim], dim=-1)
         z = z.view(-1, self.num_v_heads, self.head_v_dim)
         b, a = ba.chunk(2, dim=-1)  # [n, H]，检查点顺序 [b, a]
         if prof:
             t_prof = _gdn_prof_end("gdn_proj", t_prof)
-
         if ctx.gdn_state_mode == "row":
             # DFlash verify 逐行落槽（阶段2）：slots=写基址、carry_slots=行 0 读槽
             # （has_initial 不消费，见 _forward_rows docstring）。图捕获静态模式
-            # （阶段3）：gdn_row_bases 非 None 时写基址/段界由引擎以 host 常量注入
             # （省 tolist host 同步——捕获期禁止 D2H），此时不要求 gdn_state_slots。
             assert ctx.gdn_carry_slots is not None and (
                 ctx.gdn_state_slots is not None or ctx.gdn_row_bases is not None), (
@@ -311,7 +228,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 "host 静态写基址）之一")
             core = self._forward_rows(mixed_qkv, b, a, ctx)
         else:
-            # GDN 状态槽元数据由引擎注入 context（阶段 1b 契约字段）
             slots = ctx.gdn_state_slots
             has_initial = ctx.gdn_has_initial
             assert slots is not None and has_initial is not None, (
@@ -323,7 +239,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     mixed_qkv, b, a, slots, has_initial, ctx.gdn_host_slots)
         if prof:
             t_prof = _gdn_prof_end("gdn_core_total", t_prof)
-        # 输出归一化：逐 (token, v-head) 的 RMSNormGated（norm(o) * silu(z)）→ out_proj
         core = self.norm(core, z)
         if prof:
             t_prof = _gdn_prof_end("gdn_norm_gate", t_prof)
@@ -331,7 +246,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if prof:
             t_prof = _gdn_prof_end("gdn_out_proj", t_prof)
         return out
-
     def _forward_prefill(
         self,
         mixed_qkv: torch.Tensor,
@@ -342,7 +256,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         ctx,
     ) -> torch.Tensor:
         """prefill：按调度 chunk 推进各序列，保存末态供后续 chunk/decode 复用。"""
-        # 复用引擎 host 元数据，不让 18 层分别将设备长度/槽号读回。
         if ctx.host_seq_lens_q is not None:
             cu = [0]
             for length in ctx.host_seq_lens_q.tolist():
@@ -364,9 +277,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             t_prof = _gdn_prof_begin() if _gdn_ops._GDN_PROF_ACTIVE else 0.0
             x_i = mixed_qkv[s0:s1].transpose(0, 1).unsqueeze(0)  # [1, conv_dim, L]
             slot = slots_l[i]
-            # 因果卷积：零初始态 = 左补 state_len 个零后 valid 卷积
-            #（等价 vllm causal_conv1d_fn 的 padding=K-1 取前 L；有初始态 = 左拼槽内
-            # raw 窗口，spec verify 行经 gdn_has_initial 消费）。
             slot_range = slice(slot, slot + 1)
             if init_l[i]:
                 x_ext = torch.cat([self.conv_cache[slot_range], x_i], dim=-1)
@@ -374,20 +284,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 x_ext = F.pad(x_i, (state_len, 0))
             conv_out = self.backend.gdn_causal_conv1d(x_ext, conv_w)[:, :, :seq_len]
             conv_out = self._act(conv_out)
-            # conv 末态 = 未过卷积/激活的 raw 输入末 state_len 窗
-            #（vllm causal_conv1d_fn / transformers causal_conv1d_update 均存 raw 窗口）
             self.conv_cache[slot_range].copy_(
                 x_ext[:, :, -state_len:].to(self.conv_cache.dtype))
             if _gdn_ops._GDN_PROF_ACTIVE:
                 t_prof = _gdn_prof_end("gdn_conv", t_prof)
-
-            # 拆 q/k/v（conv 后）并按头展开
             qkv_i = conv_out.squeeze(0).transpose(0, 1)  # [L, conv_dim]
             q, k, v = _gdn_split_heads(
                 qkv_i, self.num_k_heads, self.num_v_heads,
                 self.head_k_dim, self.head_v_dim)
             q, k = _gdn_expand_gqa(q, k, self.gqa_ratio)
-
             g, beta = _gdn_gating(a[s0:s1], b[s0:s1], self.A_log, self._gdn_dt_bias,
                                   neg_exp_a=self._gdn_neg_exp_a)
             if _gdn_ops._GDN_PROF_ACTIVE:
@@ -399,12 +304,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 k = k.contiguous()
             checkpoints = (ctx.gdn_prefix_checkpoints[i]
                            if ctx.gdn_prefix_checkpoints is not None else ())
-            # 对齐的快照可在同一次 chunk rule 中截取。超长序列保留原有分段以限制工作区。
             inline_checkpoints = ()
             if (checkpoints and not fused and seq_len <= 8192
                     and all(offset % 64 == 0 for offset in checkpoints if offset < seq_len)):
                 inline_checkpoints = tuple(offset for offset in checkpoints if offset < seq_len)
-
             def capture_state(offset, state):
                 stored_state = state.to(self.ssm_cache.dtype)
                 ctx.gdn_prefix_capture(
@@ -412,7 +315,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     x_ext[0, :, offset:offset + state_len], stored_state)
                 # 与分段路径一致，下一段读回缓存 dtype 舍入后的状态。
                 return stored_state.to(state.dtype)
-
             ends = sorted(set((*checkpoints, seq_len)).difference(inline_checkpoints))
             begin = 0
             for end in ends:
@@ -445,7 +347,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if _gdn_ops._GDN_PROF_ACTIVE:
                 t_prof = _gdn_prof_end("gdn_chunk_rule", t_prof)
         return core
-
     def _forward_decode(
         self,
         mixed_qkv: torch.Tensor,
@@ -458,30 +359,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         """decode：单行/序列，全批向量化（无 python 循环、无 host 同步，图捕获友好）。"""
         idx = slots.to(torch.long)  # 高级索引需 long（int32 契约 → 视图收窄转换）
         conv_w = self.conv1d.weight
-        # ---- conv 单步：窗口 = [槽内 raw 末 K-1 输入, 新输入]，valid 卷积取末位
-        #（= transformers causal_conv1d_update 的 seq_len=1 分支）----
         if getattr(self.backend, "supports_fused_gdn", False):
             conv_out = self.backend.gdn_conv(mixed_qkv, conv_w, self.conv_cache,
                                              slots, initial=has_initial)
         else:
             # 310P: 张量下标读/写（cache[idx]）在 aclnn 上走慢路径（实测写 2MB 约 605us
-            # vs index_copy_ 51us；48KB conv 槽写 277us vs 切片写 15us），统一换
-            # index_select / index_copy_。
             conv_state = torch.index_select(self.conv_cache, 0, idx)  # [n, conv_dim, K-1]
             conv_state = torch.where(has_initial[:, None, None], conv_state, torch.zeros_like(conv_state))
             window = torch.cat([conv_state, mixed_qkv.unsqueeze(-1)], dim=-1)  # [n, conv_dim, K]
             conv_out = self._act(self.backend.gdn_causal_conv1d(window, conv_w)[:, :, 0])
             self._write_decode_state(self.conv_cache, idx, window[:, :, 1:], host_slots)
-
         q, k, v = _gdn_split_heads(
             conv_out, self.num_k_heads, self.num_v_heads,
             self.head_k_dim, self.head_v_dim)
         q, k = _gdn_expand_gqa(q, k, self.gqa_ratio)
-
         g, beta = _gdn_gating(a, b, self.A_log, self._gdn_dt_bias,
                               neg_exp_a=self._gdn_neg_exp_a)  # [n, H]（g fp32）
-        # q/k 逐头 L2 归一化（输入 dtype 内）→ fp32；q 另乘 1/sqrt(head_k)
-        #（transformers torch_recurrent_gated_delta_rule L343-353 同序）
         q, k = _gdn_norm_qk(q, k, self.head_k_dim ** -0.5)
         if getattr(self.backend, "supports_fused_gdn", False):
             return self.backend.gdn_recurrent(q, k, v, g, beta, self.ssm_cache,
@@ -490,7 +383,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # v 来自非连续 QKV 切片；float() 会保留跨步布局，逐行减法退化 StridedSlice。
         v = v.float().contiguous()
         # 状态读入 + 无初始态行清零（torch.where 无 host 同步，图安全；零张量
-        # 预分配复用，省掉每层 zeros_like 的 2MB 物化写，位等）
         state = torch.index_select(self.ssm_cache, 0, idx)  # [n, H, K, V] fp32
         zero = getattr(self, "_gdn_zero_state", None)
         if zero is None or zero.device != state.device:
@@ -498,17 +390,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                                dtype=torch.float32, device=state.device)
             self._gdn_zero_state = zero
         state = torch.where(has_initial.view(-1, 1, 1, 1), state, zero)
-        # 单步递归（transformers torch_recurrent_gated_delta_rule 循环体 L364-375 逐行移植，
         # 全批向量化；q 已含 1/sqrt(K) 缩放）：
-        #   S̃ = exp(g)·S；kv_mem = kᵀS̃；S = S̃ + k⊗(beta·(v − kv_mem))；o = Sᵀq
         state, out = _gdn_recurrent_step(state, q, k, v, g.exp(), beta)
         self._write_decode_state(self.ssm_cache, idx, state, host_slots)
         return out.to(mixed_qkv.dtype)
-
     @staticmethod
     def _write_decode_state(cache, indices, states, host_slots):
         if host_slots is None:
-            # 状态递推在 fp32 上做，而状态池按 config 的 mamba_ssm_dtype 分配（9B 是
             # fp16）。index_copy_ 要求 source 与目标同 dtype，直接传会让 310P 报
             # 161001「executor is nullptr」；显式转换与旧 setitem 的隐式转换同语义。
             cache.index_copy_(0, indices, states.to(dtype=cache.dtype, device=cache.device).contiguous())
@@ -516,7 +404,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # 窗口边界的 eager 单步已知主槽，直接切片写回可避开 NPU IndexCopy。
         for slot, state in zip(host_slots, states.unbind(0)):
             cache[slot].copy_(state)
-
     def _forward_rows(
         self,
         mixed_qkv: torch.Tensor,
@@ -524,16 +411,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         a: torch.Tensor,
         ctx,
     ) -> torch.Tensor:
-        """DFlash verify 按固定段逐行推进，并保存每个 token 的终态。
-
-        gdn_carry_slots 指请求主槽；gdn_row_bases 是独立验证行槽的静态基址。
-        RecurrentStateRuntime 在验证后将接受行的终态复制回主槽。所有 carry 在
-        写验证行之前先 gather，避免跨序列读写干扰。递归公式与单步 decode 相同，
-        conv 状态保存未激活的历史窗口。
-
-        段界与基址是 host 常量，Graph 内不调用 tolist；carry 槽号通过固定地址
-        的设备缓冲传入。eager 与 Graph 使用相同的行递推实现。
-        """
+        'DFlash verify 按固定段逐行推进，并保存每个 token 的终态。'
         if (getattr(self.backend, "supports_fused_gdn", False)
                 and ctx.gdn_row_bases is not None):
             return self._forward_rows_fused(mixed_qkv, b, a, ctx)
@@ -552,27 +430,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         conv_w = self.conv1d.weight  # [conv_dim, 1, K]
         state_len = self.conv_kernel_size - 1
-        # ---- 全批 carry 先 gather（关键次序①：写槽前完成全部读）----
         carry_idx = ctx.gdn_carry_slots.to(torch.long)  # int32 契约 → long 高级索引
         ssm_carry = torch.index_select(self.ssm_cache, 0, carry_idx)    # [n, H, K, V] fp32
         conv_carry = torch.index_select(self.conv_cache, 0, carry_idx)  # [n, conv_dim, K-1]
         for i in range(n_seqs):
             s0, s1 = cu[i], cu[i + 1]
             seg = s1 - s0
-            # ---- conv：cat(carry raw 窗口, 段输入) 一次 valid 卷积 ----
             x_ext = torch.cat([conv_carry[i], mixed_qkv[s0:s1].transpose(0, 1)],
                               dim=-1).unsqueeze(0)  # [1, conv_dim, K-1+seg]
             conv_out = self.backend.gdn_causal_conv1d(x_ext, conv_w)
             conv_out = self._act(conv_out).squeeze(0).transpose(0, 1)  # [seg, conv_dim]
-            # 每 token 的 conv 终态（raw 窗口右移，与 decode 同语义）批量写槽
             conv_states = torch.stack(
                 [x_ext[0, :, j + 1:j + 1 + state_len] for j in range(seg)])
             self.conv_cache[base_l[i]:base_l[i] + seg] = conv_states.to(self.conv_cache.dtype)
-            # ---- 拆 q/k/v 并按头展开（与 prefill 同构）----
             q, k, v = _gdn_split_heads(
                 conv_out, self.num_k_heads, self.num_v_heads,
                 self.head_k_dim, self.head_v_dim)
-            # L2 归一化逐头独立，先在 key 头上算再展开 GQA，删去一半 head 上的归约与逐元素 kernel。
             q, k = _gdn_norm_qk(q, k, self.head_k_dim ** -0.5)
             if self.gqa_ratio > 1:
                 q = q.unsqueeze(2).expand(
@@ -583,26 +456,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 ).reshape(seg, self.num_v_heads, self.head_k_dim)
             g, beta = _gdn_gating(a[s0:s1], b[s0:s1], self.A_log, self._gdn_dt_bias,
                                   neg_exp_a=self._gdn_neg_exp_a)
-            # ---- 逐行递归（与 _forward_decode 共用单步公式）----
             beta = beta.float()  # 循环内 beta[j] 直接与 fp32 delta 相乘，避免逐行 Cast
             v = v.float().contiguous()  # 去掉 QKV 跨步切片，避免逐行 Sub 走 StridedSlice
-            # g 的 exp 整段一次（逐行 g[j].exp() 与 g.exp()[j] 位等，省 seg-1 次小算子）
             g_exp = g.exp()
             state = ssm_carry[i]  # [H, K, V] fp32（读槽①已 gather）
             outs = []
             for j in range(seg):
                 state, out = _gdn_recurrent_step(
                     state, q[j], k[j], v[j], g_exp[j], beta[j])
-                # 逐行直写验证槽：省掉 stack(seg×2MB) 与整段切片写的二次搬运
                 self.ssm_cache[base_l[i] + j] = state
                 outs.append(out)
                 if self.ssm_cache.dtype != torch.float32:
-                    # 单步 decode 每 token 都经状态池 dtype 舍入后再读回；
                     # fp16/bf16 状态池下 verify 逐行也必须保持同一舍入，避免 base↔spec 漂移。
                     state = state.to(self.ssm_cache.dtype)
             core[s0:s1] = torch.stack(outs).to(core.dtype)
         return core
-
     def _forward_rows_fused(self, mixed_qkv, b, a, ctx):
         """静态等长验证段：批量短卷积，递推融合且逐行落槽，无 host 同步。"""
         rows = ctx.gdn_row_seg
@@ -624,21 +492,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
 class Qwen3_5SparseMoeBlock(Qwen3MoeSparseMoeBlock):
     """复用三后端路由专家前向，再加入 Qwen3.5 的门控共享专家。"""
-
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx)
-        # Qwen3.5 的 top-k 路由始终归一化，不继承 Qwen3 可关闭的配置语义。
         self.renormalize = True
         self.shared_expert = Qwen3MLP(config.hidden_size, config.shared_expert_intermediate_size, config.hidden_act)
         self.shared_expert_gate = ReplicatedLinear(config.hidden_size, 1, bias=False)
-
     def forward(self, hidden_states):
         routed = super().forward(hidden_states)
         return routed + self.shared_expert(hidden_states) * torch.sigmoid(self.shared_expert_gate(hidden_states))
 
 
 class Qwen3_5DecoderLayer(nn.Module):
-
     def __init__(self, config, layer_type: str, layer_idx: int) -> None:
         super().__init__()
         self.layer_type = layer_type
@@ -648,12 +512,10 @@ class Qwen3_5DecoderLayer(nn.Module):
             self.self_attn = Qwen3_5Attention(config)
         else:
             raise ValueError(f"无效 layer_type: {layer_type}")
-        # MLP 与 Qwen3 dense 同构（gate/up 6144 + silu），直接复用
         self.mlp = (Qwen3_5SparseMoeBlock(config, layer_idx) if getattr(config, "num_experts", 0) > 0
                     else Qwen3MLP(config.hidden_size, config.intermediate_size, config.hidden_act))
         self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
     def forward(
         self,
         positions: torch.Tensor,
@@ -674,9 +536,7 @@ class Qwen3_5DecoderLayer(nn.Module):
 
 
 class Qwen3_5Model(nn.Module):
-
     is_hybrid = True  # 混合架构契约（阶段 1b 引擎判定用）
-
     def __init__(self, config) -> None:
         super().__init__()
         self.config = config
@@ -685,29 +545,18 @@ class Qwen3_5Model(nn.Module):
             [Qwen3_5DecoderLayer(config, layer_type, idx) for idx, layer_type in enumerate(config.layer_types)]
         )
         self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        # EAGLE/DFlash aux 隐层捕获索引：语义 = 捕获指定 0-based 层的【输出】隐状态
-        # （区别于 qwen3.py 的层输入口径），由引擎在启用 spec 时设置；
-        # 空元组 = 普通路径，forward 返回单个 hidden。
         self.aux_hidden_state_layers: tuple[int, ...] = ()
-        # ---- 混合架构契约（阶段 1b 引擎接线用）----
         # 全注意力层的全局层号 / 数量（KV 池按此分配与 wiring，修复模块序号错位）
         self.attention_layer_ids = tuple(
             i for i, lt in enumerate(config.layer_types) if lt == "full_attention"
         )
         self.num_attention_layers = len(self.attention_layer_ids)
-        # GDN 层全局层号 + 按序模块引用（引擎按 GDN 层序注入 conv/ssm 状态池切片）
         self.linear_attn_layer_indices = tuple(
             i for i, lt in enumerate(config.layer_types) if lt == "linear_attention"
         )
         self.gdn_layers = [self.layers[i].linear_attn for i in self.linear_attn_layer_indices]
-
     def get_gdn_state_spec(self) -> dict:
-        """GDN 状态池规格（形状从 text_config 计算，不硬编码；每槽）。
-
-        conv 状态 [conv_dim, kernel-1]（vllm causal_conv1d 的 raw 窗口约定），
-        ssm 状态 [v_heads, head_k, head_v]（transformers 递归状态 [B, H, K, V]）；
-        conv 用模型 dtype，ssm 用 config mamba_ssm_dtype（Qwen3.5-2B = float32）。
-        """
+        'GDN 状态池规格（形状从 text_config 计算，不硬编码；每槽）。'
         cfg = self.config
         if self.gdn_layers:
             # TP 下各 rank 的状态池只保存本 rank 的头分片，形状必须取自
@@ -736,7 +585,6 @@ class Qwen3_5Model(nn.Module):
                 "bfloat16": torch.bfloat16,
             }.get(ssm_dtype_name, torch.float32),
         }
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -760,16 +608,12 @@ class Qwen3_5Model(nn.Module):
             hidden_states, residual = layer(positions, hidden_states, residual)
             if prof:
                 t_prof = _gdn_prof_end("layer_" + layer.layer_type, t_layer)
-            # 层输出口径（区别于 qwen3.py 的层输入口径）：记录该层完整输出（含残差），
-            # 对齐 vllm EagleModelMixin._maybe_add_hidden_state = hidden_states + residual
-            #（models/interfaces.py L1349-1359）。
             if capture and idx in self.aux_hidden_state_layers:
                 aux_states[idx] = hidden_states if residual is None else hidden_states + residual
         if prof:
             t_prof = _gdn_prof_begin()
         hidden_states, _ = self.norm(hidden_states, residual)
         if capture:
-            # 按 draft/配置声明的顺序拼接，不把任意显式层列表擅自排序。
             ret = hidden_states, torch.cat([aux_states[idx] for idx in self.aux_hidden_state_layers], dim=-1)
         else:
             ret = hidden_states
@@ -781,34 +625,28 @@ class Qwen3_5Model(nn.Module):
 
 
 class Qwen3_5ForCausalLM(nn.Module):
-
     is_hybrid = True
     packed_modules_mapping = PACKED_MODULES_MAPPING
     _EXPERT_FIELDS = Qwen3MoeForCausalLM._EXPERT_FIELDS
-
     def __init__(self, hf_config) -> None:
         super().__init__()
-        # 多模态壳（Qwen3_5ForConditionalGeneration）取 text_config；纯 text config 原样
         config = getattr(hf_config, "text_config", hf_config)
         self.config = config
         self.model = Qwen3_5Model(config)
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
-
     def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.model(input_ids, positions)
-
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         return self.lm_head(hidden_states)
-
     def _weight_shards(self):
         """列出必须装载的参数分片，防止缺失专家或 packed 分片留下未初始化内存。"""
         expected = {name: {None} for name, _ in self.named_parameters()}
@@ -831,30 +669,15 @@ class Qwen3_5ForCausalLM(nn.Module):
                     (i, proj) for i in range(module.num_experts) for proj in ("gate_proj", "up_proj")}
                 expected[name + ".w2_weight"] = {(i, "down_proj") for i in range(module.num_experts)}
         return expected
-
     def load_weights(self, weights) -> None:
-        """vllm 式权重装载（阶段 1b 由引擎对本类调用，替代 utils.loader.load_model，
-        原因见模块 docstring）。weights: Iterable[(name, tensor)]。
-
-        映射逻辑（对齐 vllm Qwen3_5Model.hf_to_vllm_mapper + Qwen3_5ForCausalLMBase
-        .packed_modules_mapping 的最小子集）：
-        - 跳过 mtp.* / model.visual.*；仅绑词嵌入时跳过独立 lm_head；
-        - 剥离 model.language_model. 前缀 → 本模型 model.* 参数路径；
-        - q/k/v → qkv_proj 分片、gate/up → gate_up_proj 分片、in_proj_z → in_proj_qkvz
-          第 4 分片、in_proj_b/a → in_proj_ba 第 1/2 分片；
-        - in_proj_qkv 单张量 [q|k|v] 拆三份装 in_proj_qkvz 前 3 分片；
-        - conv1d（检查点 [dim,1,K] 3D / 兼容 [dim,K] 2D）→ narrow 成 [dim_local,1,K]；
-          A_log/dt_bias 逐头 narrow。
-        """
+        'vllm 式权重装载（阶段 1b 由引擎对本类调用，替代 utils.loader.load_model，'
         key_dim = self.config.linear_num_key_heads * self.config.linear_key_head_dim
         value_dim = self.config.linear_num_value_heads * self.config.linear_value_head_dim
         tp_rank = self.model.embed_tokens.tp_rank
         missing = self._weight_shards()
-
         def record(key, shard=None):
             if key in missing:
                 missing[key].discard(shard)
-
         for name, loaded_weight in weights:
             if name.startswith(_SKIP_PREFIXES):
                 continue
@@ -885,9 +708,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                 else:
                     missing[key].clear()
                 continue
-            # ---- GDN 特例（packed_modules_mapping 一格一 shard 表达不了的三类）----
             if name.endswith("linear_attn.in_proj_qkv.weight"):
-                # 检查点单张量 [q|k|v]（key_dim*2+value_dim 行）→ qkvz 分片 0/1/2
                 param = self.get_parameter("model." + name.replace("in_proj_qkv", "in_proj_qkvz"))
                 offset = 0
                 for shard_id, size in enumerate((key_dim, key_dim, value_dim)):
@@ -906,7 +727,6 @@ class Qwen3_5ForCausalLM(nn.Module):
                 param.data.copy_(loaded_weight.narrow(0, tp_rank * shard, shard))
                 record("model." + name)
                 continue
-            # ---- 常规：packed 映射或默认装载（与 utils.loader.load_model 同构）----
             for ckpt_sub, (param_sub, shard_id) in PACKED_MODULES_MAPPING.items():
                 if ckpt_sub in name:
                     param = self.get_parameter("model." + name.replace(ckpt_sub, param_sub))

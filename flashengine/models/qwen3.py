@@ -2,14 +2,12 @@ import torch
 from torch import nn
 from transformers import Qwen3Config
 from flashengine.parallel.context import world_size as parallel_world_size
-
 from flashengine.layers.activation import SiluAndMul
 from flashengine.layers.attention import Attention
 from flashengine.layers.layernorm import RMSNorm
 from flashengine.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from flashengine.layers.rotary_embedding import get_rope
 from flashengine.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
-
 PACKED_MODULES_MAPPING = {
     "q_proj": ("qkv_proj", "q"),
     "k_proj": ("qkv_proj", "k"),
@@ -20,13 +18,7 @@ PACKED_MODULES_MAPPING = {
 
 
 def resolve_quant_scheme(config, prefix: str) -> str:
-    """查 config.quant_scheme 里 `prefix + '.weight'` 的量化方案；空串 = 未量化。
-
-    config 为 HF 配置（quant_scheme 由 Config 从 quant_model_description.json 解析后
-    透传到 hf_config）；prefix 为检查点权重前缀（如 model.layers.0.self_attn.q_proj）。
-    "FLOAT" 是 msmodelslim 的显式未量化标记（如部分导出只量化 gate/up、down 保持
-    fp16）——按未量化处理，不能透传给 quantized_class 否则报「Unsupported scheme」。
-    """
+    "查 config.quant_scheme 里 `prefix + '.weight'` 的量化方案；空串 = 未量化。"
     table = getattr(config, "quant_scheme", None) or {}
     value = table.get(prefix + ".weight", "")
     if not isinstance(value, str) or value == "FLOAT":
@@ -47,7 +39,6 @@ def compressed_linear(inputs, outputs, *, bias=False):
 
 
 class Qwen3Attention(nn.Module):
-
     def __init__(
         self,
         hidden_size: int,
@@ -79,7 +70,6 @@ class Qwen3Attention(nn.Module):
         self.qkv_bias = qkv_bias
         if qk_norm is None:
             qk_norm = not qkv_bias
-
         qkv_cls = QKVParallelLinear
         o_cls = RowParallelLinear
         if qkv_quant_scheme or o_quant_scheme:
@@ -123,7 +113,6 @@ class Qwen3Attention(nn.Module):
         if qk_norm:
             self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
             self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
-
     def forward(
         self,
         positions: torch.Tensor,
@@ -146,7 +135,6 @@ class Qwen3Attention(nn.Module):
 
 
 class Qwen3MLP(nn.Module):
-
     def __init__(
         self,
         hidden_size: int,
@@ -180,7 +168,6 @@ class Qwen3MLP(nn.Module):
         ))
         assert hidden_act == "silu"
         self.act_fn = SiluAndMul()
-
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
@@ -189,7 +176,6 @@ class Qwen3MLP(nn.Module):
 
 
 class Qwen3DecoderLayer(nn.Module):
-
     def __init__(
         self,
         config: Qwen3Config,
@@ -201,8 +187,6 @@ class Qwen3DecoderLayer(nn.Module):
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
             num_kv_heads=config.num_key_value_heads,
-            # RoPE 表按实际窗口准备（Config 写入 _liteq_max_position_embeddings），
-            # 缺该属性时退回检查点原始 max_position_embeddings。
             max_position=getattr(
                 config, "_liteq_max_position_embeddings", config.max_position_embeddings),
             rms_norm_eps=config.rms_norm_eps,
@@ -226,7 +210,6 @@ class Qwen3DecoderLayer(nn.Module):
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
     def forward(
         self,
         positions: torch.Tensor,
@@ -244,7 +227,6 @@ class Qwen3DecoderLayer(nn.Module):
 
 
 class Qwen3Model(nn.Module):
-
     def __init__(
         self,
         config: Qwen3Config,
@@ -254,7 +236,6 @@ class Qwen3Model(nn.Module):
         self.layers = nn.ModuleList([Qwen3DecoderLayer(config, i) for i in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.aux_hidden_state_layers: tuple[int, ...] = ()
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -276,7 +257,6 @@ class Qwen3Model(nn.Module):
 
 class Qwen3ForCausalLM(nn.Module):
     packed_modules_mapping = PACKED_MODULES_MAPPING
-
     def __init__(
         self,
         config: Qwen3Config
@@ -287,14 +267,12 @@ class Qwen3ForCausalLM(nn.Module):
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
-
     def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
         return self.model(input_ids, positions)
-
     def compute_logits(
         self,
         hidden_states: torch.Tensor,

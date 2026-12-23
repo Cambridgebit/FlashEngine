@@ -1,13 +1,7 @@
-"""Compressed 310P ModelSlim linear for vLLM sharded-state checkpoints.
-
-ABI: vllm-ascend v0.23.0rc1, _310p/quantization/methods/w8a8sc.py;
-compressed bytes occupy the prefix of the flat, padded int8 weight.
-"""
+'Compressed 310P ModelSlim linear for vLLM sharded-state checkpoints.'
 from math import ceil
-
 import torch
 from torch import nn
-
 from flashengine.backends.ascend310p.common import _acl_format_nd, _torch_npu
 
 
@@ -39,7 +33,6 @@ class W8A8SCLinear(nn.Module):
             param = nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False)
             self.register_parameter(name, param)
             param.weight_loader = self._loader(name)
-
     def _loader(self, name):
         def load(param, tensor):
             if name in self.loaded:
@@ -59,7 +52,6 @@ class W8A8SCLinear(nn.Module):
                 param.data.copy_(tensor)
             self.loaded.add(name)
         return load
-
     def prepare(self, prefix):
         missing = self.fields - self.loaded
         if missing:
@@ -68,7 +60,6 @@ class W8A8SCLinear(nn.Module):
         self.register_buffer("input_scale_reciprocal", scale.reciprocal(), persistent=False)
         self.register_buffer("offset_fp16", self.input_offset.detach().repeat(self.inputs).to(scale.dtype), persistent=False)
         self.register_buffer("kernel_deq_scale", self.deq_scale.detach().to(torch.uint64).unsqueeze(0), persistent=False)
-
     def forward(self, x):
         npu = _torch_npu()
         shape = x.shape
@@ -113,7 +104,6 @@ def load_sharded_target(model, weights):
         if isinstance(module, W8A8SCLinear):
             param.weight_loader(param, tensor)
         else:
-            # These names already denote fused TP1 tensors; the ordinary
             # QKV/gate-up weight loaders require an unpacked shard id.
             if not tensor.is_floating_point() or tensor.shape != param.shape:
                 raise ValueError(f"Expected an exact floating W8A8SC companion tensor: {name}")

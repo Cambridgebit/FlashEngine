@@ -1,5 +1,4 @@
 """供外部服务调用的单线程引擎驱动；不实现网络服务或跨模型调度。"""
-
 from dataclasses import dataclass, field
 from queue import Queue, Empty
 from threading import Event, Lock, Thread, BoundedSemaphore
@@ -28,7 +27,6 @@ class _Request:
 
 class EngineService:
     """初始化、step、取消与 close 始终在同一线程执行；回调须及时返回。"""
-
     def __init__(self, factory, *, max_pending=1024, request_timeout=300,
                  startup_timeout=600, shutdown_timeout=30):
         if (isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 1
@@ -55,7 +53,6 @@ class EngineService:
         if self._fatal is not None:
             self._thread.join(shutdown_timeout)
             raise ServiceUnavailable(f"引擎初始化失败：{self._fatal}") from self._fatal
-
     def submit(self, prompt, sampling, *, stream=False, callback=None, cancelled=None):
         with self._lock:
             if self._closing or self._fatal is not None:
@@ -67,7 +64,6 @@ class EngineService:
             self._queue.put(request)
         self._wake.set()
         return request
-
     def close(self):
         with self._lock:
             self._closing = True
@@ -75,7 +71,6 @@ class EngineService:
         self._thread.join(self.shutdown_timeout)
         if self._thread.is_alive():
             raise TimeoutError("引擎仍在执行；未跨线程强制释放设备资源")
-
     def _finish(self, request, result=None, error=None):
         if request.done.is_set():
             return
@@ -84,12 +79,10 @@ class EngineService:
             if request.callback:
                 request.callback(result, error, True)
         except Exception:
-            # 传输失败不污染模型执行状态；不重试 FINAL，避免重复完成。
             pass
         finally:
             request.done.set()
             self._slots.release()
-
     def _interruption(self, request):
         if self._closing:
             return ServiceUnavailable("引擎关闭，请求已取消")
@@ -98,7 +91,6 @@ class EngineService:
         if request.cancelled and request.cancelled():
             return InterruptedError("客户端已取消请求")
         return None
-
     def _run(self):
         engine = None
         active = []
@@ -134,7 +126,6 @@ class EngineService:
                     continue
                 engine.step()
                 for request in active[:]:
-                    # kernel 返回后再检查，避免最后一步期间到期/取消却发成功 FINAL。
                     try:
                         interruption = self._interruption(request)
                     except Exception as exc:
@@ -148,7 +139,6 @@ class EngineService:
                     if not seq.is_finished and (not request.stream or seq.num_completion_tokens == request.offset):
                         continue
                     result = engine.request_snapshot(seq, request.offset if request.stream else 0)
-                    # 文本返回累计值，避免 BPE 不完整字符使增量文本无法拼接。
                     result["text"] = engine.tokenizer.decode(seq.completion_token_ids)
                     request.offset = seq.num_completion_tokens
                     if seq.is_finished:
@@ -163,7 +153,6 @@ class EngineService:
                             self._finish(request, error=ConnectionError("响应发送失败"))
         except Exception as exc:
             with self._lock:
-                # 不保存设备异常的 traceback，避免其局部张量延长模型寿命。
                 self._fatal = RuntimeError(f"{type(exc).__name__}: {exc}")
             for request in active:
                 self._finish(request, error=ServiceUnavailable(f"引擎执行失败：{exc}"))

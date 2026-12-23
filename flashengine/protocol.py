@@ -1,20 +1,5 @@
-"""OpenAI 工具调用 ↔ 模型原生文本协议的中间层。
-
-这一层是 server 与"模型家族自己的格式"之间的翻译：
-
-- **请求方向**：把 OpenAI 的 ``messages`` + ``tools`` 规整成 chat template 认的形状
-  （保留 ``tool_calls`` / ``tool_call_id`` / ``reasoning_content``，``arguments`` 从
-  JSON 字符串还原成 dict），再交给 ``apply_chat_template`` 渲染成 token；
-- **响应方向**：把模型原生生成的文本按协议解析回 ``content`` / ``reasoning_content`` /
-  ``tool_calls``（``arguments`` 按工具 schema 从纯文本转回 JSON 值）；
-- **协议探测**：按 chat template 的特征串判断是 XML（MiniCPM5）、Hermes（Qwen3）还是
-  DeepSeek 专用 token 形态。
-
-只做文本/协议层，不碰引擎；约束解码语法在 :mod:`flashengine.structured` 里。
-"""
-
+'OpenAI 工具调用 ↔ 模型原生文本协议的中间层。'
 from __future__ import annotations
-
 import bisect
 import json
 import re
@@ -22,15 +7,12 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
-
 PROTOCOLS = ("xml_function", "hermes", "deepseek_v3")
 _AUTO = "auto"
-
 _XML_CALL = re.compile(r"<function\s+name=\"([^\"]+)\"\s*>(.*?)</function>", re.S)
 _XML_PARAM = re.compile(r"<param\s+name=\"([^\"]+)\"\s*>(.*?)</param>", re.S)
 _CDATA = re.compile(r"<\!\[CDATA\[(.*?)\]\]>", re.S)
 _HERMES_CALL = re.compile(r"<tool_call>(.*?)</tool_call>", re.S)
-# Qwen3 / Hermes 的 XML 形态：<tool_call><function=NAME><parameter=KEY>值</parameter></function></tool_call>
 # 与上面的 JSON 形态（hermes）并存。放开 tool_choice=auto（不挂语法约束）时，模型几乎
 # 只用这一种形态；漏解析会让客户端看到原始 XML、以为模型没调工具。
 _HX_CALL = re.compile(
@@ -40,26 +22,14 @@ _HX_PARAM = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
 _DS_CALL_BEGIN = "<｜｜tool▁call▁begin｜｜>"
 _DS_CALL_END = "<｜｜tool▁call▁end｜｜>"
 _DS_SEP = "<｜｜tool▁sep｜｜>"
-
 _ENTITY = {
     "&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"', "&apos;": "'",
 }
-
 _THINK_OPEN = ("<think>", "<think\n", "<think>")
 _THINK_CLOSE = ("</think>", "</think\n", "</think>")
 
-
-# ---------------------------------------------------------------------------
-# 协议探测
-# ---------------------------------------------------------------------------
-
 def detect_tool_protocol(tokenizer) -> str:
-    """按 chat template 的写法判断模型家族用的工具调用协议。
-
-    template 里出现 ``<function name="…">`` 的 XML 规范说明是 MiniCPM5 系；
-    出现 ``<tool_call>`` 的是 Qwen3/Hermes 系；词表里有 DeepSeek 专用分隔 token 的
-    才可能是 ``deepseek_v3``。
-    """
+    '按 chat template 的写法判断模型家族用的工具调用协议。'
     template = getattr(tokenizer, "chat_template", None) or ""
     try:
         vocab = tokenizer.get_vocab()
@@ -84,11 +54,6 @@ def resolve_protocol(protocol: str, tokenizer) -> str:
             f"未知的工具协议 {protocol!r}，可选：auto/{'/'.join(PROTOCOLS)}"
         )
     return protocol
-
-
-# ---------------------------------------------------------------------------
-# 请求方向
-# ---------------------------------------------------------------------------
 
 def _flatten_content(content):
     """OpenAI content 可以是字符串或分段数组；模板只吃字符串。"""
@@ -172,8 +137,6 @@ def normalize_messages(messages) -> list[dict]:
                 item["name"] = message["name"]
         normalized.append(item)
     return normalized
-
-
 _TOKEN_CACHE_LOCK = threading.Lock()
 _TOKEN_CACHE = {}
 _TOKEN_CACHE_ENTRIES = 16
@@ -315,17 +278,11 @@ def render_chat(tokenizer, messages, *, tools=None, template_kwargs=None,
         return list(text)
     return _encode_ids_cached(tokenizer, text)
 
-
-# ---------------------------------------------------------------------------
-# 响应方向
-# ---------------------------------------------------------------------------
-
 @dataclass
 class ParsedOutput:
     content: str | None = None
     reasoning_content: str | None = None
     tool_calls: list[dict] = field(default_factory=list)
-
     @property
     def has_tool_calls(self) -> bool:
         return bool(self.tool_calls)
@@ -365,7 +322,6 @@ def _xml_unescape(text: str) -> str:
             except ValueError:
                 return token
         return token
-
     return re.sub(r"&(?:lt|gt|amp|quot|apos|#\d+|#[xX][0-9a-fA-F]+);", replace, text)
 
 
@@ -567,7 +523,6 @@ def parse_output(text: str, protocol: str, *, tools=None) -> ParsedOutput:
     else:
         content, calls = _parse_hermes(body, tools)
     if not calls and "<function=" in (content or ""):
-        # 兜底：任何协议下漏掉的 XML 形态调用都解析出来，避免整段 XML 当成正文回给客户端。
         content, calls = _parse_hermes_xml(content, tools)
     return ParsedOutput(
         content=content or None,

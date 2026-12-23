@@ -1,30 +1,13 @@
-"""vLLM / xgrammar 口径的打包 token 位图（int32 bitmask）与图外 apply。
-
-约定与 xgrammar 一致：bitmask 是 ``int32[rows, ceil(vocab/32)]``，token ``32*word+i``
-对应第 ``word`` 个 int32 的第 ``i`` 位，**置 1 = 允许**；apply 时把 0 的位置写 ``-inf``。
-
-- 主机侧：语法机按当前状态填一张 ``[rows, words]`` 的位图（``BitmaskApplier.fill``），
-  一次 H2D 拷到设备；
-- 设备侧：``apply`` 用一个 Triton kernel 把不允许的位置写 ``-inf``（与 vLLM
-  ``_apply_grammar_bitmask_kernel`` 同构；非 CUDA 后端退回纯 torch 展开）。
-
-位图只在图外落：图内采样（整轮 spec 图）拿不到动态 mask，所以带约束的请求走 eager
-spec 轮（图外采样），这也是 vLLM 的边界——它的 CUDA Graph 只包前向。
-"""
-
+'vLLM / xgrammar 口径的打包 token 位图（int32 bitmask）与图外 apply。'
 from __future__ import annotations
-
 import numpy as np
 import torch
-
 try:  # CUDA 后端才需要；CPU/CoreX/310P 走 torch 回退
     import triton
     import triton.language as tl
-
     _HAS_TRITON = True
 except Exception:  # pragma: no cover - 依赖环境
     _HAS_TRITON = False
-
 _BLOCK = 8192
 
 
@@ -48,10 +31,7 @@ def unpack_mask(packed: np.ndarray, vocab_size: int) -> np.ndarray:
     bytes_ = packed.view(np.uint8)
     bits = np.unpackbits(bytes_, bitorder="little")
     return bits[:vocab_size].astype(bool)
-
-
 if _HAS_TRITON:
-
     @triton.jit
     def _apply_bitmask_kernel(
         logits_ptr, logits_stride,
@@ -68,7 +48,6 @@ if _HAS_TRITON:
             mask=word_offset < bitmask_stride,
             other=0,
         )
-        # bit == 0 → 不允许（tl 里 True 表示要写 -inf）
         blocked = ((packed[:, None] >> tl.arange(0, 32)[None, :]) & 1) == 0
         blocked = blocked.reshape(BLOCK_SIZE)
         offset = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -81,7 +60,6 @@ if _HAS_TRITON:
 
 class BitmaskApplier:
     """持有 ``[max_rows, words]`` 的 int32 设备位图；fill 在主机侧填、apply 在设备侧落。"""
-
     def __init__(self, max_rows: int, vocab_size: int, device=None,
                  dtype=torch.float32):
         self.max_rows = int(max_rows)
@@ -92,15 +70,11 @@ class BitmaskApplier:
         self._host = np.full((self.max_rows, self.words), -1, dtype=np.int32)
         # 非 CUDA 后端用「已展开的 bool 允许表」：310P 上 aclnn 的 RightShift 不支持
         # 位图广播（实测 `Shape of out should be [1, 7760*32]` 类 161002），展开后的
-        # 形状与 logits 同宽，masked_fill 一条算子即可。
         self._allowed_host = None
         self._allowed_device = None
         self._device = None
         self._pinned = None
         self._triton_ready = False
-
-    # -- 设备张量惰性分配 ------------------------------------------------
-
     def _ensure_device(self, device):
         if self.device is None:
             self.device = torch.device(device)
@@ -117,9 +91,6 @@ class BitmaskApplier:
             None if self._triton_ready else
             torch.empty((self.max_rows, self.vocab_size), dtype=torch.bool,
                         device=self.device))
-
-    # -- 填充与 apply -----------------------------------------------------
-
     def fill(self, rows, device=None) -> int:
         """rows: 每行 None（全允许）或 ``(constraint, state)``；返回行数。"""
         n = len(rows)
@@ -151,7 +122,6 @@ class BitmaskApplier:
         if self._allowed_device is not None:
             self._allowed_device[:n].copy_(torch.from_numpy(allowed_host))
         return n
-
     def apply(self, logits: torch.Tensor, n: int) -> torch.Tensor:
         """返回落好 -inf 的新 logits（不原地改输入：宿主路径可能拿到 inference tensor）。"""
         out = logits.clone()

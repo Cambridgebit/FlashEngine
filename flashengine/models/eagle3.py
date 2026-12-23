@@ -1,10 +1,7 @@
-
 import os
 from glob import glob
-
 import torch
 from torch import nn
-
 from flashengine.layers.attention import Attention
 from flashengine.layers.layernorm import RMSNorm
 from flashengine.layers.linear import (
@@ -26,7 +23,6 @@ from flashengine.utils.loader import (
 
 
 class Eagle3MidLayer(nn.Module):
-
     def __init__(self, config) -> None:
         super().__init__()
         hidden_size = config.hidden_size
@@ -36,7 +32,6 @@ class Eagle3MidLayer(nn.Module):
         self.hidden_norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
         self.input_layernorm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
-
     def forward(self, positions: torch.Tensor, x: torch.Tensor, embeds: torch.Tensor) -> torch.Tensor:
         residual = x
         h = self.hidden_norm(x)
@@ -50,7 +45,6 @@ class Eagle3MidLayer(nn.Module):
 
 
 class Qwen3MLPModule(nn.Module):
-
     def __init__(self, config) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -65,7 +59,6 @@ class Qwen3MLPModule(nn.Module):
         )
         assert config.hidden_act == "silu"
         self.act_fn = SiluAndMul()
-
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
@@ -74,7 +67,6 @@ class Qwen3MLPModule(nn.Module):
 
 
 class Qwen3AttentionModule(nn.Module):
-
     def __init__(self, config, head_dim: int, hidden_size: int) -> None:
         super().__init__()
         total_num_heads = config.num_attention_heads
@@ -85,7 +77,6 @@ class Qwen3AttentionModule(nn.Module):
         self.q_size = total_num_heads * head_dim
         self.kv_size = total_num_kv_heads * head_dim
         self.scaling = head_dim ** -0.5
-
         self.qkv_proj = QKVParallelLinear(
             2 * hidden_size,
             head_dim,
@@ -110,7 +101,6 @@ class Qwen3AttentionModule(nn.Module):
             self.scaling,
             self.num_kv_heads,
         )
-
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         qkv = self.qkv_proj(hidden_states)
         q = qkv[..., :self.q_size].view(-1, self.num_heads, self.head_dim)
@@ -122,9 +112,7 @@ class Qwen3AttentionModule(nn.Module):
 
 
 class Eagle3DraftModel(nn.Module):
-
     packed_modules_mapping = PACKED_MODULES_MAPPING
-
     def __init__(self, config, target_embed_tokens: nn.Module) -> None:
         super().__init__()
         hidden_size = config.hidden_size
@@ -136,7 +124,6 @@ class Eagle3DraftModel(nn.Module):
         self.backend = get_backend()
         self.register_buffer("d2t", torch.zeros(config.draft_vocab_size, dtype=torch.int64))
         self.register_buffer("t2d", torch.zeros(config.vocab_size, dtype=torch.bool))
-
     def forward_decode(
         self,
         positions: torch.Tensor,
@@ -147,7 +134,6 @@ class Eagle3DraftModel(nn.Module):
         out = self.midlayer(positions, seed, embeds)
         logits = self.backend.linear(self.norm(out), self.lm_head.weight)
         return out, logits
-
     def forward_prefill(
         self,
         positions: torch.Tensor,
@@ -156,10 +142,8 @@ class Eagle3DraftModel(nn.Module):
     ) -> torch.Tensor:
         embeds = self.embed_tokens(token_ids)
         return self.midlayer(positions, seed, embeds)
-
     def project_aux(self, aux: torch.Tensor) -> torch.Tensor:
         return self.backend.linear(aux, self.fc.weight)
-
     def map_to_target_ids(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids + self.d2t[draft_ids]
 
@@ -168,20 +152,17 @@ def load_eagle3_draft(model: Eagle3DraftModel, path: str) -> None:
     bin_path = os.path.join(path, "pytorch_model.bin")
     if os.path.exists(bin_path):
         state = torch.load(bin_path, map_location="cpu", weights_only=True)
-
         def items():
             yield from state.items()
     else:
         from safetensors import safe_open
         files = glob(os.path.join(path, "*.safetensors"))
         assert files, f"No EAGLE3 draft weight files found in {path}."
-
         def items():
             for file in files:
                 with safe_open(file, "pt", "cpu") as f:
                     for name in f.keys():
                         yield name, get_cpu_tensor(f, name)
-
     total_bytes = safetensors_total_bytes(path)
     for name, tensor in iter_with_progress(items(), "Draft model loading (EAGLE3)",
                                            total_bytes):

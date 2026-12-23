@@ -4,7 +4,6 @@ from flashengine.speculative.registry import (
     registered_spec_methods,
     resolve_spec_method,
 )
-
 __all__ = [
     "SpecMethodAdapter",
     "block_draft_methods",

@@ -1,7 +1,5 @@
 """Ascend 310P MoE 算子：路由、分组矩阵乘与专家权重后处理。"""
-
 import torch
-
 from flashengine.backends.ascend310p.common import (
     _acl_format_nd, _acl_format_nz, _torch_npu,
 )
@@ -9,7 +7,6 @@ from flashengine.backends.ascend310p.common import (
 
 class Ascend310PMoEMixin:
     _MOE_GATING_MAX_TOKENS = 1024
-
     def _require_moe_ops(self):
         if getattr(self, "_moe_ops_ok", False):
             return
@@ -30,7 +27,6 @@ class Ascend310PMoEMixin:
     def moe_router(self, router_logits, top_k: int, renormalize: bool):
         self._require_moe_ops()
         tn = _torch_npu()
-        # npu_moe_gating_top_k_softmax 仅支持 fp16 + ND（gate 输出可能是 NZ）。
         logits = router_logits.to(torch.float16).contiguous()
         if logits.shape[0] > self._MOE_GATING_MAX_TOKENS:
             chunks = logits.split(self._MOE_GATING_MAX_TOKENS, dim=0)
@@ -57,7 +53,6 @@ class Ascend310PMoEMixin:
         top_k = topk_ids.shape[-1]
         topk_weights = topk_weights.to(hidden_states.dtype)
         topk_ids = topk_ids.to(torch.int32)
-        # 专家权重已在 optimize_moe_weights 里预转置为 [E, H, N] + NZ，故 gmm 不再转置。
         sorted_hs, expanded_row_idx, expert_tokens, _ = tn.npu_moe_init_routing_v2(
             hidden_states,
             topk_ids,
@@ -107,8 +102,6 @@ class Ascend310PMoEMixin:
             row_idx_type=0,
         )
         # init_routing / swiglu 可能输出 FRACTAL_NZ 内部格式；分组量化矩阵乘
-        # （内部 lower 到 QuantBatchMatmulV3）要求激活为 ND——否则 token 数 >1
-        # 时 tiling 直接 aicore 异常（507015）。已是 ND 时为元数据操作。
         sorted_hs = tn.npu_format_cast(sorted_hs, _acl_format_nd())
         group_list = expert_tokens.to(torch.int64)
         gate_up = tn.npu_quant_grouped_matmul_dequant(

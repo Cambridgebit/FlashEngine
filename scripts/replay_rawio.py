@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""把 raw-io 输入记录（{"request_id","input_raw"}）流式回放到 OpenAI 兼容服务。
-
-用法: python3 scripts/replay_rawio.py INPUT.jsonl OUTPUT.jsonl [--host 127.0.0.1] [--port 8000]
-输出 OUTPUT.jsonl 每条记录包含 status / ttft_ms / e2e_ms / chunks / chars / text。
-"""
+'把 raw-io 输入记录（{"request_id","input_raw"}）流式回放到 OpenAI 兼容服务。'
 import argparse
 import http.client
 import json
@@ -20,7 +16,6 @@ def main():
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--progress-every", type=int, default=10)
     args = ap.parse_args()
-
     rows = [json.loads(line) for line in open(args.input, encoding="utf-8") if line.strip()]
     t_start = time.perf_counter()
     n_ok = n_err = 0
@@ -98,7 +93,5 @@ def main():
     wall = time.perf_counter() - t_start
     print(f"REPLAY_DONE ok={n_ok} err={n_err} wall={wall:.1f}s", flush=True)
     return 0 if n_err == 0 and n_ok == len(rows) and rows else 1
-
-
 if __name__ == "__main__":
     sys.exit(main())

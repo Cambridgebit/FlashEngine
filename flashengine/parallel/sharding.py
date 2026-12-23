@@ -12,7 +12,6 @@ class ShardPlan:
             value = getattr(config, field, None)
             if type(value) is not int or value <= 0 or value % size:
                 raise ValueError(f"{self.name}: {field}={value!r} is not divisible by TP={size}")
-
 DENSE_ATTENTION_PLAN = ShardPlan(
     "dense_attention", ("num_attention_heads", "num_key_value_heads", "intermediate_size", "vocab_size"),
     ("hidden_size", "head_dim"),
@@ -26,7 +25,6 @@ class SpecShardPlan:
     supports_constraints: bool = False
     supports_draft_ring: bool = False
     supports_random_sampling: bool = False
-
 BLOCK_DRAFT_PLAN = SpecShardPlan(DENSE_ATTENTION_PLAN, supports_prefix_cache=True)
 
 def shard_range(total: int, size: int, rank: int):
@@ -101,8 +99,6 @@ def shard_expert_weight(tensor, projection, size, rank):
         raise ValueError(f"Unknown expert projection: {projection}")
     start,count=shard_range(tensor.shape[dim],size,rank)
     return tensor.narrow(dim,start,count).contiguous()
-
-
 RECURRENT_DENSE_PLAN = ShardPlan(
     "recurrent_dense", DENSE_ATTENTION_PLAN.divisible_fields+("linear_num_key_heads","linear_num_value_heads"),
     ("hidden_size","head_dim","linear_key_head_dim","linear_value_head_dim"),
@@ -111,8 +107,6 @@ MOE_PLAN = ShardPlan(
     "moe_intermediate", DENSE_ATTENTION_PLAN.divisible_fields+("moe_intermediate_size",),
     ("num_experts","num_experts_per_tok"),
 )
-
-
 RECURRENT_MOE_PLAN = ShardPlan(
     "recurrent_moe_intermediate", MOE_PLAN.divisible_fields+("linear_num_key_heads","linear_num_value_heads"),
     ("hidden_size","num_experts","linear_key_head_dim","linear_value_head_dim"),

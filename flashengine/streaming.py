@@ -2,20 +2,12 @@
 
 
 class HermesTextStream:
-    """Release ordinary text while withholding potential protocol markers.
-
-    Once a marker starts, leave the rest for the existing complete parser.  This
-    deliberately handles only the unambiguous prefix; tools are never executed
-    from a partial token stream.
-    """
-
+    'Release ordinary text while withholding potential protocol markers.'
     MARKERS = ("<tool_call>", "<function", "<think", "</think", "<|im_", "<｜｜tool")
-
     def __init__(self):
         self.pending = ""
         self.sent = ""
         self.blocked = False
-
     def feed(self, delta):
         if self.blocked:
             return ""
@@ -33,13 +25,11 @@ class HermesTextStream:
         safe = self.pending[:cut]
         if not self.sent:
             safe = safe.lstrip()
-        # Complete parser strips outer whitespace; keep a potentially final tail.
         safe = safe.rstrip()
         if not safe:
             if self.blocked:
                 self.pending = ""
             return ""
-        # Retain the whitespace until it is known to be internal content.
         consumed = len(self.pending[:cut].rstrip())
         self.pending = "" if self.blocked else self.pending[consumed:]
         self.sent += safe
@@ -53,12 +43,10 @@ class IncrementalText:
         from tokenizers.decoders import DecodeStream
         self.decoder = DecodeStream(skip_special_tokens=skip_special)
         self.skip_special = skip_special
-
     @staticmethod
     def suffix_hold(text, markers):
         return max((n for marker in markers for n in range(1, min(len(marker)-1, len(text))+1)
                     if text.endswith(marker[:n])), default=0)
-
     def feed(self, ids):
         chunks = []
         for token in ids:
@@ -79,7 +67,6 @@ class StopStream:
         self.stops = tuple(s for s in (stops or ()) if s)
         self.pending = ""
         self.stopped = False
-
     def feed(self, text, final=False):
         if self.stopped:
             return "", True

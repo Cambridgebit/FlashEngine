@@ -14,7 +14,6 @@ class ParallelPolicy:
     allow_quantized: bool = True
     canonical_prefix_prefill: bool = False
     allow_explicit_spec_bucket: bool = False
-
     def spec_graph_batch_limit(self, requested: int, k: int, world_size: int) -> int:
         if requested < 1 or k < 1 or world_size < 1:
             raise ValueError("Invalid speculative graph dimensions")
@@ -22,7 +21,6 @@ class ParallelPolicy:
             return requested
         limit = self.max_spec_graph_batch if k <= 7 else self.max_spec_graph_batch_large_k
         return min(requested, limit) if limit is not None else requested
-
 DEFAULT_PARALLEL_POLICY = ParallelPolicy()
 ASCEND_PARALLEL_POLICY = ParallelPolicy(
     transport="socket", logits_on_all_ranks=True, group_timeout_s=180,

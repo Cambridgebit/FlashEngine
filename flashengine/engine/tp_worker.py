@@ -28,28 +28,23 @@ class TPWorker:
             self.join(5)
             self.connection.close()
             raise
-
     @property
     def pid(self):
         return self.process.pid
-
     def ready(self, timeout=90):
         if not self.connection.poll(timeout):
             raise TimeoutError(f"TP worker {self.pid} did not initialize")
         status, detail = self.connection.recv()
         if status != "ready":
             raise RuntimeError(f"TP worker {self.pid}: {detail}")
-
     def is_alive(self):
         return self.process.poll() is None
-
     def join(self, timeout=None):
         try:
             self.process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             return
         self.connection.close()
-
     def terminate(self):
         if self.is_alive():
             self.process.terminate()
@@ -65,7 +60,6 @@ def main():
         model, kwargs, shm_name, port, rank = connection.recv()
         from flashengine.engine.llm_engine import _tp_worker_run, _worker_config
         # Build Config before ready so rank0 and rank1 enter HCCL/model loading
-        # together; main spawns workers before its own Config build.
         config = _worker_config(model, kwargs, shm_name, port, rank)
         connection.send(("ready", rank))
         _tp_worker_run(config, rank, connection)
@@ -77,7 +71,5 @@ def main():
         raise
     finally:
         connection.close()
-
-
 if __name__ == "__main__":
     main()

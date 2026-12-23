@@ -2,13 +2,10 @@
 
 class SpecRuntime:
     block_draft = False
-
     def __init__(self, runner):
         self.runner = runner
-
     def prefill(self, seqs):
         return self.runner._run_prefill_eagle(seqs)
-
     def round(self, seqs, sampling_compatible):
         runner = self.runner
         if runner.spec_graphs is not None and seqs:
@@ -21,46 +18,36 @@ class SpecRuntime:
                 runner.spec_graph_stats["sampling_fallbacks"] += 1
         execute = runner._df_round_eager if self.block_draft else runner._spec_round_eager
         return execute(seqs)
-
     def drop_state(self, seq_id):
         self.runner.spec_hidden.pop(seq_id, None)
         self.runner.spec_carry.pop(seq_id, None)
-
     def after_prefill(self, seqs):
         pass
-
     def prefix_cache_validator(self):
         return None
-
     def startup_details(self):
         return []
-
     def capture_graph(self):
         self.runner.capture_spec_cudagraph()
 
 
 class BlockDraftRuntime(SpecRuntime):
     block_draft = True
-
     def prefill(self, seqs):
         return self.runner._run_prefill_spec_block_draft(seqs)
-
     def drop_state(self, seq_id):
         super().drop_state(seq_id)
         runner = self.runner
         runner.block_draft_state.release(seq_id)
         runner.draft_prefix_cache.drop_request(seq_id)
-
     def after_prefill(self, seqs):
         if not self.runner.dflash_paged and self.runner._df_ring is None:
             self.runner.save_dflash_prefix_snapshots(seqs)
-
     def prefix_cache_validator(self):
         runner = self.runner
         if not runner.dflash_paged and runner._df_ring is None and runner.config.enable_prefix_cache:
             return runner.has_dflash_prefix_snapshot
         return None
-
     def startup_details(self):
         runner = self.runner
         info = runner.backend.runtime_info()
@@ -81,6 +68,5 @@ class BlockDraftRuntime(SpecRuntime):
         if runner.config.spec_sample_from_anchor:
             details.append(("DSpark verification", "fixed-k; adaptive confidence disabled"))
         return details
-
     def capture_graph(self):
         self.runner.capture_df_spec_cudagraph()

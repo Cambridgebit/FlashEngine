@@ -1,22 +1,8 @@
-"""结构化（约束）解码：把 JSON Schema / 工具调用协议变成采样前的 token 掩码。
-
-对外只暴露两件事：
-
-- :func:`tool_constraint` / :func:`json_constraint`：按工具定义或 JSON Schema 造一个
-  :class:`PathConstraint`，挂到请求上；
-- :class:`PathConstraint`：引擎每步用 ``mask(state)`` 取允许的 token，提交 token 后
-  ``advance(state, token)`` 推进状态，``is_accepting(state)`` 判断语法是否已经完整。
-
-语法对象按 (协议, 工具定义, 词表) 缓存复用：掩码按状态缓存，同一份工具定义在后续请求里
-基本不用重算。
-"""
-
+'结构化（约束）解码：把 JSON Schema / 工具调用协议变成采样前的 token 掩码。'
 from __future__ import annotations
-
 import json
 import threading
 from collections import OrderedDict
-
 from flashengine.structured.bitmask import BitmaskApplier, pack_mask, unpack_mask
 from flashengine.structured.machines import (  # noqa: F401  （对外导出便于测试）
     DONE,
@@ -36,7 +22,6 @@ from flashengine.structured.protocols import (  # noqa: F401
     tool_pairs,
 )
 from flashengine.structured.vocab import VocabTable
-
 _VOCAB_TABLES: dict[tuple[int, int], VocabTable] = {}
 _GRAMMARS: "OrderedDict[tuple, Grammar]" = OrderedDict()
 _GRAMMAR_LIMIT = 16
@@ -44,42 +29,25 @@ _CACHE_LOCK = threading.Lock()
 
 
 class PathConstraint:
-    """挂在一条请求上的结构化约束（状态由引擎按生成历史推进）。
-
-    状态是不可变对象：投机 verify 的多行掩码用"乐观推进"算出来即可，**回滚天然免费**
-    （丢掉推演状态、保留已提交状态），对应 vLLM 里 ``grammar.accept_tokens`` +
-    ``grammar.rollback`` 的语义。
-    """
-
+    '挂在一条请求上的结构化约束（状态由引擎按生成历史推进）。'
     __slots__ = ("grammar", "name", "description", "_initial")
-
     def __init__(self, grammar: Grammar, name: str, description: str = ""):
         self.grammar = grammar
         self.name = name
         self.description = description
         self._initial = grammar.initial()
         # int32 打包位图缓存：每状态约 vocab/32*4 字节（13 万词表约 16KB）。
-
-
     def initial_state(self):
         return self._initial
-
     def advance(self, state, token_id):
         return self.grammar.advance(state, token_id)
-
     def mask(self, state):
         return self.grammar.mask(state)
-
     def bitmask(self, state):
         """vLLM 口径的打包位图（int32[ceil(vocab/32)]），按状态缓存。"""
         return self.grammar.packed_mask(state)
-
     def spec_states(self, state, draft_tokens):
-        """投机 verify 的多行状态：行 j = 已提交前缀再吃掉 d1..d{j-1}。
-
-        草稿 token 不在语法允许范围内时保持上一个可推进状态（该行及之后的采样结果本来
-        就会被接受逻辑丢弃）。返回长度 ``len(draft_tokens) + 1``。
-        """
+        '投机 verify 的多行状态：行 j = 已提交前缀再吃掉 d1..d{j-1}。'
         states = [state]
         current = state
         for token in draft_tokens:
@@ -89,10 +57,8 @@ class PathConstraint:
                 pass
             states.append(current)
         return states
-
     def is_accepting(self, state):
         return self.grammar.accepting(state)
-
     def snapshot(self):
         return {
             "enabled": True,
@@ -165,8 +131,6 @@ def json_constraint(schema, tokenizer, eos_ids, *, vocab_size=None, name="respon
         key, lambda: build_json_grammar(schema, table, eos_ids, name=name)
     )
     return PathConstraint(grammar, f"json_schema:{name}", "response_format=json_schema")
-
-
 __all__ = [
     "PathConstraint",
     "PROTOCOLS",

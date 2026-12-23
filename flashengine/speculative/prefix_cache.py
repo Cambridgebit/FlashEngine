@@ -1,22 +1,11 @@
-"""块草稿（DFlash/DSpark）前缀快照的有界缓存与恢复。
-
-三种草稿 KV 形态共用有界 LRU 统计，但内容各自保持原格式：
-- 稠密草稿 KV：CPU 快照 (k, v)；
-- 分页草稿 + ring：尾部辅助隐层快照，可带异步 D2H event；
-- 分页草稿无 ring：由 BlockManager 的末块保护处理，不经此缓存。
-
-本模块只管理快照、分块拼接游标和恢复状态，不改变模型数值计算。
-"""
-
+'块草稿（DFlash/DSpark）前缀快照的有界缓存与恢复。'
 from collections import OrderedDict
 import torch
-
 from flashengine.engine.block_manager import BlockManager
 from flashengine.utils.pinned import PIN_MEMORY
 
 
 class DraftPrefixCache:
-    # 有界主机快照预算；保留历史默认口径。
     DEFAULT_LIMIT_BYTES = 1 << 30
 
     def __init__(self, runner, limit_bytes: int = DEFAULT_LIMIT_BYTES):
@@ -88,8 +77,6 @@ class DraftPrefixCache:
             self.bytes -= evicted[2]
             self.stats["evicted"] += 1
         runner = self.runner
-        # Publish an event-backed host snapshot. Readers wait for this copy
-        # before touching its data. No device-wide synchronization on commit.
         event = None
         if (aux.is_cuda
                 and getattr(getattr(runner, "backend", None),

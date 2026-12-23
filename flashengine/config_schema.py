@@ -1,14 +1,7 @@
-"""Engine configuration fields/defaults (pure stdlib, importable without torch).
-
-``Config`` inherits these fields; ``RuntimeSettings`` and the CLI derive their
-engine defaults from :data:`ENGINE_DEFAULTS` so defaults cannot drift.
-"""
-
+'Engine configuration fields/defaults (pure stdlib, importable without torch).'
 from dataclasses import MISSING, dataclass, fields
 from typing import Any
-
 from flashengine.constraints import DEFAULT_BANNED_WORDS
-
 BACKENDS = ("auto", "cuda", "corex", "ascend310p")
 DTYPES = ("float16", "bfloat16")
 LINEAR_BACKENDS = ("functional", "selective")
@@ -44,7 +37,6 @@ class EngineConfigFields:
     shm_name: str = ""
     hf_config: Any = None
     eos: int = -1
-    # 检查点声明的全部结束符（Qwen3-ASR 为 {151643, 151645}）：命中任一即结束。
     eos_ids: tuple[int, ...] = ()
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
@@ -52,7 +44,6 @@ class EngineConfigFields:
     recurrent_prefix_cache_bytes: int = 256 * 1024 * 1024
     # GDN 前缀快照的块步长：每 stride 个 KV 块存一份状态快照。1 = 每个块边界。
     recurrent_snapshot_stride: int = 1
-    # ---- 多 LoRA（1 个基座 + N 个适配器同时在线，按请求路由）----
     enable_lora: bool = False
     max_loras: int = 8
     max_lora_rank: int = 16
@@ -61,7 +52,6 @@ class EngineConfigFields:
     # 禁词约束：编译成词表掩码，在采样之前生效，因此与随机采样、投机解码并存。
     enable_constraints: bool = False
     banned_words: tuple[str, ...] = DEFAULT_BANNED_WORDS
-    # 忽略空白匹配可堵住"航 空"式绕过，但会把模型逼到劣质 token（实测乱码），默认关闭。
     constraint_ignore_spaces: bool = False
     # 结构化约束（JSON Schema / 工具调用语法）：采样前按语法状态给 logits 落掩码。
     enable_path_constraints: bool = False
@@ -80,9 +70,6 @@ def _default_of(field):
     if field.default_factory is not MISSING:
         return field.default_factory()
     raise ValueError(f"字段 {field.name} 没有默认值")
-
-
-# 不含必填的 model；各入口自行决定 model 默认（服务端为空串时启动报错）。
 ENGINE_DEFAULTS = {
     f.name: _default_of(f) for f in fields(EngineConfigFields) if f.name != "model"
 }

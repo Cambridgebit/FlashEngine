@@ -1,10 +1,7 @@
 """投机 prefill/轮次执行与主机提交逻辑。"""
-
 import time
 from itertools import accumulate
-
 import torch
-
 from flashengine.engine.graph_meta import bucket_for
 from flashengine.engine.sequence import Sequence
 from flashengine.lora.context import clear_active_mask
@@ -81,8 +78,6 @@ class SpecDraftMixin:
         return result
 
     def _fill_spec_meta(self, seqs):
-        # The host blob is CPU/pinned memory. NumPy views avoid a tiny torch
-        # dispatch per scalar while preserving the same backing addresses.
         blob = self._sblob
         rows, M, W = self.config.spec_num_tokens + 1, self._pin_M, self._pin_W
         n = len(seqs)
@@ -157,12 +152,7 @@ class SpecDraftMixin:
         self._sblob.h2d()
 
     def _readback_tokens(self, tokens):
-        """Overlap immutable host preparation with the already enqueued round.
-
-        Never allow a new graph replay or KV mutation before this readback
-        completes. The event and pinned buffer are shared only by the runner
-        thread, and only reused after the previous event has completed.
-        """
+        'Overlap immutable host preparation with the already enqueued round.'
         profile = self._host_profile_enabled
         if self._overlap_pending is None or not self._overlap_pending():
             if not profile:
@@ -229,8 +219,6 @@ class SpecDraftMixin:
         results = []
         profile = self._host_profile_enabled
         t_start = time.perf_counter() if profile else 0.0
-        # Stable per-request staging is queued before the token readback,
-        # so host commit never launches a fresh variable-size device clone.
         if block_draft:
             for i, seq in enumerate(seqs):
                 source = g['v_aux'][i * rows:(i + 1) * rows]
@@ -270,7 +258,6 @@ class SpecDraftMixin:
             return []
         self.spec_graph_stats["eager_rounds"] += 1
         lens = [len(seq) for seq in seqs]
-
         draft_vocab = self.draft_config.draft_vocab_size
         temperatures = torch.tensor(
             [seq.temperature for seq in seqs],
@@ -318,11 +305,9 @@ class SpecDraftMixin:
         row_m_hidden = row_m_hidden.clone()
         draft_ids = self.sampler.forward_native(draft_logits, temperatures, top_ps, top_ks_draft)
         draft1 = self.draft_model.map_to_target_ids(draft_ids)
-
         g = self._sg
         g['carry_seed'][:n] = seed
         g['drafted_ids'][0][:n] = draft1
-
         self._fill_spec_meta(seqs)
         self._push_spec_meta()
         self._sg_round(n, use_cuda_graph=False, seqs=seqs)
@@ -359,9 +344,6 @@ class SpecDraftMixin:
             mark_t = self._prefill_profile_mark("prefill_meta", mark_t)
         offsets = list(accumulate([0] + [seq.num_scheduled_tokens for seq in seqs]))
         if self._df_ring is not None:
-            # Restore all admitted prefixes before inserting any new snapshots.
-            # Otherwise a large prefill for the first request can evict a
-            # snapshot already promised to another request in this batch.
             for seq in seqs:
                 if self.draft_prefix_cache.was_restored(seq.seq_id):
                     continue
@@ -385,8 +367,6 @@ class SpecDraftMixin:
                 start = seq.num_cached_tokens
                 end = start + p1 - p0
                 self.draft_prefix_cache.save_ring_aux(seq, aux[p0:p1])
-                # Project only the tail that can still be observed after this
-                # chunk. No duplicate modulo destinations even for long prefill.
                 trim = max(0, self._df_ring.prefix_start(end) - start)
                 self.draft_prefix_cache.project_ring_context(
                     aux[p0 + trim:p1], positions[p0 + trim:p1],

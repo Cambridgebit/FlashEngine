@@ -1,5 +1,4 @@
 """OpenAI JSON/SSE 响应体构造：纯数据变换，不持有服务端全局状态。"""
-
 import time
 
 

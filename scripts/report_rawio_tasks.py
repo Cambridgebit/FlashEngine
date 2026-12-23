@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""汇总 raw-io 回放日志：请求级指标 + agent 任务级（plan/param/final）完成时间。
-
-用法: python3 scripts/report_rawio_tasks.py RAW.jsonl [--json SUMMARY.json] [--title TITLE]
-
-任务划分：每个以 final（输出含 Final Answer）结尾的请求序列为一个 agent 任务；
-任务完成时间 = 任务首个请求（plan）开始 -> 最后请求（final）结束（含阶段间间隔）。
-"""
+'汇总 raw-io 回放日志：请求级指标 + agent 任务级（plan/param/final）完成时间。'
 import argparse
 import collections
 import json
@@ -78,10 +72,8 @@ def summarize(rows):
     span = (max(r["out_t"] for r in rows) - min(r["in_t"] for r in rows)) if rows else 0.0
     tin = sum(r.get("prompt_tokens", 0) for r in rows)
     tout = sum(r.get("completion_tokens", 0) for r in rows)
-
     def vals(key):
         return [r[key] for r in rows if isinstance(r.get(key), (int, float))]
-
     e2e = sorted(vals("e2e_ms"))
     ttft = sorted(vals("ttft_ms"))
     tpot = sorted(vals("tpot_ms"))
@@ -89,7 +81,6 @@ def summarize(rows):
     e = sorted(vals("e"))
     queue = vals("queue_ms")
     prefix_hits = vals("prefix_hit_blocks")
-
     report = {
         "requests": n,
         "inputs": None,
@@ -202,7 +193,5 @@ def main():
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump(rep, f, ensure_ascii=False, indent=2)
     return 0 if rows else 1
-
-
 if __name__ == "__main__":
     sys.exit(main())

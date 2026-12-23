@@ -1,5 +1,4 @@
 """DFlash 稠密上下文打包：去掉空洞，交给全局/窗口 FlashAttention GQA。"""
-
 import torch
 import triton
 import triton.language as tl

@@ -3,16 +3,9 @@ from collections import namedtuple
 from itertools import islice
 import json
 import time
-
 from tqdm import tqdm
-
 from scripts.cli import add_engine_arguments, parse_args
 from scripts.bench_utils import load_prompts, percentile
-
-
-
-
-
 BenchRow = namedtuple(
     "BenchRow", "output_tokens engine_tokens ttft_s wall_s repeat")
 
@@ -62,8 +55,6 @@ def print_graph_stats(label, stats, fallback_key):
     if "sampling_fallbacks" in stats:
         fields["sampling_fallbacks"] = stats["sampling_fallbacks"]
     print(f"{label} = " + ", ".join(f"{key}={value}" for key, value in fields.items()))
-
-
 CORPUS = ("A distributed inference service stores key and value states for each request. "
           "It schedules work in batches and measures latency, throughput, and memory usage. "
           "Explain the design tradeoffs using concrete examples and careful reasoning. ")
@@ -184,7 +175,6 @@ def _build_parser():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--ignore-eos", action="store_true",
                         help="忽略 EOS，固定生成到 max_tokens（纯解码性能口径）")
-    # 多 LoRA：可重复传入 NAME=PATH；请求按轮转分配适配器（0=基座也参与的话用 base）。
     add_engine_arguments(parser)
     parser.add_argument("--output", help="Append long-context measurements to a JSONL file")
     parser.add_argument("--lengths", type=positive_list, help="Fixed prompt token lengths, e.g. 200,2000,4000,6000")
@@ -225,12 +215,8 @@ def main(argv=None, *, settings=None, options=None):
         args = parse_args(parser, argv)
     else:
         args = _benchmark_args_from_settings(parser, settings, options)
-
-
-    # 先给一行反馈：torch/torch_npu 导入在板卡上需 ~20s，期间没有任何输出。
     print("[FlashEngine] Importing runtime (torch / torch_npu / transformers, "
           "may take ~20s on Ascend boards) ...", flush=True)
-
     if settings is None:
         from scripts.cli import settings_from_cli_args
         settings = settings_from_cli_args(args)
@@ -239,7 +225,6 @@ def main(argv=None, *, settings=None, options=None):
     from flashengine.runtime import create_engine
     qs = None if args.lengths else load_prompts(args.questions, args.category, args.num_prompts, args.seed)
     thinking = "off" if args.no_think else "on(default)"
-
     lora_modules = list(settings.lora_modules)
     llm = create_engine(settings)
     if args.lengths:
@@ -276,7 +261,6 @@ def main(argv=None, *, settings=None, options=None):
           f"ignore_eos={'on' if args.ignore_eos else 'off'}{lora_desc} | "
           f"protocol=vllm-bench-serve-compatible\n",
           flush=True)
-
     graph_stats = None
     spec_graph_stats = None
     draft_prefix_stats = None
@@ -295,15 +279,12 @@ def main(argv=None, *, settings=None, options=None):
                 [{"role": "user", "content": q}],
                 add_generation_prompt=True, tokenize=False, **think_kwargs)
             return llm.tokenizer.encode(text)
-
         for _ in range(args.warmup):
             warm_lora = lora_requests[0] if lora_requests else None
             run_seqs(llm, [(chat(qs[0]), sp, warm_lora)])
-
         llm.reset_measurement_stats()
         spec_stats = None
         k_stat = cfg.spec_num_tokens
-
         rows = []
         prompt_lens = []
         t_bench = time.perf_counter()
@@ -337,7 +318,6 @@ def main(argv=None, *, settings=None, options=None):
                                   if runtime.get("recurrent") else None)
     finally:
         llm.close()
-
     total_tok = sum(r.output_tokens for r in rows)
     total_engine_tok = sum(r.engine_tokens for r in rows)
     total_input_tok = sum(prompt_lens)
@@ -432,7 +412,5 @@ def main(argv=None, *, settings=None, options=None):
         print("Per-position acceptance = "
               + " / ".join(f"{p / rounds:.1%}" for p in spec_stats["pos"]))
     print("===================================================")
-
-
 if __name__ == "__main__":
     main()

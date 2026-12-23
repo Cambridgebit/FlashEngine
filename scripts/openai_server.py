@@ -10,9 +10,7 @@ import threading
 import time
 from collections import deque
 from urllib.parse import urlsplit
-
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
 from flashengine.config_schema import (
     ENGINE_DEFAULTS as _ENGINE_DEFAULTS,
     GREEDY_BACKENDS,
@@ -50,9 +48,6 @@ from scripts.server.responses import (
     openai_body as _openai_body,
     tool_call_deltas as _tool_call_deltas,
 )
-
-
-
 engine = None
 _tokenizer = None
 _eos = None
@@ -66,7 +61,6 @@ _default_top_p = 1.0
 _default_top_k = 0
 _max_model_len = 4096
 _block_size = 0
-# 多 LoRA：{适配器名: 槽位}，由启动参数 --lora-module 填充；基座用 _model_name。
 _lora_modules: list[tuple[str, str]] = []
 _lora_slots: dict[str, int] = {}
 
@@ -74,15 +68,12 @@ def _is_eos_token(token) -> bool:
     if _eos_ids:
         return token in _eos_ids
     return _eos is not None and token == _eos
-
 _default_thinking = None
 _default_reserve = 512
-# ---- OpenAI 工具调用 / 结构化输出 ----
 _tool_protocol = "auto"          # --tool-protocol：auto = 按 chat template 探测
 _resolved_protocol = "hermes"    # 启动时解析一次的协议名，请求路径只读
 _enable_path_constraints = bool(_ENGINE_DEFAULTS["enable_path_constraints"])
 _max_tools = 64                  # --max-tools：单请求 tools 数量上限
-# 协议标记之外的 special token 文本（解码时剥掉，例如 <|im_end|> / </s>）。工具调用
 # 标记本身（<function>、<tool_call>…）必须保留给协议解析，不能一起剥。
 _strip_special_texts = ()
 _ui_enabled = True
@@ -93,7 +84,6 @@ _raw_log_path = None                 # --raw-log：模型原始输出 JSONL 落�
 _raw_log_fh = None
 _raw_log_lock = threading.Lock()
 _engine_failure = None               # 引擎线程的致命异常：就绪端点据此报告 NOT_READY
-# ---- Qwen3-ASR 音频转写 ----
 _asr_processor = None                # AsrProcessor；仅 qwen3_asr 模型初始化，其它模型保持 None
 _asr_max_tokens = 256                # 转写默认输出上限（官方推荐 256，长音频可调）
 _asr_max_upload_bytes = 32 * 1024 * 1024   # multipart 请求体上限，防超大上传打爆内存
@@ -111,7 +101,6 @@ def _webui_html():
             _ui_html_failed = True
             _log("WARN", f"Web 控制台不可用（读不到 {path}：{exc}）")
     return _ui_html_cache
-
 _TAG_W = 5
 _TAG_COLORS = {
     "HTTP": "\033[90m", "REQ": "\033[94m", "DONE": "\033[92m",
@@ -135,11 +124,7 @@ def _log(tag, msg):
 
 
 def _open_raw_log(path):
-    """打开模型原始输出日志（JSONL 追加写）。失败只告警，不影响服务。
-
-    日志含完整对话、工具定义与工具返回，属敏感数据：文件不存在时创建并显式设为 0600
-    （不依赖调用方的 umask）。已存在的文件不改权限，避免悄悄收窄运维的既有约定。
-    """
+    '打开模型原始输出日志（JSONL 追加写）。失败只告警，不影响服务。'
     global _raw_log_path, _raw_log_fh
     if not path:
         return
@@ -214,7 +199,6 @@ def _log_raw(st, output, ct, reason):
         "tools": st.tools,
         "tool_choice": st.tool_mode,
         "constraint": st.constraint,
-        # 模型完整生成文本（含思考段；仅剔除 eos 与已命中的 stop 串）
         "output": output,
     }
     try:
@@ -258,13 +242,10 @@ class _CountingWriter:
 
     def __getattr__(self, name):
         return getattr(self._wfile, name)   # 透传 closed 等底层属性
-
-
 engine_lock = threading.RLock()      # 保护 add / step / abort / _active
 _wakeup = threading.Event()          # 有请求加入 / 中止时唤醒 driver
 _shutdown = threading.Event()
 _active = {}                         # seq_id -> _Request
-
 TPS_INTERVAL = 10.0                  # [INFO] 周期聚合打印间隔（秒，vLLM 默认风格）
 _gen_lock = threading.Lock()
 _window = dict(gen=0, prompt=0, steps=0, prefill_steps=0, decode_steps=0,
@@ -334,7 +315,6 @@ class _Request:
         self.execution_path = "eager"
         self.preempt0 = 0
         # 带 tools / response_format 的请求要按模型原生协议解析，解码时不能使用
-        # skip_special_tokens=True（会把 <function>/<param> 这类标记一起剥掉）。
         self.protocol_aware = False
         self.tools = 0              # 本请求带的 tools 数量（[REQ] / --raw-log 用）
         self.tool_mode = "none"     # auto / none / required
@@ -678,8 +658,6 @@ def _engine_loop():
                     step_elapsed = time.perf_counter() - step_t0
                     _record_engine_step(num_tokens, step_elapsed)
                 except Exception as exc:    # 引擎异常：让所有存活请求报错退出
-                    # 记录致命异常：/ready 与 /healthy 据此返回 503，托管脚本不会
-                    # 把「HTTP 端口还在、引擎已死」的服务当成就绪。
                     first_failure = _engine_failure is None
                     _engine_failure = str(exc)
                     try:
@@ -804,8 +782,6 @@ def _constraint_output(tokens, final=False):
     if final and "\ufffd" in text:
         raise RuntimeError("约束输出包含无效 UTF-8，已停止发送")
     return text if final else text.rstrip("\ufffd")
-
-
 _PROTOCOL_MARKERS = {
     "xml_function": ("<function", "</function>", "<param", "</param>"),
     "hermes": ("<tool_call>", "</tool_call>"),
@@ -816,12 +792,7 @@ _PROTOCOL_MARKERS = {
 
 
 def _configure_special_stripping(tokenizer, protocol):
-    """准备"解码时剥掉哪些 special token 文本"。
-
-    带 tools 的请求必须保留协议标记（``<function`` / ``<tool_call>`` / DeepSeek 专用分隔
-    符）给协议解析，只剥掉会话控制标记（``<|im_end|>`` / ``</s>`` 等）。普通请求仍然走
-    ``skip_special_tokens=True``，行为不变。
-    """
+    '准备"解码时剥掉哪些 special token 文本"。'
     global _strip_special_texts
     keep = _PROTOCOL_MARKERS.get(protocol, ())
     pieces = set()
@@ -859,10 +830,8 @@ def _final_generated_text(st, tokens, constrained):
 
 
 def _cancel_http(st):
-    # 非阻塞取消：HTTP 线程命中 stop / 客户端断开时，驱动线程通常正持 engine_lock
     # 在 engine.step() 里跑整轮 NPU 前向。旧实现直接抢锁会被饿到序列自然 EOS，
     # stop 之后的续写全部白算（业务日志实测占总 decode 33.6%）。这里只置标志并唤醒
-    # 驱动线程，由 _reap_cancelled_locked 在下一轮调度前统一 cancel。
     st.cancel_requested = True
     st.finished = True
     st.event.set()
@@ -898,11 +867,8 @@ def _run_llm(st, stop, emit):
         if st.error:
             raise RuntimeError(st.error)
         return _final_generated_text(st, gen, constrained), st.finish_reason or "stop", len(gen)
-
     emit = emit or (lambda _: None)
     protocol = bool(getattr(st, "protocol_aware", False)) and not constrained
-    # DecodeStream handles token boundaries, including split UTF-8, without
-    # re-decoding the entire generated history at every speculative commit.
     decoder = IncrementalText(_tokenizer, strip=_strip_special_texts if protocol else (),
                               skip_special=not protocol)
     stopper = StopStream(stop)
@@ -937,7 +903,6 @@ def _run_llm(st, stop, emit):
             raise RuntimeError("Banned word in constrained output")
         checked_tail = probe[-max_word:] if max_word else ""
         return text
-
     while not st.finished:
         wait()
         new = _drain(st.tokens)
@@ -960,19 +925,8 @@ def _run_llm(st, stop, emit):
     send(final[len(prefix):])
     return final, "stop" if hit else st.finish_reason or "stop", len(gen)
 
-
-
-# ---------------------------------------------------------------------------
-# 工具调用 / 结构化输出：请求字段解析与校验
-# ---------------------------------------------------------------------------
-
 def _parse_tools(body):
-    """校验请求里的 ``tools``；返回列表或 None（未提供/空数组）。
-
-    形状校验交给 :func:`flashengine.structured.protocols.tool_pairs`：约束语法与响应
-    解析必须吃同一份工具定义，server 不能自己放宽或收紧。工具定义本身要占上下文预算，
-    所以这里只做校验，渲染时把整份 ``tools`` 一起交给 chat template。
-    """
+    '校验请求里的 ``tools``；返回列表或 None（未提供/空数组）。'
     tools = body.get("tools")
     if tools is None:
         return None
@@ -984,7 +938,6 @@ def _parse_tools(body):
         raise ValueError(f"'tools' 数量 {len(tools)} 超过服务上限 {_max_tools}"
                          f"（启动参数 --max-tools）")
     from flashengine.structured.protocols import tool_pairs
-
     tool_pairs(tools)       # 只做形状/重名校验，返回的 pairs 在约束构建时再取
     return tools
 
@@ -1000,11 +953,7 @@ def _request_tool_fields(body, mode):
 
 
 def _constraint_kind(tools, tool_mode, response_format):
-    """判定要挂哪种结构化约束：``"tool"`` / ``"json"`` / None。
-
-    只在引擎开启 ``enable_path_constraints`` 时返回非 None；``--no-path-constraints``
-    下工具/JSON 请求退化为「不约束、只解析」，但字段语义（400 校验）保持一致。
-    """
+    '判定要挂哪种结构化约束：``"tool"`` / ``"json"`` / None。'
     if not _enable_path_constraints:
         return None
     if response_format is not None:
@@ -1018,12 +967,7 @@ def _constraint_kind(tools, tool_mode, response_format):
 
 
 def _resolve_enable_thinking(body, template_kwargs, constrained):
-    """决定 ``enable_thinking``；受约束的请求必须关闭思考。
-
-    约束语法从第一个 token 开始匹配，思考段会和它冲突，所以强制关闭。显式
-    ``chat_template_kwargs.enable_thinking=true`` 是用户强意图：与约束冲突时报 400 而不是
-    悄悄改写；默认值（模板默认 / ``--no-think`` / 请求体的 ``enable_thinking``）直接让位。
-    """
+    '决定 ``enable_thinking``；受约束的请求必须关闭思考。'
     explicit = None
     if "enable_thinking" in template_kwargs:
         explicit = template_kwargs["enable_thinking"]
@@ -1046,7 +990,6 @@ def _resolve_enable_thinking(body, template_kwargs, constrained):
 def _build_constraint(kind, tools, choice_name, response_format):
     """按请求构造约束解码对象；``ValueError`` 由调用方转 400（原因原样带出）。"""
     from flashengine.structured import json_constraint, tool_constraint
-
     cfg = engine.config
     eos_ids = getattr(cfg, "eos_ids", ()) or (cfg.eos,)
     vocab_size = cfg.model_config.vocab_size
@@ -1056,11 +999,6 @@ def _build_constraint(kind, tools, choice_name, response_format):
     return tool_constraint(tools, _resolved_protocol, _tokenizer, eos_ids,
                            choice=choice_name, vocab_size=vocab_size,
                            max_tools=_max_tools)
-
-
-# ---------------------------------------------------------------------------
-# 消息渲染与上下文裁剪
-# ---------------------------------------------------------------------------
 
 def _template_ids(messages, tools=None, template_kwargs=None, enable_thinking=None):
     """按 chat template 渲染 token id（与仓库既有口径一致）。"""
@@ -1090,13 +1028,7 @@ def _truncate_last(messages, enable_thinking, prompt_cap, tools=None,
 
 def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
                          template_kwargs=None, full_ids=None):
-    """把 chat 请求裁进 ``prompt_cap``：保 system + 首条提问 + 最近若干条消息。
-
-    多轮 agent 会话超窗口时，两种朴素做法都会出事：只留尾部最新消息，模型看不到
-    原始任务；只留任务，模型看不到工具结果——pi 这类客户端会因此无限重复同一个
-    工具调用（实测每轮丢掉 22 条工具历史 → 模型反复输出同一 ``bash`` 调用）。所以
-    这里保留「首条用户提问」和「最近的尾部消息」，中间较早的轮次丢掉。
-    """
+    '把 chat 请求裁进 ``prompt_cap``：保 system + 首条提问 + 最近若干条消息。'
     msgs = normalize_messages(messages)
     n_sys = 0
     while n_sys < len(msgs) and msgs[n_sys].get("role") == "system":
@@ -1107,7 +1039,6 @@ def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
         return _template_ids(system + keep, tools=tools,
                              template_kwargs=template_kwargs,
                              enable_thinking=enable_thinking)
-
     ids = render(convo) if full_ids is None else full_ids
     if len(ids) <= prompt_cap:
         return ids, 0
@@ -1115,7 +1046,6 @@ def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
     def is_query(msg):
         text = (msg.get("content") or "").lstrip()
         return msg.get("role") == "user" and not text.startswith("<tool_response>")
-
     head = next((m for m in convo if is_query(m)), None)
     newest = convo[-1] if convo else None
     tail = []
@@ -1128,7 +1058,6 @@ def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
         tail.insert(0, msg)
     keep = ([head] if head is not None else []) + tail
     if not tail and newest is not None and newest is not head:
-        # 最新一条消息单独就装不下：保留它并交给 _truncate_last 截正文，
         # 不能只留 head 而静默丢掉最新提问/工具结果。
         keep = ([head] if head is not None else []) + [newest]
     if not keep:
@@ -1136,7 +1065,6 @@ def _chat_prompt_ids_fit(messages, enable_thinking, prompt_cap, tools=None,
     ids = render(keep)
     dropped = len(convo) - len(keep)
     if len(ids) > prompt_cap:
-        # system 本身装不下时明确报错：悄悄丢掉 system 会让 agent 失去全部指令
         # （实测 pi 的 system 里带整份 AGENTS.md，34K token，丢完模型只会重复工具调用）。
         try:
             sys_only = render([])
@@ -1227,19 +1155,12 @@ class _ServerObserver(EngineObserver):
 
 
 def _terminate_gracefully(signum, frame):
-    """把托管服务的 SIGTERM 转成可清理退出：走 KeyboardInterrupt 的 finally 路径释放引擎。
-
-    直接 os._exit 会漏掉 NPU 上下文释放与子 rank 回收，长跑板上会留下占卡进程。
-    """
+    '把托管服务的 SIGTERM 转成可清理退出：走 KeyboardInterrupt 的 finally 路径释放引擎。'
     raise KeyboardInterrupt
 
 
 def _build_parser():
-    """HTTP 服务的命令行定义。
-
-    独立成函数是为了让 host 侧契约测试能在没有 torch 的环境里校验参数面
-    （``RuntimeSettings.server_arguments`` 生成的参数必须始终被这个 parser 接受）。
-    """
+    'HTTP 服务的命令行定义。'
     parser = argparse.ArgumentParser(description="FlashEngine OpenAI-compatible server")
     parser.add_argument("model", nargs="?")
     parser.add_argument("--port", type=int, default=8000)
@@ -1259,7 +1180,6 @@ def _build_parser():
                         help="主机侧 CPU 线程数（LITEQ_CPU_THREADS）")
     parser.add_argument("--pa-graph-update", choices=("auto", "0", "1"), default=None,
                         help="FLASHENGINE_ACLGRAPH_PA_UPDATE 覆盖")
-    # 多 LoRA：可重复传入；请求体的 model 字段填适配器名即可路由到对应适配器。
     parser.add_argument("--reserve-output", type=int, default=512)
     parser.add_argument("--tool-protocol", default="auto", choices=("auto",) + PROTOCOLS,
                         help="模型原生工具调用协议；auto = 按 chat template 探测（默认）")
@@ -1322,14 +1242,12 @@ def main(argv=None, *, settings=None, server_options=None):
     global TPS_INTERVAL, _ui_html_path, _engine_failure
     global _asr_processor, _asr_max_tokens, _asr_max_upload_bytes
     global _tool_protocol, _resolved_protocol, _enable_path_constraints, _max_tools
-
     parser = _build_parser()
     if settings is None:
         from scripts import parse_args
         args = parse_args(parser, argv)
     else:
         args = _server_args_from_settings(parser, settings, server_options)
-
     if args.max_tools < 1:
         parser.error("--max-tools 必须为正整数")
     if args.cpu_threads is not None and args.cpu_threads < 1:
@@ -1340,16 +1258,11 @@ def main(argv=None, *, settings=None, server_options=None):
     settings.apply_environment()
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _terminate_gracefully)
-
-    # 先给一行反馈：torch/torch_npu 导入在板卡上需 ~20s，期间没有任何输出。
     print("[FlashEngine] Importing runtime (torch / torch_npu / transformers, "
           "may take ~20s on Ascend boards) ...", flush=True)
-
     from flashengine import SamplingParams
     from flashengine.runtime import create_engine
-
     global _ui_enabled
-    # API key 优先取显式参数，其次取环境变量：托管服务不把密钥写进 argv/状态文件。
     _api_key = args.api_key or (os.getenv(args.api_key_env) if args.api_key_env else None) or None
     _default_temperature = args.temperature
     _default_top_p = args.top_p
@@ -1363,7 +1276,6 @@ def main(argv=None, *, settings=None, server_options=None):
     _ui_enabled = not args.no_ui
     _ui_html_path = args.webui or None
     _open_raw_log(args.raw_log)
-
     lora_modules = list(settings.lora_modules)
     engine = create_engine(settings)
     if os.environ.get("FE_DIAG_REQUIRE_PREFIX_CACHE") == "1":
@@ -1380,7 +1292,6 @@ def main(argv=None, *, settings=None, server_options=None):
     _lora_slots = engine.lora_slot_map()
     _asr_max_tokens = max(1, args.asr_max_tokens)
     _asr_max_upload_bytes = max(1, args.asr_max_upload_mb) * 1024 * 1024
-    # 工具协议在拿到 tokenizer 之后解析一次（auto 按 chat template 特征探测）；
     # 请求路径只读结果，不重复探测。显式取值由 argparse choices 保证合法，这里只是兜底。
     try:
         _resolved_protocol = resolve_protocol(_tool_protocol, _tokenizer)
@@ -1388,14 +1299,12 @@ def main(argv=None, *, settings=None, server_options=None):
         _log("WARN", f"工具协议解析失败（{exc}），回退 hermes")
         _resolved_protocol = "hermes"
     _configure_special_stripping(_tokenizer, _resolved_protocol)
-    # 预热 chat template 编译，避免首个请求承担模板首次渲染的约百毫秒开销。
     try:
         _template_ids([{"role": "user", "content": "warmup"}],
                       enable_thinking=False)
     except Exception:
         pass
     # 只有音频目标模型才初始化 AsrProcessor；其它模型保持端点存在但返回 400，
-    # 这样客户端探测 /v1/audio/transcriptions 时拿到明确错误而不是 404。
     if getattr(engine.config.target_adapter, "audio_input", False):
         from flashengine.asr_processor import AsrProcessor
         _asr_processor = AsrProcessor.from_pretrained(args.model)
@@ -1411,7 +1320,6 @@ def main(argv=None, *, settings=None, server_options=None):
         stats_thread = threading.Thread(
             target=_tps_loop, name="flashengine-stats", daemon=True)
         stats_thread.start()
-
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = False
     httpd.block_on_close = True
@@ -1475,13 +1383,9 @@ def main(argv=None, *, settings=None, server_options=None):
         if engine is not None:
             engine.close()
             engine = None
-
-
 import sys as _sys
 if __name__ == "__main__":
     _sys.modules.setdefault("scripts.openai_server", _sys.modules[__name__])
 from scripts.server.http_handler import Handler
-
-
 if __name__ == "__main__":
     main()

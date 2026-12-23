@@ -1,11 +1,8 @@
 """Ascend 310P 权重布局与 W8A8 量化线性算子。"""
-
 import torch
-
 from flashengine.backends.ascend310p.common import (
     _acl_format_nd, _acl_format_nz, _torch_npu,
 )
-
 _LINEAR_ROLE_BY_SUFFIX = {
     "qkv_proj": "qkv",
     "o_proj": "o",
@@ -15,11 +12,9 @@ _LINEAR_ROLE_BY_SUFFIX = {
 
 
 class Ascend310PQuantMixin:
-
     def optimize_model_weights(self, model, decode_roles: bool = False) -> int:
         from flashengine.layers.embed_head import ParallelLMHead
         from flashengine.layers.linear import LinearBase
-
         tn = _torch_npu()
         acl_format = _acl_format_nz()
         converted = 0
@@ -37,8 +32,6 @@ class Ascend310PQuantMixin:
                 converted += 1
                 continue
             if isinstance(module, LinearBase):
-                # 按模块名后缀打用途标签，供 linear_for_role 的 selective 分派；
-                # 未开 decode_roles 时统一 generic（= 落后端默认路径）。
                 module.linear_role = (
                     _LINEAR_ROLE_BY_SUFFIX.get(name.rsplit(".", 1)[-1], "generic")
                     if decode_roles else "generic"
@@ -84,7 +77,6 @@ class Ascend310PQuantMixin:
             module.weight_scale.data = module.weight_scale.data.flatten()
             module.weight_offset.data = module.weight_offset.data.flatten()
             # npu_quant_matmul 的 int64 尺度必须由 npu_trans_quant_param 生成；
-            # 直接位拼 float32 会引入偏差（长上下文会退化成重复 token）。
             module.aclnn_deq_scale = tn.npu_trans_quant_param(
                 module.deq_scale.data.to(torch.float32))
         else:
@@ -96,10 +88,8 @@ class Ascend310PQuantMixin:
                             input_scale, input_scale_reciprocal, input_offset,
                             out_dtype, bias):
         tn = _torch_npu()
-        # 前置融合算子（rms_norm/add_rms_norm 等）可能输出 FRACTAL_NZ 内部格式，
         # 而 npu_quant_matmul 的 x1 必须是 ND——否则图捕获/多批解码时
         # QuantBatchMatmulV3 tiling 直接 aicore 异常（507015，异步不可恢复）。
-        # 已是 ND 时 npu_format_cast 为元数据操作。
         x = tn.npu_format_cast(x, _acl_format_nd())
         if x.dtype != torch.int8:
             x = tn.npu_quantize(

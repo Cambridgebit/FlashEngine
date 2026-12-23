@@ -1,13 +1,10 @@
 """Ascend 310P（Atlas 300I / 200I）后端装配、设备生命周期与 RoPE。"""
-
 import os
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
-
 import torch
 import torch.nn.functional as F
-
 from flashengine.backends.ascend310p import common as _ascend_common
 from flashengine.backends.ascend310p.attention import Ascend310PAttentionMixin
 from flashengine.backends.ascend310p.common import (
@@ -22,7 +19,6 @@ from flashengine.backends.base import BackendBase
 class Ascend310PBackend(
     Ascend310PAttentionMixin, Ascend310PMoEMixin, Ascend310PQuantMixin, BackendBase,
 ):
-
     name = "ascend310p"
     dist_name = "hccl"
     from flashengine.parallel.policy import ASCEND_PARALLEL_POLICY as parallel_policy
@@ -42,16 +38,12 @@ class Ascend310PBackend(
     default_dtype = torch.float16
     graph_sample_default = False
     spec_graph_try_default = True
-    # Different speculative batch buckets can replay in any order. Sharing the
     # 310P graph pool can invalidate paged-attention buffers across buckets.
     share_spec_graph_pool = False
     # 310P 的 D2H 同步拷贝在块边界上会拖慢 prefill；快照留在设备侧做 D2D。
     prefix_snapshots_on_device = True
-
     def gdn_causal_conv1d(self, inputs, weight):
         # 310P 用静态短卷积展开，避免数千组 depthwise Conv1d 的算子约束。
-        # fp16→fp32 转换一次做整张（逐抽头 cast 位等，省 kernel-1 次小算子）；
-        # 权重同样一次转 fp32 再逐抽头取列。长 prefill 用 addcmul_ 合并乘加，
         # 短 decode 序列保持原表达式（图内实测更快）；两者数值逐位一致。
         kernel = weight.shape[-1]
         length = inputs.shape[-1] - kernel + 1
@@ -65,15 +57,11 @@ class Ascend310PBackend(
             for offset in range(1, kernel):
                 out = out + x[:, :, offset:offset + length] * w[:, offset][None, :, None]
         return out.to(inputs.dtype)
-
     def normalize_config(self, config) -> None:
         model = config.model_config
         head_dim = getattr(model, "head_dim", model.hidden_size // model.num_attention_heads)
         size = int(config.kvcache_block_size)
         # 硬约束只有两条：16 的整数倍（分页算子按 16 行对齐）与
-        # block_size * head_dim <= 16384（NZ 页大小上限）。都满足就尊重调用方
-        # 的显式取值——BS=1 的 Agent 负载把页调小（16）能显著减少尾块碎片；
-        # 不满足（例如默认 256）才回落到与 head_dim 匹配的 preferred。
         max_size = min(128, 16384 // head_dim) if head_dim else 0
         if size % 16 == 0 and size <= max_size:
             if size not in (64, 128):
@@ -91,7 +79,6 @@ class Ascend310PBackend(
             )
             config.kvcache_block_size = preferred
         # Legacy attention indexes at most 4096 KV pages. Keep the requested
-        # page size when it covers the window and grow it only when necessary.
         if self._splitfuse_v2 is None and self._splitfuse_legacy is not None:
             size = config.kvcache_block_size
             required = (config.max_model_len + 4096 * 16 - 1) // (4096 * 16) * 16
@@ -106,7 +93,6 @@ class Ascend310PBackend(
         # prefill 输出缓冲只保留一张「最大预算」的，避免按 token 数累积。
         self._prefill_out_rows = max(
             1, min(int(config.max_num_batched_tokens), int(config.max_model_len)))
-
     def validate_config(self, config) -> None:
         model = config.model_config
         from flashengine.parallel.sharding import validate_registered_tp
@@ -121,12 +107,10 @@ class Ascend310PBackend(
             )
         if config.is_moe and model.hidden_size % 16:
             # npu_moe_init_routing_v2 要求激活末维 16 对齐（对齐 vLLM-Ascend 310P
-            # token_dispatcher 的断言），否则运行期报错难定位——启动即拒绝。
             raise ValueError(
                 "Ascend 310P MoE requires hidden_size aligned to 16 for "
                 f"npu_moe_init_routing_v2; got hidden_size={model.hidden_size}."
             )
-
     def __init__(self):
         tn = _torch_npu()
         self._setup_runtime()
@@ -146,9 +130,7 @@ class Ascend310PBackend(
         self._rope_apply_pinned = set()
         self._rope_cache = {}
         self._rope_apply_cache = OrderedDict()
-        # cos|sin 半分配对的预展开表（按 (data_ptr, device, dtype) 复用）。
         self._rope_full_tables = {}
-        # ---- 单行 decode 线性算子与 greedy 归约位置（默认值 = 主项目原行为）----
         self.linear_backend = os.getenv(
             "LITEQ_DECODE_LINEAR_BACKEND", "functional").strip().lower()
         if self.linear_backend not in {"selective", "functional"}:
@@ -171,9 +153,7 @@ class Ascend310PBackend(
                 "LITEQ_GREEDY_BACKEND 必须是 npu 或 cpu，"
                 f"收到 {self.greedy_backend!r}"
             )
-        # validate_model_decode 的结论（{"checked": False} = 未做候选算子切换）。
         self.linear_validation = {"checked": False}
-        # vllm_ascend 的 unquantized_gemm 在后台线程导入（见 _start_vllm_gemm_import），
         # 这里只登记未解析状态，首次 linear()/runtime_info() 时再惰性取算子。
         self._unquantized_gemm = None
         self._gemm_op_resolved = False
@@ -248,7 +228,6 @@ class Ascend310PBackend(
                 else "dense-KV/SDPA-fallback"
             ),
         }
-
     def runtime_info(self) -> dict[str, str]:
         info = dict(self._runtime_info)
         gemm = ("vllm.unquantized_gemm" if self._gemm_op() is not None
@@ -264,13 +243,11 @@ class Ascend310PBackend(
         info["greedy_backend"] = self.greedy_backend
         info["linear_validation"] = self._linear_validation_text()
         return info
-
     def _linear_validation_text(self) -> str:
         """linear_validation 的单行摘要（运行摘要/日志用，明细见 self.linear_validation）。"""
         if not self.linear_validation.get("checked"):
             return "not_checked"
         return "passed" if self.linear_validation.get("passed") else "functional_fallback"
-
     def _gemm_op(self):
         """取 vllm_ascend 的 unquantized_gemm（后台导入完成后解析一次）。"""
         if not self._gemm_op_resolved:
@@ -284,41 +261,26 @@ class Ascend310PBackend(
             )
             self._gemm_op_resolved = True
         return self._unquantized_gemm
-
     def linear(self, x, weight, bias=None):
         gemm = self._gemm_op()
         if gemm is not None:
             return gemm(x, weight, bias)
         return F.linear(x, weight, bias)
-
     def linear_for_role(self, x, weight, bias=None, role: str = "generic"):
-        """selective：仅非 Prefill 的单行 QKV/O/Down 走 npu_linear。
-
-        Gate-Up、LM Head、多行输入与草稿模型一律保留 functional，避免把 310P
-        的私有格式边界（ND/NZ）扩散到别的形状；未开 selective 时与 linear()
-        逐位等价。所有条件都必须是主机侧可知的静态量，才能在图内安全分叉。
-        """
+        'selective：仅非 Prefill 的单行 QKV/O/Down 走 npu_linear。'
         from flashengine.utils.context import get_context
-
         if (self.linear_backend == "selective" and role in {"qkv", "o", "down"}
                 and not get_context().is_prefill and x.ndim == 2
                 and x.shape[0] == 1 and x.dtype == torch.float16):
             return _torch_npu().npu_linear(x, weight, bias)
         return self.linear(x, weight, bias)
-
     def greedy_tokens(self, logits) -> list[int]:
         """CPU 路径只搬运原 FP16 logits，省掉设备侧 argmax 与一次同步。"""
         if self.greedy_backend == "cpu":
             return logits.detach().cpu().argmax(dim=-1).tolist()
         return super().greedy_tokens(logits)
-
     def _prepare_rope_tables(self, cache):
-        """把 cos|sin 半分配对的表一次展开成 full（供前后各层与各步复用）。
-
-        apply_rotary_pos_emb 的 half 语义要求 full cos/sin（前半段重复一遍），
-        旧实现每步 index_select 后再 chunk+cat；预展开后只剩一次 gather，
-        eager 单 token 更能直接用主机位置取行视图、连 gather 都省掉。
-        """
+        '把 cos|sin 半分配对的表一次展开成 full（供前后各层与各步复用）。'
         key = (cache.data_ptr(), str(cache.device), cache.dtype)
         tables = self._rope_full_tables.get(key)
         if tables is None:
@@ -329,15 +291,9 @@ class Ascend310PBackend(
             )
             self._rope_full_tables[key] = tables
         return tables
-
     @torch.inference_mode()
     def validate_model_decode(self, model, config) -> dict:
-        """selective Linear 的数值守卫：dummy 块上跑单行 decode，与 functional 对比。
-
-        只用 reserve_dummy_kv_block 保留的最后一块（不被任何序列使用）写 KV，
-        因此可以在真实服务开始前安全执行。比较不通过就地回退 functional，把结论
-        留在 self.linear_validation / runtime_info() 里，不把未验证的算子带进图。
-        """
+        'selective Linear 的数值守卫：dummy 块上跑单行 decode，与 functional 对比。'
         self.linear_validation = {"checked": False, "backend": self.linear_backend}
         if self.linear_backend != "selective":
             return dict(self.linear_validation)
@@ -363,9 +319,7 @@ class Ascend310PBackend(
                 "fallback_reason": "没有保留的 dummy KV 块，拒绝在真实块上验算",
             }
             return dict(self.linear_validation)
-
         from flashengine.utils.context import reset_context, set_context
-
         device = self.device_name
         try:
             device = next(model.parameters()).device
@@ -379,7 +333,6 @@ class Ascend310PBackend(
         context_lens = torch.ones((1,), dtype=torch.int32, device=device)
         block_tables = torch.full((1, 1), block, dtype=torch.int32, device=device)
         extra = _host_positions_kwarg((0,))
-
         def forward():
             set_context(
                 False,
@@ -394,7 +347,6 @@ class Ascend310PBackend(
             if isinstance(hidden, tuple):
                 hidden = hidden[0]
             return model.compute_logits(hidden)
-
         try:
             # compare_logits 内部统一转 CPU float32 再比，这里只传张量。
             self.linear_backend = "functional"
@@ -408,7 +360,6 @@ class Ascend310PBackend(
             }
         except Exception as exc:
             # 守卫是可选增强：无论是数值不达标还是 dummy 前向本身不可用，都回到
-            # 主项目现状（functional）继续启动，绝不让候选算子把引擎拖崩。
             self.linear_backend = "functional"
             self.linear_validation = {
                 "checked": True, "backend": "functional", "passed": False,
@@ -424,28 +375,9 @@ class Ascend310PBackend(
         print(f"[FlashEngine] FP16_LINEAR_VALIDATION {self.linear_validation}",
               flush=True)
         return dict(self.linear_validation)
-
-
-
-    # ---- MoE（Qwen3-30B-A3B）算子 ----
     # 对齐 vLLM-Ascend _310p/fused_moe：gating_top_k_softmax（fp16 ND，单次 ≤1024
-    # token 分块）→ mor_init_routing_v2 → grouped_matmul + swiglu → token_unpermute。
     _MOE_GATING_MAX_TOKENS = 1024
-
-
-
-
-
-
     # ---- W8A8 int8 量化（对齐 vLLM-Ascend 310P w8a8_static / w8a8_dynamic）----
-
-
-
-
-
-
-
-
     def _setup_runtime(self):
         _prof = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
         _t0 = time.perf_counter()
@@ -454,7 +386,6 @@ class Ascend310PBackend(
             try:
                 # FLASHENGINE_310P_INTERNAL_FORMAT=0 关闭内部格式传播（默认开）。
                 # w8a8 MoE 在 310P 上曾因算子内部选 NZ 输入触发 QuantBatchMatmulV3
-                # tiling 的 aicore 异常；该开关用于验证/规避。
                 enabled = os.getenv("FLASHENGINE_310P_INTERNAL_FORMAT", "1") != "0"
                 npu_config.allow_internal_format = enabled
             except Exception as exc:
@@ -463,18 +394,11 @@ class Ascend310PBackend(
         set_compile_mode = getattr(torch.npu, "set_compile_mode", None)
         if set_compile_mode is not None:
             try:
-                # 仍需调用 set_compile_mode(false) 下发 ACL_OP_JIT_COMPILE=disable。
-                # 仅设 PTA 的 jitCompileInit 虽让 is_jit_compile_false() 返回 True，
-                # 但 ACL 侧后续 npu_format_cast/算子仍会触发 TBE JIT 编译（卡死）。
                 set_compile_mode(jit_compile=False)
             except Exception as exc:
                 print(f"[FlashEngine] 310P: set_compile_mode failed: {exc}", flush=True)
         _t2 = time.perf_counter()
         # 不要改 torch.npu.conv/matmul.allow_hf32：310P 驱动（24.1.rc4）只在
-        # 默认下发值 "10" 下接受 ACL_ALLOW_HF32，改成 "00"（关 HF32）反而让
-        # _npu_init 返回 500001。本机实测：默认值 + 不在设备初始化前做
-        # host-mapped（pinned）分配 = 可以正常 set_device；需要时用
-        # FLASHENGINE_PIN_MEMORY=0 关掉锁页。
         set_option = getattr(torch.npu, "set_option", None)
         if set_option is not None:
             try:
@@ -490,23 +414,16 @@ class Ascend310PBackend(
                 f"set_option={(_t3 - _t2) * 1000:.1f}ms",
                 flush=True,
             )
-
     def set_device(self, rank):
-        # 若 flashengine.npu_bootstrap 已在进程启动时做过一次干净初始化，
         # 这里就不要再调 set_device：第二次进入 torch_npu 的 _npu_init 会
-        # 重新下发 ACL_ALLOW_HF32 并失败（详见该模块说明）。
         from flashengine.npu_bootstrap import npu_device_initialized
-
         if npu_device_initialized() == rank:
             return
         torch.npu.set_device(rank)
-
     def synchronize(self):
         torch.npu.synchronize()
-
     def empty_cache(self):
         torch.npu.empty_cache()
-
     def release_engine(self):
         """模型卸载不终止进程级 NPU 运行时，以便 Triton 再次加载。"""
         self.synchronize()
@@ -524,7 +441,6 @@ class Ascend310PBackend(
                        self._dflash_mask_pinned, self._rope_apply_pinned):
             pinned.clear()
         self.empty_cache()
-
     def shutdown(self):
         try:
             self.synchronize()
@@ -543,7 +459,6 @@ class Ascend310PBackend(
                 )
         except Exception as exc:
             print(f"[FlashEngine] Warning: NPU runtime shutdown failed: {exc}", flush=True)
-
     def mem_get_info(self):
         mode = os.getenv("FLASHENGINE_310P_MEMORY_SOURCE", "auto")
         if mode not in ("auto", "device", "host"):
@@ -564,8 +479,6 @@ class Ascend310PBackend(
                     k, v = line.split(":", 1)
                     info[k.strip()] = int(v.split()[0]) * 1024
             host_total = info["MemTotal"]
-            # Unified memory reports a total comparable to MemTotal; reclaimable
-            # file cache is usable there. Discrete HBM must use the device quota.
             if device_info is None or abs(device_info[1]-host_total) <= host_total//10:
                 total = host_total if device_info is None else device_info[1]
                 return min(info["MemAvailable"], total), total
@@ -573,22 +486,16 @@ class Ascend310PBackend(
             if device_info is None:
                 raise
         return device_info
-
     def memory_stats(self):
         return torch.npu.memory_stats()
-
     def reset_peak_memory_stats(self):
         torch.npu.reset_peak_memory_stats()
-
     def new_readback_event(self):
         return torch.npu.Event()
-
     def new_graph(self):
         return torch.npu.NPUGraph()
-
     def create_decode_graph_executor(self, plan):
         from flashengine.backends.ascend310p.graph import NPUGraphDecodeRunner
-
         # greedy 归约放在 CPU 时，图内 argmax 的结果没人用，改为图内只出 logits，
         # 由 greedy_tokens() 在图外读回归约——两处口径必须同一个开关，否则
         # try_run 会把图内 argmax 当成结果返回。
@@ -596,13 +503,10 @@ class Ascend310PBackend(
         return NPUGraphDecodeRunner(plan, capture_greedy=(
             self.greedy_backend == "npu" and not plan.config.enable_constraints
             and not plan.config.enable_path_constraints))
-
     def prefix_cache_disable_reason(self) -> str | None:
         if not self.supports_splitfuse:
             return "the runtime lacks paged-attention SplitFuse"
         return None
-
-
     @contextmanager
     def graph_ctx(self, graph, pool=None):
         kwargs = {}
@@ -610,23 +514,17 @@ class Ascend310PBackend(
             kwargs["pool"] = pool
         with torch.npu.graph(graph, **kwargs):
             yield
-
     def graph_pool(self, graph):
         pool = getattr(graph, "pool", None)
         return pool() if callable(pool) else None
-
     def graph_pad_block(self, num_blocks: int) -> int:
         return num_blocks - 1
-
     def graph_pad_context_len(self) -> int:
         return 1
-
     def reserve_dummy_kv_block(self) -> bool:
         return True
-
     def graph_warmup_iters(self) -> int:
         return 3
-
     def allocate_kv_layers(
         self,
         num_layers: int,
@@ -663,7 +561,6 @@ class Ascend310PBackend(
             v_cache.zero_()
             layers.append((k_cache, v_cache))
         return layers
-
     def store_kvcache(self, key, value, k_cache, v_cache, slot_mapping):
         tn = _torch_npu()
         slots = slot_mapping.reshape(-1).to(dtype=torch.int32).contiguous()
@@ -674,53 +571,26 @@ class Ascend310PBackend(
             value_cache=v_cache,
             slot_indices=slots,
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     @staticmethod
     def rms_norm(x, weight, eps):
         x, _ = _torch_npu().npu_rms_norm(x, weight, eps)
         return x
-
     @staticmethod
     def add_rms_norm(x, residual, weight, eps):
         x, _, residual = _torch_npu().npu_add_rms_norm(x, residual, weight, eps)
         return x, residual
-
     @staticmethod
     def silu_and_mul(x):
         if x.shape[-1] % 32 == 0:
             return _torch_npu().npu_swiglu(x)
         h = x.shape[-1] // 2
         return F.silu(x[..., :h]) * x[..., h:]
-
     def rope(self, positions, q, k, cos_sin_cache):
         tn = _torch_npu()
         apply_op = getattr(tn, "npu_apply_rotary_pos_emb", None)
         rope_op = getattr(tn, "_npu_rotary_embedding", None)
         if apply_op is None and rope_op is None:
             return BackendBase.rope(positions, q, k, cos_sin_cache)
-
         q_shape, k_shape = q.shape, k.shape
         rotary_dim = q_shape[-1]
         cache = cos_sin_cache
@@ -731,10 +601,8 @@ class Ascend310PBackend(
                 converted = cache.to(device=q.device, dtype=q.dtype)
                 self._rope_cache[cache_key] = converted
             cache = converted
-
         if apply_op is not None and rotary_dim in (64, 128):
             from flashengine.utils.context import get_context
-
             context = get_context()
             num_tokens = q_shape[0]
             # 单 token eager：位置主机已知，直接取预展开表的行视图（省掉一次
@@ -794,7 +662,6 @@ class Ascend310PBackend(
                 q4, k4, context.rope_cos, context.rope_sin, rotary_mode="half"
             )
             return q4.view(q_shape), k4.view(k_shape)
-
         if rope_op is None:
             return BackendBase.rope(positions, q, k, cos_sin_cache)
         q = q.contiguous().view(q_shape[0], -1)

@@ -1,25 +1,12 @@
-"""统一框架入口：配置、离线生成、HTTP 服务与服务管理。
-
-``python -m flashengine <子命令>`` 与 ``python -m scripts.framework <子命令>`` 等价。
-离线生成、Python API 与服务共用同一份 ``RuntimeSettings``（``configs/*.json``），命令行
-覆盖优先级最高；未知配置项直接报错，不做静默忽略。
-
-本模块只依赖标准库与 ``flashengine.runtime``（后者 import 期不依赖 torch），因此
-``config``/``status``/``stop`` 在没有设备运行时的机器上也能运行。
-"""
-
+'统一框架入口：配置、离线生成、HTTP 服务与服务管理。'
 import argparse
 import json
 from pathlib import Path
 import sys
 import time
-
 from flashengine.runtime import BACKENDS, PRECISIONS, QUANTIZATIONS, RuntimeSettings, create_engine
 from scripts.cli import parse_banned_words
-
-
 ROOT = Path(__file__).resolve().parents[1]
-# 这个版本的统一入口用环境变量传 API key（`--api-key-env`），避免密钥出现在 argv/进程表。
 DEFAULT_API_KEY_ENV = "FLASHENGINE_API_KEY"
 
 
@@ -121,7 +108,6 @@ def generate(settings, args):
     if not prompt:
         raise ValueError("请通过 --prompt 或 --prompt-file 提供非空输入")
     from flashengine import SamplingParams
-
     with create_engine(settings) as engine:
         messages = ([{"role": "system", "content": args.system}] if args.system else [])
         messages.append({"role": "user", "content": prompt})
@@ -148,9 +134,6 @@ def generate(settings, args):
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return 0
-
-
-# 子命令 → 帮助文本；顺序即 ``--help`` 中的展示顺序。
 _COMMANDS = (
     ("config", "展示最终配置，不加载设备"),
     ("generate", "离线生成"),
@@ -224,7 +207,5 @@ def main(argv=None):
         print(f"FRAMEWORK_ERROR {exc}", file=sys.stderr, flush=True)
         return 1
     return 2
-
-
 if __name__ == "__main__":
     sys.exit(main())

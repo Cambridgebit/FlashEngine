@@ -2,7 +2,6 @@
 from flashengine.parallel.collectives import all_ranks_ok
 
 def select_spec_capture_buckets(policy, capacity, k, size, bucket_builder):
-    # Capture capacity is independent of scheduler/eager scratch capacity.
     import os
     explicit = os.getenv("FLASHENGINE_SPEC_GRAPH_SINGLE_BUCKET")
     if explicit is not None:

@@ -4,14 +4,10 @@ import time
 import torch
 from dataclasses import dataclass, field
 from typing import Any
-
 # 必须在 transformers 之前：先建好 NPU 设备上下文，否则 torch_npu 的
-# ACL_ALLOW_HF32 compileopt 会失败（详见 flashengine/npu_bootstrap.py）。
 from flashengine.npu_bootstrap import ensure_npu_device_before_transformers
 ensure_npu_device_before_transformers()
-
 from transformers import AutoConfig
-
 from flashengine.backends import detect_backend, get_backend, validate_backend_identity
 from flashengine.config_schema import (
     DTYPES, GREEDY_BACKENDS, LINEAR_BACKENDS, EngineConfigFields,
@@ -40,12 +36,7 @@ def resolve_model_dtype(hf_config, model_config) -> torch.dtype:
 
 
 def collect_eos_token_ids(model_dir: str, hf_config, tokenizer_eos: int | None = None) -> tuple[int, ...]:
-    """合并检查点声明的全部结束符。
-
-    Qwen3-ASR 的 config.json / generation_config.json 都声明 eos=[151643, 151645]，
-    而 tokenizer.eos_token_id 只有 151645；只认 tokenizer 会让 151643（<|endoftext|>）
-    被当成普通 token 继续生成。顺序保持「配置优先、tokenizer 兜底」，去重。
-    """
+    '合并检查点声明的全部结束符。'
     ids: list[int] = []
 
     def _add(value) -> None:
@@ -55,7 +46,6 @@ def collect_eos_token_ids(model_dir: str, hf_config, tokenizer_eos: int | None =
         elif isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             if value not in ids:
                 ids.append(value)
-
     _add(getattr(hf_config, "eos_token_id", None))
     generation_config = os.path.join(model_dir, "generation_config.json")
     if os.path.isfile(generation_config):
@@ -72,7 +62,6 @@ def collect_eos_token_ids(model_dir: str, hf_config, tokenizer_eos: int | None =
 
 @dataclass(slots=True)
 class Config(EngineConfigFields):
-    # 运行期派生字段（字段/defaults 统一定义在 EngineConfigFields）
     target_adapter: Any = field(default=None, init=False, repr=False)
     spec_adapter: Any = field(default=None, init=False, repr=False)
     model_config: AutoConfig | None = field(default=None, init=False, repr=False)
@@ -81,7 +70,6 @@ class Config(EngineConfigFields):
     spec_sample_from_anchor: bool = field(default=False, init=False)
     use_paged_draft: bool = field(default=False, init=False)
     keep_last_block_unhashed: bool = field(default=False, init=False)
-    # ---- MoE（Qwen3-30B-A3B 系）派生标记与形状（__post_init__ 填充）----
     is_moe: bool = field(default=False, init=False)
     num_experts: int = field(default=0, init=False)
     num_experts_per_tok: int = field(default=0, init=False)
@@ -105,7 +93,6 @@ class Config(EngineConfigFields):
             now = time.perf_counter()
             _marks.append((label, now - _mark_prev))
             _mark_prev = now
-
         self.banned_words = normalize_banned_words(self.banned_words)
         if type(self.constraint_ignore_spaces) is not bool:
             raise ValueError("constraint_ignore_spaces 必须为布尔值")
@@ -131,7 +118,6 @@ class Config(EngineConfigFields):
             raise ValueError("decode_linear_backend 仅支持 functional/selective")
         if self.greedy_backend not in GREEDY_BACKENDS:
             raise ValueError("greedy_backend 仅支持 npu/cpu")
-        # Validate the backend before mutating the process environment.
         requested_backend = detect_backend() if self.backend == "auto" else self.backend
         if _profile:
             _mark("backend_detect")
@@ -169,7 +155,6 @@ class Config(EngineConfigFields):
             raise ValueError("recurrent_snapshot_stride must be >= 1")
         if not 1 <= self.tensor_parallel_size <= 8:
             raise ValueError("tensor_parallel_size must be in [1, 8]")
-
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.eos_ids = collect_eos_token_ids(self.model, self.hf_config)
         self.target_adapter = resolve_target_model(self.hf_config)
@@ -178,8 +163,6 @@ class Config(EngineConfigFields):
         self.model_config.dtype = resolve_model_dtype(self.hf_config, self.model_config)
         if _profile:
             _mark("hf_config")
-        # 加载期浮点守卫是进程级开关，按本次配置显式设定并复位，避免同进程内
-        # 先构造 fp16_only 配置后影响后续默认配置；不开 fp16_only 时等价于不校验。
         from flashengine.utils.loader import set_require_float_weights
         set_require_float_weights(bool(self.fp16_only))
         if self.fp16_only:
@@ -207,7 +190,6 @@ class Config(EngineConfigFields):
                 self.enable_prefix_cache = False
             self.max_num_batched_tokens = min(self.max_num_batched_tokens, self.max_model_len)
         # 多模态音频输入：音频特征只在 rank 0 编码并按扁平 batch 行号注入，
-        # 跨 rank 分发音频/占位区间尚未实现，故先强制 TP=1。
         if getattr(self.target_adapter, "audio_input", False) or self.target_adapter.name == "qwen3_asr":
             if self.tensor_parallel_size != 1:
                 raise NotImplementedError("多模态音频输入当前要求 tensor_parallel_size=1")
@@ -218,10 +200,7 @@ class Config(EngineConfigFields):
         )
         if _profile:
             _mark("limits")
-        # RoPE 表准备上限跟随实际窗口（后端按它展开 cos/sin 全表），避免按
-        # 检查点原始 max_position_embeddings（如 40960）白准备内存。
         self.model_config._liteq_max_position_embeddings = self.max_model_len
-        # ---- MoE（Qwen3-30B-A3B）元数据（形状自 model_config 取）----
         self.is_moe = bool(getattr(self.target_adapter, "is_moe", False))
         if self.is_moe:
             mc = self.model_config
@@ -246,7 +225,6 @@ class Config(EngineConfigFields):
                 "Chunked prefill is disabled, so max_num_batched_tokens must "
                 "be at least max_model_len."
             )
-
         if type(self.draft_window_size) is not int or self.draft_window_size < 0:
             raise ValueError("draft_window_size must be a non-negative integer")
         if self.draft_window_size and not self.spec_model:
@@ -320,7 +298,6 @@ class Config(EngineConfigFields):
                 raise ValueError(
                     f"Auxiliary layer index is out of range: {self.spec_aux_layers}."
                 )
-
         if _profile:
             _mark("spec_setup")
         self._resolve_quantization()
@@ -342,14 +319,7 @@ class Config(EngineConfigFields):
             ) + f" (total={sum(s for _, s in _marks) * 1000:.1f}ms)", flush=True)
 
     def _resolve_quantization(self) -> None:
-        """识别量化检查点格式（Ascend msmodelslim / AMD Quark），设置 quant_method。
-
-        - msmodelslim：读 quant_model_description.json（逐权重名 → 方案），方案表透传到
-          hf_config.quant_scheme（模型侧逐层查表构造量化线性层）。
-        - Quark（config.json 的 quantization_config.quant_method == "quark"）：int8 权重 +
-          per-channel scale/zero_point，无 int8 算子的后端（cuda/corex）在加载期反量化。
-        量化本身的支持范围（后端/目标）由 support_matrix 统一裁决。
-        """
+        '识别量化检查点格式（Ascend msmodelslim / AMD Quark），设置 quant_method。'
         if self.fp16_only:
             # fp16_only：__post_init__ 已拒绝量化检查点，这里固定为未量化，
             # 避免模型侧按 quant_scheme 构造量化线性层。

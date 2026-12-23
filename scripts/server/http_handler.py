@@ -1,10 +1,8 @@
 """OpenAI 兼容 HTTP Handler；通过 srv 模块访问共享运行状态。"""
-
 import scripts.openai_server as srv
 
 
 class Handler(srv.BaseHTTPRequestHandler):
-
     server_version = "flashengine-openai/0.2"
 
     def setup(self):
@@ -145,7 +143,6 @@ class Handler(srv.BaseHTTPRequestHandler):
         try:
             path = srv.urlsplit(self.path).path
             # 健康/就绪探针不鉴权：托管脚本与编排系统要先能问「能不能接流量」，
-            # 而且它们不返回任何请求数据。其余 /v1/* 仍按 --api-key 校验。
             if path in ("/healthy", "/healthz", "/health", "/v1/health"):
                 ready = srv._is_ready()
                 self._bytes(b"OK" if ready else b"NOT_READY", "text/plain",
@@ -181,7 +178,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                 self._json(srv._stats_json())
                 return
             if path in ("/v1/models", "/models"):
-                # 基座 + 每个已注册适配器各自是一个可选 model id（LoRA 容器语义）。
                 data = [{
                     "id": srv._model_name,
                     "object": "model",
@@ -242,10 +238,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                 self._reply_error(f"request failed: {exc}", 500)
         finally:
             self._http_end()
-
-    # ------------------------------------------------------------------
-    # POST /v1/audio/transcriptions（Qwen3-ASR）
-    # ------------------------------------------------------------------
     def _transcribe_error(self, message, code=400):
         with srv._gen_lock:
             srv._metrics_total["transcription_errors"] += 1
@@ -268,12 +260,7 @@ class Handler(srv.BaseHTTPRequestHandler):
         return fields, files
 
     def _transcribe(self):
-        """OpenAI 兼容的语音转写：字段 file / model / language / response_format。
-
-        ``response_format`` 支持 ``json``（默认，返回 ``{"text": ...}``）与
-        ``text``（纯文本 body）。``model`` 只做展示/忽略——单模型服务不按请求
-        切换权重；``language`` 传官方语言名（如 "Chinese"/"English"）可强制语言。
-        """
+        'OpenAI 兼容的语音转写：字段 file / model / language / response_format。'
         req_id = f"transcribe-{srv.time.time_ns()}"
         rid = req_id[-6:]
         self._rid = rid
@@ -287,7 +274,6 @@ class Handler(srv.BaseHTTPRequestHandler):
         except ValueError as exc:
             self._transcribe_error(f"invalid multipart body: {exc}", 400)
             return
-
         audio_bytes = files.get("file")
         if not audio_bytes:
             self._transcribe_error("missing 'file' field (wav audio)", 400)
@@ -299,17 +285,13 @@ class Handler(srv.BaseHTTPRequestHandler):
             return
         language = fields.get("language") or None
         requested_model = fields.get("model") or ""
-
         from flashengine.asr_processor import audio_kwargs, decode_audio_bytes
-
         try:
             waveform = decode_audio_bytes(audio_bytes)
         except Exception as exc:
             self._transcribe_error(f"audio decode failed: {exc}", 400)
             return
         duration = len(waveform) / 16000.0
-
-        # mel + prompt 构造是 CPU 侧（tokenizer 也在这里），串行化以免并发请求争用；
         # 计时统计只包住引擎推进（[DONE] 的 E2E 含 HTTP 与这一段）。
         try:
             with srv._asr_build_lock:
@@ -327,7 +309,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                 f"(recommended <=30s)", 400)
             return
         max_tokens = min(srv._asr_max_tokens, remaining)
-
         sampling = srv.SamplingParams(temperature=0.0, max_tokens=max_tokens)
         try:
             with srv.engine_lock:
@@ -348,7 +329,6 @@ class Handler(srv.BaseHTTPRequestHandler):
         except Exception as exc:
             self._transcribe_error(f"audio request rejected: {exc}", 400)
             return
-
         try:
             text, reason, ct = srv._run_llm(st, [], None)
             srv._log_done(st, ct, reason, text)
@@ -360,7 +340,6 @@ class Handler(srv.BaseHTTPRequestHandler):
             srv._log("ERROR", f"{rid} transcription failed: {exc}")
             self._transcribe_error(f"transcription failed: {exc}", 500)
             return
-
         predicted_language, transcription = srv._format_asr_transcription(text, language)
         with srv._gen_lock:
             srv._metrics_total["transcription_requests"] += 1
@@ -402,8 +381,6 @@ class Handler(srv.BaseHTTPRequestHandler):
         except (TypeError, ValueError) as exc:
             self._error(f"invalid request parameters: {exc}", 400)
             return
-        # 多 LoRA 路由：model 缺省 = 基座；等于某个适配器名 = 走该适配器；
-        # 其它未知名字直接 400（不静默回落到基座，避免用户以为生效了）。
         if model and model != srv._model_name and model not in srv._lora_slots:
             self._error(
                 f"unknown model {model!r}; available: "
@@ -443,8 +420,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                 if isinstance(raw_top_k, bool) or not isinstance(raw_top_k, int):
                     raise ValueError("top_k 必须是非负整数")
                 top_k = max(raw_top_k, 0)
-            # 速度口径：ignore_eos=true 时忽略 EOS、一直生成到 max_tokens，
-            # 让不同模型/适配器的输出长度一致，TPS 不被「谁话多」污染。
             raw_ignore_eos = body.get("ignore_eos", False)
             if not isinstance(raw_ignore_eos, bool):
                 raise ValueError("ignore_eos 必须是布尔值")
@@ -470,14 +445,11 @@ class Handler(srv.BaseHTTPRequestHandler):
         if not isinstance(include_usage, bool):
             self._error("'stream_options.include_usage' must be a boolean", 400)
             return
-
-        # ---- 工具调用 / 结构化输出字段（非法组合一律 400 + 中文可读信息）----
         try:
             (tools, tool_mode, choice_name, response_format,
              parallel_calls) = srv._request_tool_fields(body, mode)
             template_kwargs = srv._chat_template_kwargs(body) if mode == "chat" else {}
             constrained = srv._constraint_kind(tools, tool_mode, response_format)
-            # tool_choice="none" = 客户端明确要求"不调用工具"：连工具定义都不放进 prompt，
             # 模型自然只答正文；响应也不解析工具调用（否则会把自发的调用当 tool_calls 返回）。
             template_tools = tools if tool_mode != "none" else None
             parse_tools = template_tools
@@ -486,7 +458,6 @@ class Handler(srv.BaseHTTPRequestHandler):
         except ValueError as exc:
             self._error(str(exc), 400)
             return
-
         reserve = requested_max_tokens if requested_max_tokens is not None else srv._default_reserve
         reserve = min(max(reserve, 1), srv._max_model_len - 1)
         prompt_cap = srv._max_model_len - reserve
@@ -496,9 +467,6 @@ class Handler(srv.BaseHTTPRequestHandler):
             if mode == "chat":
                 if not body.get("messages"):
                     raise ValueError("'messages' is required")
-                # 「输出无上限」的客户端（pi 会传 max_completion_tokens=24576）把预留
-                # 顶到 max_model_len 附近，prompt 预算会被压到几 K 而被迫裁历史。完整
-                # prompt 装得下时优先压输出预留（保底 _min_reserve token），不裁历史。
                 full_ids = srv._template_ids(
                     srv.normalize_messages(body["messages"]), tools=template_tools,
                     template_kwargs=template_kwargs, enable_thinking=enable_thinking)
@@ -539,12 +507,10 @@ class Handler(srv.BaseHTTPRequestHandler):
             self._error("prompt must contain at least one token", 400)
             return
         prompt_build_ms = (srv.time.perf_counter() - prompt_t0) * 1000.0
-
         remaining = srv._max_model_len - len(prompt_ids)
         max_tokens = (min(requested_max_tokens, remaining)
                       if requested_max_tokens is not None else remaining)
         max_tokens = max(1, max_tokens)
-
         constraint = None
         if constrained is not None:
             try:
@@ -557,11 +523,9 @@ class Handler(srv.BaseHTTPRequestHandler):
                 srv._log("ERROR", f"约束构建内部错误：{exc}")
                 self._error(f"约束构建失败：{exc}", 500)
                 return
-
         req_id = f"chatcmpl-{srv.time.time_ns()}" if mode == "chat" else f"cmpl-{srv.time.time_ns()}"
         rid = req_id[-6:]
         self._rid = rid    # [HTTP] 行关联
-
         sampling = srv.SamplingParams(
             temperature=temperature,
             max_tokens=max_tokens,
@@ -571,7 +535,6 @@ class Handler(srv.BaseHTTPRequestHandler):
         rejected = None
         # 约束对象随请求进引擎（引擎挂到内部 Sequence 上，采样前按状态落掩码）。登记
         # _active 必须与 add 在同一把锁内完成：否则驱动线程可能先把这条请求跑完，HTTP
-        # 线程却还没登记，等待会永远落空。
         with srv.engine_lock:
             try:
                 seq = srv.engine.add_request(prompt_ids, sampling, lora_request=lora_request,
@@ -603,7 +566,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                 st.tools = len(tools or ())
                 st.tool_mode = tool_mode
                 st.constraint = getattr(constraint, "name", None)
-                # 带 tools / response_format 的请求走"保留协议标记"的解码口径。
                 st.protocol_aware = srv._needs_buffered_stream(parse_tools, response_format)
                 st.preview = srv._preview(body, mode)
                 st.execution_path = srv._execution_path(temperature)
@@ -621,7 +583,6 @@ class Handler(srv.BaseHTTPRequestHandler):
         if rejected is not None:
             self._error(rejected[1], rejected[0])
             return
-
         usage = {
             "prompt_tokens": st.prompt_tokens,
             "completion_tokens": None,
@@ -634,11 +595,9 @@ class Handler(srv.BaseHTTPRequestHandler):
             ).encode("utf-8")
             self.wfile.write(b"data: " + payload + b"\n\n")
             self.wfile.flush()
-
         buffered = srv._needs_buffered_stream(parse_tools, response_format)
         # 增量流式只在「解码口径确定不会改写正文」时才安全：hermes 协议的调用标记是
         # 固定字面量，可以边发边拦。挂约束（路径/禁词）时输出由语法机决定，必须整段
-        # 缓冲后按解析结果发，否则客户会先收到模型正文再被告知这是 tool_calls。
         incremental_tools = (buffered and bool(parse_tools) and response_format is None
                              and srv._resolved_protocol == "hermes" and enable_thinking is False
                              and not stop and constrained is None
@@ -656,7 +615,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                 self._json(srv._openai_body(req_id, model, mode, text, finish, usage,
                                         message=message))
                 return
-
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -664,7 +622,6 @@ class Handler(srv.BaseHTTPRequestHandler):
             self._cors()
             self.end_headers()
             self._sse_started = True
-
             if incremental_tools:
                 from flashengine.streaming import HermesTextStream
                 incremental = HermesTextStream()
@@ -674,7 +631,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                     safe = incremental.feed(delta)
                     if safe:
                         self._write_sse(srv._chunk(req_id, model, mode, delta={"content": safe}))
-
                 text, reason, ct = srv._run_llm(st, stop, emit_safe)
                 parsed = srv._parse_result(text, parse_tools, response_format)
                 finish = "tool_calls" if parsed and parsed.tool_calls else reason
@@ -683,7 +639,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                 if not content.startswith(incremental.sent):
                     raise RuntimeError("工具协议解析改写了已发送的正文")
                 remaining = content[len(incremental.sent):]
-                # An invalid or truncated tool candidate must never leak markup.
                 if remaining and "<tool_call" not in remaining and "<function" not in remaining:
                     self._write_sse(srv._chunk(req_id, model, mode, delta={"content": remaining}))
                 if parsed and parsed.reasoning_content:
@@ -694,7 +649,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                         self._write_sse(srv._chunk(req_id, model, mode, delta=delta))
                 self._write_sse(srv._chunk(req_id, model, mode, finish_reason=finish))
             elif buffered:
-                # 工具/结构化请求：先整段缓冲再发。模型原生协议标记（<tool_call> /
                 # <function ...> / DeepSeek 专用 token）绝不能当 content 流出去。
                 text, reason, ct = srv._run_llm(st, stop, None)
                 parsed = srv._parse_result(text, parse_tools, response_format)
@@ -711,7 +665,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                 text, reason, ct = srv._run_llm(st, stop, emit)
                 srv._log_done(st, ct, reason, text)
                 self._write_sse(srv._chunk(req_id, model, mode, finish_reason=reason))
-
             if include_usage:
                 usage.update(completion_tokens=ct, total_tokens=st.prompt_tokens + ct)
                 usage_chunk = {
@@ -723,7 +676,6 @@ class Handler(srv.BaseHTTPRequestHandler):
                     "usage": usage,
                 }
                 self._write_sse(usage_chunk)
-
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
@@ -732,5 +684,3 @@ class Handler(srv.BaseHTTPRequestHandler):
             srv._cancel_http(st)
             srv._log("ERROR", f"{rid} generation failed: {exc}")
             self._reply_error(f"generation failed: {exc}", 500)
-
-

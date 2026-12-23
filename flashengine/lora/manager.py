@@ -1,11 +1,5 @@
-"""适配器生命周期与模块挂载。
-
-``LoRAManager`` 在基座权重装载完成之后才 attach：此时 Linear 的 weight 形状
-（含 TP 切分与 310P 的 NZ 布局）都已确定，只需要按输出分片切适配器的 B 行宽。
-"""
-
+'适配器生命周期与模块挂载。'
 import torch
-
 from flashengine.layers.linear import (
     LinearBase,
     MergedColumnParallelLinear,
@@ -39,17 +33,11 @@ class LoRAManager:
         self._hooks = []
         self.static = False
         self.unresolved: list[str] = []
-        # 路由掩码的常驻缓冲：主机侧 pinned + 设备侧，按行数复用。
         # 每步新建 torch.zeros 再 .to(device) 是页锁定外的同步拷贝（实测每步
-        # 白等 167ms），改成「填常驻 pinned 缓冲 + non_blocking 拷贝」后设备侧
         # 只多一次异步 H2D。
         self._mask_host: dict[int, torch.Tensor] = {}
         self._mask_dev: dict[int, torch.Tensor] = {}
-        # 上一次下发的内容键：批组成不变时无需重新拷贝。稳态解码每步的 ids 完全
-        # 相同，跳过拷贝即可省掉一次主机阻塞的 H2D（实测每步 165-390ms）。
         self._mask_key = None
-
-    # ---------------- 注册 ----------------
     def register(self, name: str, path: str) -> int:
         """把适配器装进一个槽位（1-based），返回槽号。"""
         if name in self.slots:
@@ -69,7 +57,6 @@ class LoRAManager:
         self._install(slot, cfg, tensors)
         self.slots[name] = slot
         return slot
-
     def _install(self, slot: int, cfg: dict, tensors: dict) -> None:
         scaling = cfg["scaling"]
         for engine_path, (A, B) in tensors.items():
@@ -88,10 +75,7 @@ class LoRAManager:
                 self.bindings[key] = binding
                 self.module_bindings.setdefault(module, []).append(binding)
             # 适配器里的 B 只覆盖它自己那段输出；融合模块的分片在适配器侧
-            # 也是从第 0 行开始（q_proj 的 B 就是 [q, r]），所以直接取前 size 行。
             binding.set_adapter(slot, A, B[:size], scaling)
-
-    # ---------------- 名字解析 ----------------
     def _resolve(self, engine_path: str):
         """引擎模块路径 → (module, 该分片的输出起点, 宽度)。"""
         parts = engine_path.split(".")
@@ -116,8 +100,6 @@ class LoRAManager:
         if module is None:
             return None
         return module, 0, module.weight.shape[0]
-
-    # ---------------- 挂载 ----------------
     def attach(self) -> int:
         if self._hooks:
             return len(self._hooks)
@@ -125,7 +107,6 @@ class LoRAManager:
             bindings.sort(key=lambda item: item.start)
             self._hooks.append(module.register_forward_hook(make_forward_hook(bindings)))
         return len(self._hooks)
-
     def flush(self) -> int:
         """把所有 binding 的 CPU 镜像整块同步到设备（注册完适配器后调一次）。"""
         flushed = 0
@@ -133,7 +114,6 @@ class LoRAManager:
             binding.flush()
             flushed += 1
         return flushed
-
     def set_static(self, static: bool) -> None:
         """切换图内静态路径（掩码定长 GEMM）。"""
         self.static = static
@@ -143,32 +123,22 @@ class LoRAManager:
             # 捕获期必须静音 trace：打印里的 .tolist()/.item() 是主机同步，
             # 会让 NPUGraph 捕获直接失败（aclrtMemcpy 107030）。
             set_trace_enabled(False)
-
     def detach(self) -> None:
         for handle in self._hooks:
             handle.remove()
         self._hooks.clear()
-
-    # ---------------- 查询 ----------------
     def slot_of(self, name: str) -> int:
         slot = self.slots.get(name)
         if slot is None:
             raise KeyError(
                 f"未注册的 LoRA 适配器 {name!r}；已注册: {sorted(self.slots)}")
         return slot
-
     @property
     def cols(self) -> int:
         """路由掩码宽度 = max_loras * max_lora_rank（所有 binding 一致）。"""
         return self.config.max_loras * self.config.max_lora_rank
-
     def build_mask(self, ids) -> torch.Tensor:
-        """主机侧构造 0/1 路由掩码 ``[len(ids), cols]``（CPU，模型 dtype）。
-
-        ``ids[r]`` 是该行 token 的适配器下标（0 = 基座，1..n = 槽位）；掩码只
-        在槽位自己的 rank 列段上为 1。整块 contiguous 拷进设备，图内只剩一次
-        ``mul``——不要改成设备侧整数比较（见 layers.py 的说明）。
-        """
+        '主机侧构造 0/1 路由掩码 ``[len(ids), cols]``（CPU，模型 dtype）。'
         rank = self.config.max_lora_rank
         cols = self.cols
         dtype = self.dtype if self.dtype in (torch.float16, torch.bfloat16) else torch.float16
@@ -179,11 +149,9 @@ class LoRAManager:
                 lo = (slot - 1) * rank
                 mask[row, lo:lo + rank] = 1.0
         return mask
-
     @property
     def mask_dtype(self) -> torch.dtype:
         return self.dtype if self.dtype in (torch.float16, torch.bfloat16) else torch.float16
-
     def _mask_pair(self, rows: int):
         if rows not in self._mask_dev:
             dtype = self.mask_dtype
@@ -197,7 +165,6 @@ class LoRAManager:
             self._mask_dev[rows] = torch.zeros(rows, self.cols, dtype=dtype,
                                                device=self.device)
         return self._mask_host[rows], self._mask_dev[rows]
-
     def mask_into(self, host: torch.Tensor, ids) -> None:
         """把 ``ids`` 的 one-hot 掩码写进既有的主机缓冲（行数取缓冲大小）。"""
         host.zero_()
@@ -208,13 +175,8 @@ class LoRAManager:
             if slot > 0:
                 lo = (slot - 1) * rank
                 host[row, lo:lo + rank] = 1.0
-
     def fill_mask(self, ids) -> torch.Tensor:
-        """写掩码缓冲并下发，返回可直接绑到前向上下文的设备缓冲。
-
-        同一批组成连续多步复用时直接返回既有缓冲：稳态解码的 ids 每步相同，
-        重复拷贝只会白白阻塞主机（310P 上页锁定关闭时这一步是同步拷贝）。
-        """
+        '写掩码缓冲并下发，返回可直接绑到前向上下文的设备缓冲。'
         key = (len(ids), tuple(ids))
         dev = self._mask_dev.get(len(ids))
         if dev is not None and self._mask_key == key:
@@ -224,11 +186,9 @@ class LoRAManager:
         dev.copy_(host, non_blocking=True)
         self._mask_key = key
         return dev
-
     def host_mask(self, rows: int) -> torch.Tensor:
         """取 ``rows`` 行对应的常驻 pinned 主机缓冲（分桶静态掩码用）。"""
         return self._mask_pair(rows)[0]
-
     def stats(self) -> dict:
         return {
             "max_loras": self.config.max_loras,

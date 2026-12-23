@@ -1,10 +1,7 @@
 """CUDA 上的 FlashInfer 注意力适配；与 vLLM 使用同一套公开 wrapper API。"""
-
 from dataclasses import dataclass
 from itertools import accumulate
-
 import torch
-
 from .graph import DecodeGraphExecutor
 from flashengine.utils.context import get_context, reset_context, set_context
 
@@ -35,17 +32,14 @@ class FlashInferAttention:
         self.api = flashinfer
         self.workspace = None
         self.wrappers = {}
-
     def workspace_buffer(self):
         if self.workspace is None:
             # 在模型预热阶段分配，计入 KV 池预算；各层在同一流串行复用。
             self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")
         return self.workspace
-
     def close(self):
         self.wrappers.clear()
         self.workspace = None
-
     def _wrapper(self, kind):
         if kind not in self.wrappers:
             cls = {
@@ -56,7 +50,6 @@ class FlashInferAttention:
             kwargs = {"use_tensor_cores": True} if kind == "decode" else {}
             self.wrappers[kind] = cls(self.workspace_buffer(), "NHD", backend="fa2", **kwargs)
         return self.wrappers[kind]
-
     def _planned(self, context, kind, q, k, scale):
         if context.attn_scratch is None:
             context.attn_scratch = {}
@@ -81,12 +74,10 @@ class FlashInferAttention:
                              k.shape[-2], q.shape[-1], k.shape[1], causal=True, **kwargs)
         context.attn_scratch[key] = wrapper
         return wrapper
-
     def prefill(self, q, k, v, context, scale):
         kind = "ragged" if context.block_tables is None else "paged"
         wrapper = self._planned(context, kind, q, k, scale)
         return wrapper.run(q, k, v) if kind == "ragged" else wrapper.run(q, (k, v))
-
     def decode(self, q, k, v, context, scale):
         wrapper = (context.attn_scratch or {}).get("flashinfer_graph_decode")
         if wrapper is None:
@@ -108,7 +99,6 @@ class _DecodeEntry:
 
 class FlashInferDecodeGraphRunner(DecodeGraphExecutor):
     """每桶固定 wrapper 地址，在 replay 前从主机页表重新 plan。"""
-
     def __init__(self, plan, attention):
         self.plan = plan
         self.attention = attention
@@ -121,20 +111,15 @@ class FlashInferDecodeGraphRunner(DecodeGraphExecutor):
         self.sizes = sizes
         self.stats = dict(capture_success=0, capture_failure=0, replay=0,
                           fallback=0, bucket_hits={})
-
     @property
     def capture_sizes(self):
         return tuple(sorted(self.entries))
-
     def is_available(self):
         return bool(self.entries)
-
     def snapshot(self):
         return {**self.stats, "bucket_hits": dict(self.stats["bucket_hits"])}
-
     def reset(self):
         self.stats.update(replay=0, fallback=0, bucket_hits={})
-
     def _plan(self, entry, tables, lengths):
         cfg = self.plan.config
         mc = cfg.model_config
@@ -146,19 +131,16 @@ class FlashInferDecodeGraphRunner(DecodeGraphExecutor):
             head_dim, self.plan.block_size, q_data_type=mc.dtype,
             kv_data_type=mc.dtype, sm_scale=head_dim ** -0.5,
         )
-
     def _bind(self, entry):
         set_context(False, slot_mapping=entry.slots, use_cuda_graph=True,
                     block_size=self.plan.block_size)
         get_context().attn_scratch = {"flashinfer_graph_decode": entry.wrapper}
         if self.plan.state_runtime:
             self.plan.state_runtime.bind_decode(get_context(), entry.batch_size)
-
     def _forward(self, entry):
         self._bind(entry)
         logits = self.plan.model.compute_logits(self.plan.model(entry.ids, entry.positions))
         return logits, logits.argmax(dim=-1)
-
     @torch.inference_mode()
     def capture_all(self):
         if self.plan.state_runtime:
@@ -205,7 +187,6 @@ class FlashInferDecodeGraphRunner(DecodeGraphExecutor):
                 print(f"[FlashEngine] FlashInfer decode 图捕获失败 bs={bs}，回退 eager: {exc}", flush=True)
             finally:
                 reset_context()
-
     @torch.inference_mode()
     def try_run(self, seqs):
         n = len(seqs)

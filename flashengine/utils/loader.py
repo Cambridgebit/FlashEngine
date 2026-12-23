@@ -7,8 +7,6 @@ import torch
 from torch import nn
 from safetensors import safe_open
 from tqdm import tqdm
-
-# fp16_only 模式的加载期浮点校验开关。默认关闭：主项目要保留 W8A8 int8 权重与
 # Quark 加载期反量化，默认路径上逐张量校验会直接打断它们。
 _REQUIRE_FLOAT_WEIGHTS = False
 
@@ -24,13 +22,7 @@ def default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
 
 
 def require_float_weight(tensor: torch.Tensor) -> None:
-    """fp16_only 加载期守卫：参与计算的权重必须来自浮点检查点。
-
-    由模块级开关 `_REQUIRE_FLOAT_WEIGHTS` 控制（`Config.fp16_only` 为真时经
-    `set_require_float_weights(True)` 打开），默认关闭，因此不会阻断 W8A8 int8
-    权重与 Quark `dequantize_int8_weight` 反量化路径；反量化后的权重本身已是
-    浮点，即使开关打开也能通过。
-    """
+    'fp16_only 加载期守卫：参与计算的权重必须来自浮点检查点。'
     if not tensor.is_floating_point():
         raise ValueError(
             f"fp16_only 拒绝整数或量化计算权重：dtype={tensor.dtype}"
@@ -38,14 +30,7 @@ def require_float_weight(tensor: torch.Tensor) -> None:
 
 
 def get_cpu_tensor(handle, name: str):
-    """Read a safetensors tensor as a lazy CPU/mmap view.
-
-    ``safe_open(..., device="cpu")`` still constructs via torch factories that
-    follow ``torch.get_default_device()``. The engine sets default device to
-    NPU before building/loading the model, which made every full checkpoint
-    tensor H2D-copy on read (15 GiB per rank) before TP slicing. Temporarily
-    pin the default device to CPU for the metadata/mmap getter only.
-    """
+    'Read a safetensors tensor as a lazy CPU/mmap view.'
     if torch.get_default_device().type == "cpu":
         return handle.get_tensor(name)
     with torch.device("cpu"):
@@ -63,13 +48,7 @@ def iter_safetensors(path: str):
 
 
 def safetensors_total_bytes(path: str, skip=None) -> int | None:
-    """只读 safetensors 头部，统计权重字节总数（用作加载进度条总量）。
-
-    手工解析头部 JSON（格式 v1：8 字节小端长度 + JSON），不加载任何张量；
-    目录里没有 .safetensors（如 pytorch_model.bin）或解析失败时返回 None，
-    调用方退化为"只显示已加载张量数"的进度条。skip(name) 可排除已知不加载
-    的键（如 DSpark 的 t2d/d2t）。
-    """
+    '只读 safetensors 头部，统计权重字节总数（用作加载进度条总量）。'
     files = sorted(glob(os.path.join(path, "*.safetensors")))
     if not files:
         return None
@@ -93,17 +72,14 @@ def safetensors_total_bytes(path: str, skip=None) -> int | None:
 
 class TimedWeights:
     """Measure iterator-next time vs consumer time for --startup-profile."""
-
     def __init__(self, iterator):
         self._it = iter(iterator)
         self._last = time.perf_counter()
         self.next_s = 0.0
         self.consume_s = 0.0
         self.count = 0
-
     def __iter__(self):
         return self
-
     def __next__(self):
         now = time.perf_counter()
         self.consume_s += now - self._last
@@ -120,13 +96,7 @@ class TimedWeights:
 
 
 def iter_with_progress(weights, label: str, total_bytes: int | None = None):
-    """包装权重迭代器，用 tqdm 进度条显示加载进度。
-
-    8B 级权重在板上加载需几十秒，期间完全静默会被误认为卡死；目标模型与
-    草稿模型的加载循环都套它输出进度。total_bytes 由调用方经
-    safetensors_total_bytes() 从文件头取得（进度按已加载字节走）；拿不到
-    总量时（pytorch_model.bin、加载期反量化等）退化为按张量数计数。
-    """
+    '包装权重迭代器，用 tqdm 进度条显示加载进度。'
     if total_bytes:
         pbar = tqdm(total=total_bytes, desc=label, unit="B", unit_scale=True,
                     unit_divisor=1024, dynamic_ncols=True)
@@ -157,12 +127,7 @@ def dequantize_int8_weight(
     weight_zero_point: torch.Tensor | None,
     dtype: torch.dtype | None,
 ) -> torch.Tensor:
-    """Quark W8A8 `real_quantized` 权重的 per-channel 反量化。
-
-    权重 [out, in] + 逐输出通道 scale/zero_point（ch_axis=0，shape [out]）：
-    `W = (qweight - zero_point) * scale`，沿 dim=1 广播。中间在 fp32 计算，
-    最后转回 dtype（None = 保持 fp32，交给卸载器的 copy_ 转换）。
-    """
+    'Quark W8A8 `real_quantized` 权重的 per-channel 反量化。'
     w = qweight.to(torch.float32)
     if weight_zero_point is not None:
         w = w - weight_zero_point.to(torch.float32).reshape(-1, 1)
@@ -171,11 +136,7 @@ def dequantize_int8_weight(
 
 
 def iter_safetensors_dequant(path: str, dtype: torch.dtype | None = None):
-    """流式读取，把 Quark int8 权重与其 scale/zero_point 合并为反量化权重。
-
-    仅对 int8 权重生效（fp16/bf16 权重原样透传）；`*.weight_scale` /
-    `*.weight_zero_point` 伴生键被吸收、不再单独产出。单遍、无整表缓存。
-    """
+    '流式读取，把 Quark int8 权重与其 scale/zero_point 合并为反量化权重。'
     for file in sorted(glob(os.path.join(path, "*.safetensors"))):
         with safe_open(file, "pt", "cpu") as f:
             names = set(f.keys())
@@ -218,7 +179,6 @@ def load_model(model: nn.Module, path: str, weights=None):
         if profile:
             t1 = time.perf_counter()
             next_s += t1 - t0
-        # 自定义 weights 源（iter_with_progress / 模型自带加载器）也过一遍守卫；
         # 默认关闭，故 W8A8 int8 与 Quark 反量化路径不受影响。
         if _REQUIRE_FLOAT_WEIGHTS:
             require_float_weight(tensor)

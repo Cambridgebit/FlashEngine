@@ -1,8 +1,6 @@
 import os
-
 import triton
 import triton.language as tl
-
 from .base import BackendBase, VerifyAttentionPolicy
 
 
@@ -18,26 +16,19 @@ def store_kvcache_kernel(
     D: tl.constexpr,
 ):
     idx = tl.program_id(0)
-
     slot = tl.load(slot_mapping_ptr + idx)
-
     if slot == -1:
         return
-
     key_offsets = idx * key_stride + tl.arange(0, D)
     value_offsets = idx * value_stride + tl.arange(0, D)
-
     key = tl.load(key_ptr + key_offsets)
     value = tl.load(value_ptr + value_offsets)
-
     cache_offsets = slot * D + tl.arange(0, D)
-
     tl.store(k_cache_ptr + cache_offsets, key)
     tl.store(v_cache_ptr + cache_offsets, value)
 
 
 class CUDABackend(BackendBase):
-
     name = "cuda"
     supports_spec_graph = True
     supports_device_sampling_rng = True
@@ -47,7 +38,6 @@ class CUDABackend(BackendBase):
     supports_graph_timing = True
     supports_moe = True  # 专家前向用 BackendBase 的纯 torch 实现（可被 CUDA Graph 捕获）。
     supports_int8_dequant = True  # Quark int8 检查点加载期反量化（无 int8 算子）。
-
     def __init__(self):
         self.gdn_backend = os.getenv("FLASHENGINE_CUDA_GDN", "auto").lower()
         if self.gdn_backend not in ("auto", "torch", "triton"):
@@ -62,16 +52,13 @@ class CUDABackend(BackendBase):
         self.flashinfer = None
         if self.attention_backend == "flashinfer":
             from .flashinfer import FlashInferAttention
-
             self.flashinfer = FlashInferAttention()
             # 投机图在图内改变上下文；FlashInfer 的 CPU plan 尚未接入整轮图。
             self.supports_spec_graph = False
-            # FlashInfer + 新 prefill 累加顺序的 BF16 位等尚未全过，auto 保留参考式。
             if os.getenv("FLASHENGINE_CUDA_GDN_PREFILL") is None:
                 self.supports_fused_gdn_prefill = False
         else:
             from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
-
             self._varlen = flash_attn_varlen_func
             self._with_kvcache = flash_attn_with_kvcache
         self.decode_kernel = os.getenv("FLASHENGINE_CUDA_DECODE_ATTENTION", "varlen")
@@ -103,7 +90,6 @@ class CUDABackend(BackendBase):
             self.supports_dflash_ring_attention = False
         if draft_attn == "flash_attn" and self.flashinfer is not None:
             raise ValueError("FlashInfer 模式当前不能强制使用 FlashAttention 草稿内核")
-
     def runtime_info(self):
         info = super().runtime_info()
         info["attention_backend"] = self.attention_backend
@@ -119,42 +105,33 @@ class CUDABackend(BackendBase):
             info["attention_kernel"] = "FlashInfer fa2 (NHD, tensor cores)"
             info["spec_graph"] = "disabled: eager spec with CPU plan"
         return info
-
     def gdn_recurrent(self, *args, **kwargs):
         from .cuda_gdn import recurrent
         return recurrent(*args, **kwargs)
-
     def qwen35_norm(self, *args, **kwargs):
         from .cuda_gdn import norm
         return norm(*args, **kwargs)
-
     def gdn_conv(self, *args, **kwargs):
         from .cuda_gdn import conv
         return conv(*args, **kwargs)
-
     def gdn_commit(self, *args, **kwargs):
         from .cuda_gdn import commit
         return commit(*args, **kwargs)
-
     def dflash_dense_attention(self, *args, **kwargs):
         if kwargs.get("ring_slots") is not None and self.dflash_ring_kernel == "direct":
             from .cuda_dflash_ring import attention
             return attention(*args, **kwargs)
         from .cuda_dflash import attention
         return attention(self._varlen, *args, **kwargs)
-
     def create_decode_graph_executor(self, plan):
         if self.flashinfer is not None:
             from .flashinfer import FlashInferDecodeGraphRunner
-
             return FlashInferDecodeGraphRunner(plan, self.flashinfer)
         return None
-
     def shutdown(self):
         if self.flashinfer is not None:
             self.flashinfer.close()
         super().shutdown()
-
     def validate_config(self, config) -> None:
         if self.flashinfer is not None:
             if config.tensor_parallel_size != 1:
@@ -166,13 +143,10 @@ class CUDABackend(BackendBase):
                 "CUDA flash-attn paged KV requires block_size to be a power "
                 "of two and a multiple of 256 (256, 512, 1024, ...)."
             )
-
     def graph_capture_block(self, num_blocks: int) -> int:
         return 0
-
     def graph_capture_context_len(self) -> int:
         return 1
-
     def store_kvcache(
         self,
         key,
@@ -197,7 +171,6 @@ class CUDABackend(BackendBase):
             slot_mapping,
             D,
         )
-
     def verify_policy(self, config):
         split = self.supports_spec_multiquery_verify and config.spec_is_block_draft
         return VerifyAttentionPolicy(
@@ -205,14 +178,11 @@ class CUDABackend(BackendBase):
             context_ladder=str(self.spec_verify_split_threshold) if split else None,
             greedy_buckets=split,
         )
-
     def verify_attention(self, q, k, v, context, scale):
         if (context.spec_verify_kernel == "splitkv" and context.spec_verify_rows
                 and context.max_seqlen_k > self.spec_verify_split_threshold):
             # The current verification rows were already written to paged KV.
-            # FA2's cache API uses bottom-right causal alignment, identical
             # to varlen. Split the long KV axis rather than launching a
-            # low-occupancy prefill kernel for a handful of query rows.
             rows = context.spec_verify_rows
             batch = context.context_lens.numel()
             out = self._with_kvcache(
@@ -222,7 +192,6 @@ class CUDABackend(BackendBase):
                 causal=True, num_splits=8)
             return out.reshape_as(q)
         return self.prefill_attention(q, k, v, context, scale)
-
     def prefill_attention(
         self,
         q,
@@ -245,17 +214,14 @@ class CUDABackend(BackendBase):
             causal=True,
             block_table=context.block_tables,
         )
-
     def rms_norm(self, x, weight, eps):
         if self.fused_ops == "flashinfer":
             return self._native_rms(x.contiguous(), weight, eps=eps)
         return super().rms_norm(x, weight, eps)
-
     def silu_and_mul(self, x):
         if self.fused_ops == "flashinfer":
             return self._native_silu(x.contiguous())
         return super().silu_and_mul(x)
-
     def decode_attention(
         self,
         q,

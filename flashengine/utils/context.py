@@ -44,7 +44,6 @@ class Context:
     gdn_host_initial: tuple[bool, ...] | None = None
     gdn_prefix_checkpoints: tuple[tuple[int, ...], ...] | None = None
     gdn_prefix_capture: object | None = None
-
 _CONTEXT = Context()
 
 def get_context():

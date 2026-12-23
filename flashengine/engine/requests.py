@@ -1,5 +1,4 @@
 """单一驱动线程使用的公开请求句柄、取消和快照接口。"""
-
 import math
 from flashengine.engine.sequence import Sequence
 from flashengine.sampling_params import SamplingParams
@@ -12,19 +11,7 @@ class RequestCapacityError(RuntimeError):
 class EngineRequests:
     def add_request(self, prompt, sampling_params, audio=None, lora_request=None,
                     constraint=None):
-        """登记一条请求。
-
-        audio 为多模态音频的预处理产物（`AsrProcessor.build` 的返回值去掉 input_ids），
-        字段：`mel`（[num_mel_bins, frames] 的 CPU 张量/数组）、`valid_frames`（int，
-        conv 前的有效帧数）、`audio_span`（(start, end)，占位 token 在 prompt 里的区间）、
-        `num_audio_tokens`（= end - start）。带音频的请求跳过前缀缓存。
-
-        lora_request 为 `flashengine.lora.LoRARequest`：只在启动时 `lora_modules`
-        注册过的适配器可用，否则直接报错（不静默回落到基座）。
-
-        constraint 为结构化约束（`flashengine.structured.PathConstraint`），需要引擎开启
-        `enable_path_constraints`：掩码在主机侧按语法状态生成，图内采样会绕过它。
-        """
+        '登记一条请求。'
         if getattr(self, "_closed", False):
             raise RuntimeError("引擎已关闭")
         if constraint is not None and not getattr(
@@ -54,9 +41,6 @@ class EngineRequests:
         capacity = len(self.scheduler.block_manager.blocks) * self.config.kvcache_block_size
         if len(prompt) + sp.max_tokens > capacity:
             raise RequestCapacityError("单请求超出实际 KV 容量；请减少上下文或输出长度")
-        # Fixed-width speculative verification can temporarily write beyond
-        # the requested completion budget. Reject impossible requests at
-        # admission rather than preempting/re-prefilling them forever.
         if getattr(self.config, "spec_model", "") and sp.max_tokens > 1:
             width = self.config.spec_num_tokens + 1
             last_anchor = min(len(prompt) + sp.max_tokens - 1,
@@ -91,7 +75,6 @@ class EngineRequests:
             seq.path_committed = 0
         self.scheduler.add(seq)
         return seq
-
     def roll_context(self, request, reserve: int = 512):
         """为已完成的 auto-continue 序列切出新尾部窗口并登记到调度器。"""
         max_len = int(self.config.max_model_len)
@@ -125,7 +108,6 @@ class EngineRequests:
             seq.path_committed = 0
         self.scheduler.add(seq)
         return seq
-
     @staticmethod
     def validate_audio(audio, prompt_len: int) -> dict:
         """规整多模态请求：audio_span 是 prompt 里 <|audio_pad|> 占位符的 [start, end)。"""
@@ -136,12 +118,10 @@ class EngineRequests:
         normalized["audio_span"] = (start, end)
         normalized["num_audio_tokens"] = end - start
         return normalized
-
     def cancel_request(self, request):
         """须与 step 在同一线程串行调用；释放由调度器统一管理。"""
         seq_id = request.seq_id if isinstance(request, Sequence) else request
         return self.scheduler.cancel(seq_id)
-
     def request_snapshot(self, seq, offset=0):
         """返回拥有独立存储的增量；句柄由调用方持有，引擎不积累已完成请求。"""
         if not 0 <= offset <= seq.num_completion_tokens:

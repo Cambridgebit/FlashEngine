@@ -1,10 +1,6 @@
-"""benchmark 与 HTTP 服务共用的命令行配置解析。
-
-其余模块继续从 :mod:`scripts` 导入这些辅助函数以保持兼容。
-"""
+'benchmark 与 HTTP 服务共用的命令行配置解析。'
 import argparse
 import json
-
 from flashengine.config_schema import BACKENDS, DTYPES, ENGINE_DEFAULTS as _D
 
 
@@ -99,7 +95,6 @@ def settings_from_cli_args(args, base=None):
     """? argparse ????? RuntimeSettings??????? settings.engine_kwargs ???"""
     from dataclasses import replace
     from flashengine.runtime import RuntimeSettings
-
     base = base or getattr(args, "_runtime_config", None) or RuntimeSettings()
     modules = []
     for item in getattr(args, "lora_module", ()) or ():

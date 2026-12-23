@@ -1,12 +1,6 @@
-"""Ascend 310P 注意力算子实现：FlashAttention、PA、SplitFuse 与 DFlash。
-
-方法通过 Mixin 组成后端实例，共享后端初始化好的能力位和缓冲；不改变算子顺序。
-"""
-
+'Ascend 310P 注意力算子实现：FlashAttention、PA、SplitFuse 与 DFlash。'
 import os
-
 import torch
-
 from flashengine.backends.base import VerifyAttentionPolicy
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
 from flashengine.backends.ascend310p.common import (
@@ -19,7 +13,6 @@ from flashengine.backends.ascend310p.common import (
 
 
 class Ascend310PAttentionMixin:
-
     def _dflash_noncausal_mask(self, query_tokens: int, max_seq_len: int, device):
         cache = self._dflash_mask
         key = (query_tokens, max_seq_len, str(device), self._splitfuse_v2 is not None)
@@ -52,8 +45,6 @@ class Ascend310PAttentionMixin:
         self, block_tables, lengths, rows, page_size, pad_block, causal, window,
         device, buffers=None, *, graph_pages=None,
     ):
-        # Keep the first partial page and mask its expired keys per query row.
-        # The query's RoPE positions still refer to the original logical sequence.
         limit = self.dflash_legacy_page_limit(page_size, causal, window)
         starts = (torch.zeros_like(lengths) if window is None else
                   (lengths - rows - window + 1).clamp_min(0) // page_size)
@@ -170,7 +161,6 @@ class Ascend310PAttentionMixin:
         else:
             self._splitfuse_legacy(**args)
         return out
-
     def dense_noncausal_attention(self, q, k, v, mask, scale: float):
         scores = torch.matmul(q, k.transpose(-2, -1)) * scale
         scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
@@ -198,7 +188,6 @@ class Ascend310PAttentionMixin:
             q, k, v = q_a, k_a, v_a
             seq_lens = seq_lens.clone()
             seq_lens[-1] += pad
-
         flash_op = os.getenv("FLASHENGINE_310P_FLASH_OP", "auto").lower()
         if flash_op not in {"auto", "v3", "legacy"}:
             raise ValueError(
@@ -221,7 +210,6 @@ class Ascend310PAttentionMixin:
         from flashengine.speculative.graph_policy import ascend_graph_page_budget
         block = config.spec_is_block_draft
         # Auto 优先使用多 query SplitFuse-v2 验证（TP>1 同样适用：TP 只切 KV
-        # head，各 rank 共享 request 级 block table/context lens，避免 per-query
         # PA 在长上下文下把 KV 重复读 16 份）。运行时没有 SplitFuse-v2、或显式
         # 指定 FLASHENGINE_310P_VERIFY_ATTENTION=pa 时，才回退逐 query PA。
         multi = block and self.supports_spec_multiquery_verify
@@ -238,13 +226,10 @@ class Ascend310PAttentionMixin:
     def verify_attention(self, q, k_cache, v_cache, context, scale):
         if context.spec_verify_kernel == "splitfuse":
             return self._spec_verify_splitfuse(q, k_cache, v_cache, context, scale)
-        # Legacy PA consumes one full-history causal length and page table
-        # per query. Expansion is prepared once per round by the runner.
         return self._run_paged_attention(
             q, k_cache, v_cache, context.block_tables,
             context.context_lens.contiguous(), scale)
     def _spec_verify_splitfuse(self, q, k_cache, v_cache, context, scale):
-        # Target Verify is causal and uses full history, never the draft ring.
         # CPU qlengths are fixed per graph bucket; dynamic KV lengths and
         # block tables are device tensors with stable graph addresses.
         rows = context.spec_verify_rows
@@ -312,8 +297,6 @@ class Ascend310PAttentionMixin:
         ).contiguous()
         tables = context.block_tables
         if self._splitfuse_v2 is None:
-            # The scheduler reserves the entire prompt, but only the pages up
-            # to this prefill chunk's end are addressable by the legacy kernel.
             width = (context.max_seqlen_k + context.block_size - 1) // context.block_size
             tables = tables[:, :width]
         return qlens, context_lens, tables.to(dtype=torch.int32).contiguous()
@@ -391,7 +374,6 @@ class Ascend310PAttentionMixin:
         context = get_context()
         if context.is_prefill:
             # prefill 不参与 decode 图捕获：所有层共用一张最大预算缓冲。
-            # 输出被 o_proj 消费后才进入下一层，流顺序保证不会提前覆盖。
             key = (num_heads, head_dim, dtype, str(device))
             rows = max(int(bs), self._prefill_out_rows)
             buf = self._prefill_out.get(key)
@@ -404,7 +386,6 @@ class Ascend310PAttentionMixin:
                     # 极端情况下扩容：旧缓冲可能仍在 in-flight，保活到同步点。
                     self._prefill_out_retired.append(old)
             return buf[:bs]
-
         # decode：每个图桶/并发数一张固定缓冲，地址会被 NPUGraph 捕获，
         # 因此只增不减，绝不淘汰。桶数由 max_num_seqs 决定，天然有界。
         key = (bs, num_heads, head_dim, dtype, str(device))

@@ -1,5 +1,4 @@
 """CUDA GDN 多步递推：状态驻留寄存器，按验证行直接写入终态槽。"""
-
 import torch
 import triton
 import triton.language as tl
@@ -25,7 +24,6 @@ def _recurrent_kernel(Q, K, V, G, Beta, Cache, Carry, Initial, Out,
     if HAS_INITIAL:
         initial = tl.load(Initial + seq)
         state = tl.where(initial, state, 0.)
-    # 同一 CTA 保留一个 value 分片的所有 key 维状态。
     for row in range(ROWS):
         token = seq * ROWS + row
         q = tl.load(Q + token * QS0 + head * QS1 + kk * QS2, mask=kk < DK, other=0).to(tl.float32)
@@ -80,7 +78,6 @@ def _norm_kernel(X, Weight, Gate, Residual, Out, ResidualOut,
     if GEMMA:
         norm = norm * (1. + weight)
     else:
-        # HF GDN 的归一化、weight 乘法各在模型 dtype 处舍入。
         norm = norm.to(X.dtype.element_ty).to(tl.float32)
         norm = (norm * weight).to(X.dtype.element_ty).to(tl.float32)
         gate = tl.load(Gate + row * GS + cols, mask=cols < D, other=0).to(tl.float32)
@@ -95,7 +92,6 @@ def norm(x, weight, eps, *, residual=None, gate=None, activation="silu"):
     """Gemma 残差 RMSNorm / GDN 门控 RMSNorm，保留 HF 中间舍入顺序。"""
     d = x.shape[-1]
     flat = x.reshape(-1, d)
-    # 当前模型 head / hidden 的末维连续；其余 stride 可含 q/gate 间隙。
     if flat.stride(-1) != 1:
         flat = flat.contiguous()
     r = residual.reshape(-1, d) if residual is not None else flat

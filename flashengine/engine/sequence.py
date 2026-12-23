@@ -1,7 +1,6 @@
 from copy import copy
 from enum import Enum, auto
 from itertools import count
-
 from flashengine.sampling_params import SamplingParams
 
 
@@ -14,7 +13,6 @@ class SequenceStatus(Enum):
 class Sequence:
     block_size = 256
     counter = count()
-
     def __init__(self, token_ids: list[int], sampling_params = SamplingParams(),
                  lora_id: int = 0):
         self.seq_id = next(Sequence.counter)
@@ -23,7 +21,6 @@ class Sequence:
         self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
-        # 0 = 基座权重；1..max_loras = 适配器槽位（LoRAManager 注册时分配）。
         self.lora_id = lora_id
         self.num_cached_tokens = 0
         self.num_scheduled_tokens = 0
@@ -36,7 +33,6 @@ class Sequence:
         self.spec_cold = True
         self.draft_page_limit_reached = False
         self.draft_graph_limit_fallback = False
-        # 多模态音频请求：audio = {"mel", "valid_frames", "audio_span", "num_audio_tokens"}；
         # audio_embeds 是音频塔编码缓存（设备侧），分块 prefill 时只编码一次；
         # 带音频的序列跳过前缀缓存——占位 token 相同但音频特征不同，命中会读到别人的 KV。
         self.audio = None
@@ -56,50 +52,37 @@ class Sequence:
         self.top_k = sampling_params.top_k
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
-
     def __len__(self):
         return self.num_tokens
-
     def __getitem__(self, key):
         return self.token_ids[key]
-
     @property
     def is_finished(self):
         return self.status == SequenceStatus.FINISHED
-
     @property
     def num_completion_tokens(self):
         return self.num_tokens - self.num_prompt_tokens
-
     @property
     def completion_token_ids(self):
         return self.token_ids[self.num_prompt_tokens:]
-
     @property
     def num_blocks(self):
         return (self.num_tokens + self.block_size - 1) // self.block_size
-
     @property
     def last_block_num_tokens(self):
         return self.num_tokens - (self.num_blocks - 1) * self.block_size
-
     def block(self, i):
         assert 0 <= i < self.num_blocks
         return self.token_ids[i*self.block_size: (i+1)*self.block_size]
-
     def append_token(self, token_id: int):
         self.token_ids.append(token_id)
         self.last_token = token_id
         self.num_tokens += 1
-
     def __getstate__(self):
-        # TP workers need the same sequence identity, speculative lifecycle
-        # flags, and block/token history as the scheduler.
         state = self.__dict__.copy()
         state["audio"] = state["audio_embeds"] = None
         state["path_constraint"] = state["path_state"] = None
         return state
-
     def __setstate__(self, state):
         if isinstance(state, dict):
             self.__dict__.update(state)
@@ -116,7 +99,6 @@ class Sequence:
         else:
             self.token_ids = []
             self.last_token = last_state
-        # 音频仅在本 rank 数据处理；TP=1 是本能力的前置条件（config 已门控）。
         self.audio = None
         self.audio_embeds = None
         self.skip_prefix_cache = False

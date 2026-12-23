@@ -1,54 +1,27 @@
-"""统一运行配置与 Python API：离线生成、HTTP 服务与验收脚本共用同一份 JSON 配置。
-
-设计口径（与 `.merge_tmp/CONTRACT.md` 一致）：
-
-- 本模块 import 期**只依赖标准库**（json/math/os/pathlib/dataclasses/warnings），不导入
-  torch、transformers 或任何后端运行时；设备与引擎只在 :func:`create_engine` 里延迟导入。
-  这样 `scripts/framework.py`、`scripts/service_control.py` 等 host 工具可以在没有设备
-  运行时的机器上解析/展示配置。
-- 字段是主项目 ``flashengine.config.Config`` 的**超集子集**：只覆盖 Config 真实存在的
-  构造参数（见 :meth:`RuntimeSettings.engine_kwargs`），不确定的字段一律不进 kwargs。
-- 取值域只做「字符串/范围」前置校验；**目标模型 × 后端 × 量化 × 投机**的合法组合交给
-  ``flashengine.support_matrix.require_supported`` 与 ``Config.__post_init__`` 在构造引擎时
-  裁决，本模块不重复硬编码支持面（否则会随主项目能力演进漂移）。
-- 默认值保持主项目现状：``backend="auto"``、``precision="auto"``（跟随 hf config 的
-  dtype）、``enable_prefix_cache=True``；随包的 ``configs/*.json`` 才是具体档位示例。
-"""
-
+'统一运行配置与 Python API：离线生成、HTTP 服务与验收脚本共用同一份 JSON 配置。'
 from dataclasses import asdict, dataclass, fields
 import json
 import math
 import os
 from pathlib import Path
 import warnings
-
 from flashengine.config_schema import (
     BACKENDS, DTYPES, ENGINE_DEFAULTS, GREEDY_BACKENDS, LINEAR_BACKENDS,
     EngineConfigFields,
 )
 from flashengine.constraints import normalize_banned_words, resolve_constraint_words
-
 _D = ENGINE_DEFAULTS
 _ENGINE_FIELD_NAMES = frozenset(f.name for f in fields(EngineConfigFields))
-
 # 取值域：与 Config/后端保持一致。
 PRECISIONS = ("auto",) + DTYPES
 QUANTIZATIONS = ("none", "w8a8", "quark_w8a8")
 PA_GRAPH_UPDATES = ("auto", "0", "1")
-
-# precision → Config.dtype；auto 表示不传 dtype，让 Config/后端决定。
 PRECISION_DTYPES = {"auto": None, **{name: name for name in DTYPES}}
 
 
 @dataclass(frozen=True, slots=True)
 class RuntimeSettings:
-    """一份经过校验的统一运行设置（引擎字段 + 服务字段）。
-
-    frozen/slots 是刻意的：配置一旦被服务或压测使用就不该在运行期被改写，
-    命令行覆盖一律走 :meth:`load` 的 overrides。
-    """
-
-    # ---- 引擎字段（默认值统一来自 config_schema.ENGINE_DEFAULTS / Config）----
+    '一份经过校验的统一运行设置（引擎字段 + 服务字段）。'
     model: str = ""
     backend: str = _D["backend"]
     precision: str = "auto"
@@ -125,7 +98,6 @@ class RuntimeSettings:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"配置 {name} 必须为正整数")
-        # device_ids 之外的计数/预算类字段允许 0。
         for name in ("memory_budget_bytes", "device_memory_reserve_bytes",
                      "memory_workspace_bytes", "graph_memory_reserve_bytes",
                      "recurrent_prefix_cache_bytes", "recurrent_snapshot_stride", "hccl_port",
@@ -142,7 +114,6 @@ class RuntimeSettings:
                      "constraint_ignore_spaces", "enable_path_constraints", "enable_lora"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"配置 {name} 必须是 JSON 布尔值")
-        # frozen dataclass：归一化后的词库经 object.__setattr__ 回写。
         object.__setattr__(self, "banned_words", normalize_banned_words(self.banned_words))
         resolve_constraint_words(self.enable_constraints, self.banned_words,
                                  tensor_parallel_size=self.tensor_parallel_size,
@@ -195,14 +166,7 @@ class RuntimeSettings:
             )
 
     def _validate_block_size(self) -> None:
-        """KV 块大小按后端裁决；硬约束交给 Config/后端，这里只做前置提示。
-
-        主项目 Config 要求 2 的幂且 >=16：这是硬约束，直接失败。
-        - ascend310p：仅 64/128 可用，但后端 ``normalize_config`` 会自动调整并打印
-          一行提示（与 ``scripts/benchmark.py`` 的默认路径一致），所以这里不再告警。
-        - cuda：默认 flash-attn 分页内核要求 256 的倍数；``FLASHENGINE_CUDA_ATTENTION=
-          flashinfer`` 允许更小页，故只告警。
-        """
+        'KV 块大小按后端裁决；硬约束交给 Config/后端，这里只做前置提示。'
         size = self.kvcache_block_size
         if size < 16 or size & (size - 1):
             raise ValueError("kvcache_block_size 必须是 >=16 的 2 的幂（Config 硬约束）")
@@ -254,11 +218,7 @@ class RuntimeSettings:
         return data
 
     def apply_environment(self):
-        """在设备后端导入/初始化之前统一设置环境变量。
-
-        主项目 Config 也接受同名显式字段（作为覆盖），环境变量仍是 310P 算子选择与
-        图更新开关的权威入口，因此这里必须在 ``LLM(...)`` 之前调用。
-        """
+        '在设备后端导入/初始化之前统一设置环境变量。'
         os.environ["FLASHENGINE_BACKEND"] = self.backend
         os.environ["LITEQ_DECODE_LINEAR_BACKEND"] = self.decode_linear_backend
         os.environ["LITEQ_GREEDY_BACKEND"] = self.greedy_backend
@@ -266,12 +226,7 @@ class RuntimeSettings:
         os.environ["FLASHENGINE_ACLGRAPH_PA_UPDATE"] = self.pa_graph_update
 
     def engine_kwargs(self):
-        """只返回 ``flashengine.config.Config`` 真实存在的构造参数。
-
-        服务字段（host/port/采样/密钥环境变量）绝不进入引擎；``precision`` 映射成
-        ``dtype``（auto 表示不指定）；量化方式不传参——它以检查点元数据为准，
-        :func:`create_engine` 只做一致性告警。
-        """
+        '只返回 ``flashengine.config.Config`` 真实存在的构造参数。'
         engine_names = tuple(
             name for name in self.__dataclass_fields__
             if name in _ENGINE_FIELD_NAMES and name != "num_kvcache_blocks"
@@ -293,7 +248,6 @@ def create_engine(settings=None):
         raise ValueError("未指定本地模型目录：请通过 --config 的 model 字段或 --model 提供")
     settings.apply_environment()
     from flashengine import LLM
-
     engine = LLM(**settings.engine_kwargs())
     _warn_declared_quantization(settings, engine)
     return engine

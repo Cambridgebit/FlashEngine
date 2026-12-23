@@ -1,9 +1,6 @@
 """Graph metadata layout, blob storage and padding reset helpers."""
-
 from __future__ import annotations
-
 import torch
-
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
 
 
@@ -37,16 +34,9 @@ def refill_ids(t2d, m_idx, rows: int, k: int, ar_f=None, shift_idx=None):
 
 
 class MetaBlob:
-
     @staticmethod
     def _zeros(shape, dtype):
-        """锁页 CPU 缓冲；不可用时退回普通 CPU 内存。
-
-        310P 上 torch_npu ≥ 2.9 的 LazyInitAclops 会在首次 HCF（host-mapped）
-        分配时把 ACL_ALLOW_HF32 下发给驱动，而本机驱动/固件组合对该
-        compileopt 返回 500001，直接抛 RuntimeError。锁页只是 H2D 的加速手段，
-        退化后语义不变（拷贝照常同步完成）。
-        """
+        '锁页 CPU 缓冲；不可用时退回普通 CPU 内存。'
         try:
             return torch.zeros(shape, dtype=dtype, device='cpu', pin_memory=_PIN_MEMORY)
         except RuntimeError as exc:
@@ -55,7 +45,6 @@ class MetaBlob:
                 flush=True,
             )
             return torch.zeros(shape, dtype=dtype, device='cpu')
-
     def __init__(self, i64_segments, f32_segments, device):
         self.device = device
         self._i64_off, self._i64_size = {}, {}
@@ -72,21 +61,16 @@ class MetaBlob:
         self.f32 = self._zeros(pos, torch.float32)
         self._views = {}
         self._dev = {}
-
     def offset(self, name):
         return self._i64_off.get(name, self._f32_off.get(name))
-
     def has(self, name):
         return name in self._i64_off or name in self._f32_off
-
     def size(self, name):
         return self._i64_size.get(name, self._f32_size.get(name))
-
     def _slice(self, plane, name):
         if plane == 'i64':
             return self._i64_off[name], self._i64_size[name]
         return self._f32_off[name], self._f32_size[name]
-
     def _view(self, plane, name, shape=None, device=False):
         key = ("d" if device else "") + plane, name, shape
         v = self._views.get(key)
@@ -98,31 +82,23 @@ class MetaBlob:
                 v = v.view(*shape)
             self._views[key] = v
         return v
-
     def view_i64(self, name, shape=None):
         return self._view('i64', name, shape)
-
     def view_f32(self, name, shape=None):
         return self._view('f32', name, shape)
-
     def _device(self, plane):
         if self._dev.get(plane) is None:
             source = getattr(self, plane)
             self._dev[plane] = torch.zeros(source.numel(), dtype=source.dtype, device=self.device)
         return self._dev[plane]
-
     def device_i64(self):
         return self._device('i64')
-
     def device_f32(self):
         return self._device('f32')
-
     def device_view_i64(self, name, shape=None):
         return self._view('i64', name, shape, True)
-
     def device_view_f32(self, name, shape=None):
         return self._view('f32', name, shape, True)
-
     def h2d(self, non_blocking=True):
         self.device_i64().copy_(self.i64, non_blocking=non_blocking)
         self.device_f32().copy_(self.f32, non_blocking=non_blocking)

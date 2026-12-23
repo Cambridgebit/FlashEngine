@@ -2,15 +2,12 @@ import gc
 import os
 import pickle
 import time
-
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
-
 from flashengine.backends.graph import DecodeGraphPlan
 from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
-
 from flashengine.config import Config
 from flashengine.engine.graph_meta import (
     MetaBlob, bucket_for, decode_blob_layout, pad_decode_meta, spec_blob_layout,
@@ -39,7 +36,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
             if getattr(self, "_owns_process_group", False):
                 self.exit()
             else:
-                # 尚未获得进程组时，不触碰其他模型的上下文或后端运行时。
                 store_dir = getattr(self, "_store_dir", None)
                 self.__dict__.clear()
                 self._closed = True
@@ -71,7 +67,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                 if key.endswith("_s")
             )
             print(f"[FlashEngine][rank{self.rank}] startup stats: {stats}", flush=True)
-
         if self.world_size > 1:
             if self.backend.parallel_policy.transport == "socket":
                 dist.barrier()
@@ -96,8 +91,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         self.event = event
         self.backend = config.backend_impl
         # 权重构建/装载只依赖 config 声明的 rank/world_size；HCCL 进程组延后
-        # 到两 rank 都完成装载、进入 warmup 前再初始化，避免 rank1 还在导入
-        # torch_npu/flashengine 时 rank0 空等，并让两 rank 的磁盘读取错开。
         from flashengine.parallel.context import set_parallel_override
         set_parallel_override(rank, self.world_size)
         self.parallel = None
@@ -141,7 +134,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         self._df_target_graph_pages = (self._verify_policy.graph_pages
                                        or self._df_legacy_graph_pages)
         # 上下文分桶：块草稿稠密路径的缓冲宽度、以及传给分页注意力算子的上下文上界，
-        # 都按本批实际长度选桶。直接传整卡 max_model_len 会让 1.2K 的请求也按 32768 宽
         # 做 cat/repeat_interleave/softmax（实测每轮 516ms，2K 配置同样负载只要 170ms）。
         self._df_ctx_active = None
         self._df_ctx_width = 0
@@ -229,7 +221,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         W = self._max_num_blocks + 1
         self._pin_M, self._pin_W = M, W
         self._dblob = MetaBlob(*decode_blob_layout(M, W), device=self.device)
-
         stats = self.backend.memory_stats()
         self._memory_baseline = stats["allocated_bytes.all.current"]
         self._reserved_baseline = stats.get("reserved_bytes.all.current", self._memory_baseline)
@@ -265,7 +256,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         # Ascend 310P: 目标权重 NZ 转换异步下发，提前到草稿装载之前排队，让 NPU
         # 在 CPU 读取/转换草稿权重期间完成目标 NZ cast（隐藏进 pre-HCCL 等待）。
         # 草稿构造只共享目标 embed_tokens 与 lm_head.weight（ParallelLMHead 只
-        # 附加 weight_nz，不改 weight 数据），因此可提前。
         early_target_optimize = (
             self.backend.supports_early_target_optimize
             and os.environ.get("FLASHENGINE_EARLY_TARGET_OPTIMIZE", "1").strip().lower()
@@ -292,7 +282,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                 d = self.draft_config
                 self.draft_model.use_paged_kv = self.dflash_paged
                 self.draft_model.draft_ring = self._df_ring
-                # _build_fused_kv_buffers() 会跑一次 embed_tokens 前向（TP>1
                 # all_reduce），必须等 HCCL 进程组初始化后再调用（见下方）。
                 hd = getattr(d, "head_dim", d.hidden_size // d.num_attention_heads)
                 if not self.dflash_paged:
@@ -303,8 +292,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                     self.draft_model.ctx_k_cache = torch.zeros(ctx_shape, dtype=self.dtype)
                     self.draft_model.ctx_v_cache = torch.zeros(ctx_shape, dtype=self.dtype)
                 if self.dflash_paged and self._df_ring is not None:
-                    # Allocate the independent pool before target memory planning,
-                    # so its resident bytes are included in the memory budget.
                     draft_attns = [layer.self_attn for layer in self.draft_model.layers]
                     ring_layers = self.backend.allocate_kv_layers(
                         num_layers=len(draft_attns),
@@ -318,14 +305,11 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                     for attn, (key, value) in zip(draft_attns, ring_layers):
                         attn.k_cache, attn.v_cache = key, value
         self.startup_stats["draft_init_s"] = time.perf_counter() - draft_init_t0
-        # decode_roles=True 让后端按模块用途给 LinearBase 打标（供 selective 线性算子），
-        # 默认后端忽略该形参，行为与主项目现状一致。
         if not early_target_optimize:
             target_opt_t0 = time.perf_counter()
             weight_nz_count = self.backend.optimize_model_weights(
                 self.model, decode_roles=True)
             if self.config.is_moe:
-                # MoE 专家权重不走 LinearBase 路径（stacked [E,...] 参数），单独后处理。
                 weight_nz_count += self.backend.optimize_moe_weights(self.model)
             target_opt_s = time.perf_counter() - target_opt_t0
         draft_opt_t0 = time.perf_counter()
@@ -348,13 +332,10 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
 
 
     def _setup_features(self, config: Config, rank: int):
-        # ---- 多 LoRA：基座权重就位后再挂适配器栈 ----
         # 顺序要求：先 optimize_model_weights（310P 会把 Linear 权重转成 NZ），
-        # LoRA 才按最终形状切 B 行宽；hook 加在 Linear 输出上，与权重布局无关。
         self.lora = None
         if getattr(config, "enable_lora", False):
             from flashengine.lora import LoRAConfig, LoRAManager
-
             lora_cfg = LoRAConfig(
                 enabled=True,
                 max_loras=int(getattr(config, "max_loras", 8)),
@@ -403,7 +384,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                 constraint_tokenizer, config.banned_words,
                 vocab_size=config.model_config.vocab_size,
                 ignore_spaces=config.constraint_ignore_spaces,
-                # 严格模式把自然续写堵得更死，需要同时保证不产出非法 UTF-8（否则会输出乱码）。
                 utf8_safe=config.constraint_ignore_spaces)
             self._constraint_bias = self.word_filter.bias_matrix(
                 device=self.device, dtype=self.dtype)
@@ -414,7 +394,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
     def _setup_parallel(self, config: Config, rank: int):
         from flashengine.parallel.context import ParallelContext, clear_parallel_override
         # 两 rank 各自先完成目标/草稿权重装载，再共同加入 HCCL。rank0 可在
-        # rank1 导入期间直接开载，避免两 rank 同时缺页读同一批文件造成磁盘争用。
         sync_t0 = time.perf_counter()
         self.backend.synchronize()
         self.startup_stats["pre_hccl_sync_s"] = time.perf_counter() - sync_t0
@@ -479,7 +458,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
 
     def _capture_graphs(self, config: Config):
         # 图捕获前的算子数值守卫：后端用保留的 dummy 块跑单行 decode 对比候选算子，
-        # 未启用候选算子的后端返回 {"checked": False}，与主项目现状一致。
         validate_t0 = time.perf_counter()
         self.linear_validation = self.backend.validate_model_decode(self.model, config)
         self.startup_stats["linear_validation_s"] = time.perf_counter() - validate_t0
@@ -588,11 +566,7 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
 
 
     def _graph_runner_available(self) -> bool:
-        """图执行器是否真的能出图。
-
-        全桶失效时不再误报在用图；未实现可用性判定的执行器按「交出即在用」
-        处理，保持主项目原有判定不变。
-        """
+        '图执行器是否真的能出图。'
         runner = self.graph_runner
         if runner is None:
             return False
@@ -639,11 +613,7 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                 self.state_runtime.prefix_stats[key] = 0
 
     def _audit_precision(self, config) -> dict:
-        """精度审计：fp16_only 为真时严格审计，否则只记录不改变行为的默认值。
-
-        主项目支持 bf16/fp32 与 W8A8/Quark 反量化，默认不能按「必须全 FP16」审计，
-        故未开启 fp16_only 时只填 runtime_dtype/quantization 供运行快照读取。
-        """
+        '精度审计：fp16_only 为真时严格审计，否则只记录不改变行为的默认值。'
         if getattr(config, "fp16_only", False):
             from flashengine.validation import audit_fp16_parameters
             models = [self.model] + ([self.draft_model] if self.spec_enabled else [])
@@ -803,7 +773,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         except Exception as exc:
             print(f"[FlashEngine] Warning: device synchronization during shutdown failed: {exc}",
                   flush=True)
-
         reset_context()
         self.__dict__.clear()
         self._closed = True
@@ -873,7 +842,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         n = len(data)
         if n > len(self.shm.buf) - 4:
             raise ValueError("TP command exceeds shared-memory capacity")
-        # Do not overwrite a command before every worker has deserialized it.
         deadline = time.monotonic() + 120
         while any(event.is_set() for event in self.event):
             if time.monotonic() >= deadline:
@@ -915,8 +883,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         self.backend.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
         seq_len = min(max_num_batched_tokens, max_model_len)
-        # 预热长度上限（默认 4096：覆盖常规请求并省去 16K 形状的长编译/前向；
-        # 设 FLASHENGINE_WARMUP_TOKENS=0 回退历史 16K 全量预热）。
         warmup_tokens = int(os.environ.get("FLASHENGINE_WARMUP_TOKENS", "4096") or 0)
         if warmup_tokens > 0:
             seq_len = min(seq_len, warmup_tokens)
@@ -983,7 +949,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                     raise
             time.sleep(5)
         if self.world_size > 1:
-            # All ranks must reserve the same logical pages and dummy page ID.
             from dataclasses import replace
             from flashengine.parallel.collectives import min_int
             config.num_kvcache_blocks = min_int(config.num_kvcache_blocks, self.device, self.world_size)
@@ -1120,7 +1085,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         max_seqlen_k = 0
         slot_mapping = []
         block_tables = None
-        # 多模态：把各序列音频区间与本步 query 区间求交，压平成「扁平批行号 → 音频隐层」。
         audio_embeds = None
         audio_slots: list[int] = []
         flat_offset = 0
@@ -1390,10 +1354,8 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
             return self.model.compute_logits(
                 self._model_forward(input_ids, positions, audio_embeds, audio_slots)
             ), False
-
         bs = input_ids.size(0)
         gv = self.graph_vars
-
         graph_bs = bucket_for(self.graph_bs, bs)
         if graph_bs is None:
             self.decode_graph_stats["fallback"] += 1
@@ -1405,7 +1367,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
             return self.model.compute_logits(
                 self._model_forward(input_ids, positions, audio_embeds, audio_slots)
             ), False
-
         self._dblob.h2d()
         greedy = self._decode_batch_greedy and graph_bs in self.decode_greedy_graphs
         graphs = self.decode_greedy_graphs if greedy else self.graphs
@@ -1420,14 +1381,8 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         return self.model.compute_logits(gv["outputs"][:bs]), False
 
     def _set_lora_indices(self, seqs, is_prefill: bool, num_rows: int) -> None:
-        """按本步批组成铺开逐 token 的适配器下标（0 = 基座）。
-
-        prefill 用每条序列本步调度的 token 数展开，decode 每条序列一行；行数
-        与本次前向的 input_ids 对齐（图路径回落 eager 时可能带 padding 行，
-        补 0 让 padding 走基座权重，不污染真实序列）。
-        """
+        '按本步批组成铺开逐 token 的适配器下标（0 = 基座）。'
         from flashengine.lora import clear_active_mask, set_active_mask
-
         if self.lora is None:
             return
         if not any(getattr(seq, "lora_id", 0) for seq in seqs):
@@ -1457,7 +1412,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                     if sampled:
                         token_ids = self._readback_tokens(result)
                     else:
-                        # greedy 批不必准备采样参数，采样入口内部直接走后端 argmax。
                         token_ids = self._sample_logits(result, seqs)
                 else:
                     token_ids = None
@@ -1497,13 +1451,7 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         return token_ids
 
     def _sample_logits(self, logits, seqs, is_prefill: bool = False, prepared=None):
-        """统一采样入口：整批 greedy 直接走后端 argmax 读回。
-
-        greedy 快路径不排序、不生成随机数、也不准备采样参数；只有需要随机采样时
-        才准备参数。图内采样仍由图本身产出 token_id，不经过这里。
-        开启禁词约束时，先按各序列当前状态在 logits 上加偏置；状态的推进交给引擎在
-        提交之后按真实 token 历史回填（提交会被 EOS/窗口截断，必须以后者为准）。
-        """
+        '统一采样入口：整批 greedy 直接走后端 argmax 读回。'
         if self.word_filter is not None:
             if logits.dim() != 2 or logits.shape[0] != len(seqs):
                 # 绝不静默放行：形状对不上说明这条路径没走掩码（图内采样/TP gather 等）。
@@ -1521,7 +1469,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         """按需扩容的打包位图缓冲（int32，vocab/32 个字）。"""
         if self._path_bitmask is None or self._path_bitmask_rows < rows:
             from flashengine.structured.bitmask import BitmaskApplier
-
             self._path_bitmask_rows = max(rows, self._path_bitmask_rows)
             self._path_bitmask = BitmaskApplier(
                 self._path_bitmask_rows,
@@ -1531,12 +1478,7 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         return self._path_bitmask
 
     def _apply_path_masks(self, logits, seqs):
-        """按结构化约束状态落掩码：vLLM 口径的 int32 打包位图 + 图外 apply。
-
-        位图在主机侧按状态填好（每状态缓存），一次 H2D；CUDA 用 Triton kernel 把不允许
-        的位置写 -inf，其它后端退回 torch 展开。掩码/采样都在图外——图内采样开启时这条
-        路径根本走不到（config.enable_path_constraints 会关掉图内采样）。
-        """
+        '按结构化约束状态落掩码：vLLM 口径的 int32 打包位图 + 图外 apply。'
         if logits.dim() != 2 or logits.shape[0] != len(seqs):
             raise RuntimeError(
                 f"结构化约束要求 [请求数, 词表] 的 logits，收到 {tuple(logits.shape)}；"
@@ -1564,12 +1506,7 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         return applier.apply(logits, len(rows))
 
     def _apply_spec_path_masks(self, logits, seqs, draft_tokens):
-        """投机 verify 的多行掩码：行 j = 已提交前缀再吃掉 d1..d{j-1}。
-
-        状态不可变，所以"乐观推进"不需要 rollback：推演出来的行状态用完即弃，真正提交
-        后由 `_sync_path_states` 用真实 token 推进。行数 = len(seqs) * (k+1)，与
-        verify logits 的行序（按序列连续、每序列 0..k）一致。
-        """
+        '投机 verify 的多行掩码：行 j = 已提交前缀再吃掉 d1..d{j-1}。'
         k = self.config.spec_num_tokens
         rows_per_seq = k + 1
         if logits.shape[0] != len(seqs) * rows_per_seq:
@@ -1693,7 +1630,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                 self.draft_prefix_cache.save_ring_aux(seq, pending[:end - start], start)
             elif end // self.block_size > start // self.block_size:
                 # Accepted auxiliary rows must become draft KV before the
-                # shared physical page can be published to another request.
                 positions = torch.arange(start, end, dtype=torch.int64, device=self.device)
                 slot = self.block_draft_state.slots[seq.seq_id]
                 if self.dflash_paged:
@@ -1709,8 +1645,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                         self.save_dflash_prefix_snapshots([seq])
                     finally:
                         seq.num_scheduled_tokens = old
-        # GDN checkpoints must be taken from the exact accepted row, before
-        # another verify batch overwrites scratch. See commit_verify_prefix.
         if self.state_runtime is not None:
             self.state_runtime.commit_verify_prefix(seq, start, end)
 
@@ -1721,9 +1655,6 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
 
     def save_dflash_prefix_snapshots(self, seqs: list[Sequence]) -> None:
         self.draft_prefix_cache.save_dense(seqs)
-
-    def _restore_dflash_prefix(self, seq: Sequence, slot: int) -> None:
-        self.draft_prefix_cache.restore(seq, slot)
 
     def _prefill_profile_mark(self, name, start):
         self.backend.synchronize()
