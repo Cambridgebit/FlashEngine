@@ -1,6 +1,6 @@
+"""Ascend 310P（Atlas 300I / 200I）后端装配、设备生命周期与 RoPE。"""
 
 import os
-import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -8,203 +8,20 @@ from contextlib import contextmanager
 import torch
 import torch.nn.functional as F
 
-from .base import BackendBase, VerifyAttentionPolicy
-from flashengine.utils.pinned import PIN_MEMORY as _PIN_MEMORY
-
-_npu = None
-_vllm_import_thread = None
-
-_COMPRESSED_MASK_SEQ_LEN = 2048
-_MASK_TYPE_NORM_COMPRESS_SELF_ATTENTION = 3
-_MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION = 5
-_PAGED_ATTENTION_COMPRESSED_MASK_VALUE = -10000.0
-
-# ---- 按长度缓存的掩码/缓冲上限（防止长测中随“见过的序列长度”无限累积） ----
-# 310P 上每个新长度都会生成一份 O(L²) 因果掩码（L=20k、fp16 单份约 762MiB），
-# 旧实现只增不减：长测里出现几十~几百个不同长度后可累积到数十 GB，把统存
-# 池推到 90%+（停止/重启才归还）。策略：
-#   1) 掩码长度按 _MASK_LEN_BUCKET 向上取整做键——因果掩码的左上角子矩阵性质
-#      保证“更大的掩码”对更短序列完全等价（批量内多序列本就共用按最大长度
-#      构造的掩码），取整只提高同桶复用、不改变数值；
-#   2) 每个缓存池按字节做 LRU 上限，仅当超预算时淘汰最久未用项。
-# 稳态命中率不受影响（同一批内 36 层复用同一份掩码），内存封顶为常量级。
-_MASK_LEN_BUCKET = 1024
-_MASK_CACHE_BYTES = 2 << 30            # _nd_mask / _nz_mask 每池上限 2 GiB
-_DFLASH_MASK_CACHE_BYTES = 64 << 20    # 草稿 non-causal 掩码池上限
-_ROPE_BUFFER_CACHE_BYTES = 64 << 20    # RoPE cos/sin 复用缓冲池上限
-
-
-def _bucket_mask_len(max_seq_len: int) -> int:
-    step = _MASK_LEN_BUCKET
-    return max(step, ((max_seq_len + step - 1) // step) * step)
-
-
-def _tensor_bytes(value) -> int:
-    if isinstance(value, tuple):
-        return sum(_tensor_bytes(item) for item in value)
-    numel = getattr(value, "numel", None)
-    if numel is None:
-        return 0
-    return value.numel() * value.element_size()
-
-
-def _lru_get(cache: "OrderedDict", key):
-    value = cache.get(key)
-    if value is not None:
-        cache.move_to_end(key)
-    return value
-
-
-def _is_capturing() -> bool:
-    """当前是否处于图捕获（NPU 或 CUDA）。"""
-    for mod in (getattr(torch, "npu", None), getattr(torch, "cuda", None)):
-        fn = getattr(mod, "is_current_stream_capturing", None) if mod is not None else None
-        if fn is None:
-            continue
-        try:
-            if fn():
-                return True
-        except Exception:
-            continue
-    return False
-
-
-def _lru_put(cache: "OrderedDict", key, value, max_bytes: int,
-             pinned=None) -> None:
-    cache[key] = value
-    cache.move_to_end(key)
-    # 捕获期不能同步设备，也不做淘汰：桶数有限，捕获结束后的正常调用再收缩。
-    if _is_capturing():
-        return
-    total = sum(_tensor_bytes(item) for item in cache.values())
-    dropped = []
-    while total > max_bytes and len(cache) > 1:
-        # 图捕获引用过的 buffer 地址已被烧进 NPUGraph，淘汰会让回放读写
-        # 已释放/复用的显存（表现为固定 canary 从 OK 变成 !OK，随后整段
-        # 乱码）。这类 key 永久钉住，只淘汰未参与捕获的 prefill 临时项。
-        victim = next((k for k in cache if pinned is None or k not in pinned), None)
-        if victim is None:
-            break
-        item = cache.pop(victim)
-        total -= _tensor_bytes(item)
-        dropped.append(item)
-    if not dropped:
-        return
-    # 被淘汰的张量可能仍被尚未完成的异步算子引用。先保活到同步点，再释放；
-    # 直接丢弃会让 NPU 缓存的显存被下一次分配复用。
-    try:
-        synchronize = getattr(getattr(torch, "npu", None), "synchronize", None)
-        if synchronize is not None:
-            synchronize()
-    except Exception:
-        pass
-    dropped.clear()
-
-_REQUIRED_OPS = (
-    "_npu_reshape_and_cache",
-    "_npu_paged_attention",
-    "_npu_flash_attention",
-    "npu_rms_norm",
-    "npu_add_rms_norm",
-    "npu_swiglu",
+from flashengine.backends.ascend310p import common as _ascend_common
+from flashengine.backends.ascend310p.attention import Ascend310PAttentionMixin
+from flashengine.backends.ascend310p.common import (
+    _ROPE_BUFFER_CACHE_BYTES, _acl_format_nz, _host_positions_kwarg,
+    _is_capturing, _lru_get, _lru_put, _tensor_bytes, _torch_npu,
 )
+from flashengine.backends.ascend310p.moe import Ascend310PMoEMixin
+from flashengine.backends.ascend310p.quant import Ascend310PQuantMixin
+from flashengine.backends.base import BackendBase
 
 
-def _start_vllm_gemm_import():
-    """后台线程导入 vllm_ascend，注册 torch.ops.vllm.unquantized_gemm。
-
-    导入 vllm/vllm_ascend 全套在 310P 板上实测约 6s，同步执行会直接阻塞启动；
-    放到后台与权重加载（20s 量级）重叠，GEMM 算子在首次使用时惰性解析。
-    未安装 / 导入失败时静默回退 torch（与旧行为一致）；环境变量
-    FLASHENGINE_VLLM_GEMM=0 可完全跳过该导入。
-    """
-    global _vllm_import_thread
-    if _vllm_import_thread is not None:
-        return _vllm_import_thread
-    if os.environ.get("FLASHENGINE_VLLM_GEMM", "auto").strip().lower() in (
-            "0", "off", "false"):
-        return None
-
-    def _load():
-        try:
-            import vllm_ascend.ops.linear  # noqa: F401
-        except ImportError:
-            pass
-        except Exception as exc:  # noqa: BLE001 -- 仅是可选 GEMM，失败不影响引擎
-            print("[FlashEngine] vllm_ascend GEMM import failed "
-                  f"(falling back to torch): {exc}", flush=True)
-
-    _vllm_import_thread = threading.Thread(
-        target=_load, name="flashengine-vllm-gemm-import", daemon=True)
-    _vllm_import_thread.start()
-    return _vllm_import_thread
-
-
-def _torch_npu():
-    global _npu
-    if _npu is None:
-        try:
-            import torch_npu
-        except ImportError as e:
-            raise RuntimeError(
-                "missing torch_npu: ascend310p needs torch_npu/CANN "
-                "(torch-npu==2.10.0.post4 / CANN 9.1.0)"
-            ) from e
-        missing = [op for op in _REQUIRED_OPS if not hasattr(torch_npu, op)]
-        if missing:
-            raise RuntimeError(
-                "torch_npu missing required ops: " + ", ".join(missing)
-                + " -- upgrade torch_npu/CANN (torch-npu==2.10.0.post4 / CANN 9.1.0)"
-            )
-        _start_vllm_gemm_import()
-        _npu = torch_npu
-    return _npu
-
-
-def _acl_format_nz():
-    tn = _torch_npu()
-    acl_format = getattr(tn, "ACL_FORMAT_FRACTAL_NZ", 29)
-    try:
-        from torch_npu.utils import ACL_FORMAT_FRACTAL_NZ as acl_format
-    except Exception:
-        pass
-    return acl_format
-
-
-def _acl_format_nd():
-    tn = _torch_npu()
-    acl_format = getattr(tn, "ACL_FORMAT_ND", 2)
-    try:
-        from torch_npu.utils import ACL_FORMAT_ND as acl_format
-    except Exception:
-        pass
-    return acl_format
-
-
-def _host_positions_kwarg(host_positions):
-    """host_positions 的 set_context 关键字（Context 尚未提供该字段时降级为空）。"""
-    try:
-        from dataclasses import fields
-
-        from flashengine.utils.context import Context
-
-        if any(field.name == "host_positions" for field in fields(Context)):
-            return {"host_positions": host_positions}
-    except Exception:
-        pass
-    return {}
-
-
-# 模块名后缀 → 线性层用途标签（linear_for_role 的 selective 分派依据）。
-_LINEAR_ROLE_BY_SUFFIX = {
-    "qkv_proj": "qkv",
-    "o_proj": "o",
-    "down_proj": "down",
-    "gate_up_proj": "gate_up",
-}
-
-
-class Ascend310PBackend(BackendBase):
+class Ascend310PBackend(
+    Ascend310PAttentionMixin, Ascend310PMoEMixin, Ascend310PQuantMixin, BackendBase,
+):
 
     name = "ascend310p"
     dist_name = "hccl"
@@ -306,12 +123,8 @@ class Ascend310PBackend(BackendBase):
             )
 
     def __init__(self):
-        _prof = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
-        _t0 = time.perf_counter()
         tn = _torch_npu()
-        _t1 = time.perf_counter()
         self._setup_runtime()
-        _t2 = time.perf_counter()
         self._nz_mask = OrderedDict()
         self._nd_mask = OrderedDict()
         self._dflash_mask = OrderedDict()
@@ -456,7 +269,7 @@ class Ascend310PBackend(BackendBase):
     def _gemm_op(self):
         """取 vllm_ascend 的 unquantized_gemm（后台导入完成后解析一次）。"""
         if not self._gemm_op_resolved:
-            thread = _vllm_import_thread
+            thread = _ascend_common._vllm_import_thread
             if thread is not None:
                 thread.join(timeout=120)
             vllm_ops = getattr(torch.ops, "vllm", None)
@@ -607,436 +420,26 @@ class Ascend310PBackend(BackendBase):
               flush=True)
         return dict(self.linear_validation)
 
-    def optimize_model_weights(self, model, decode_roles: bool = False) -> int:
-        from flashengine.layers.embed_head import ParallelLMHead
-        from flashengine.layers.linear import LinearBase
 
-        tn = _torch_npu()
-        acl_format = _acl_format_nz()
-        converted = 0
-        for name, module in model.named_modules():
-            if isinstance(module, ParallelLMHead):
-                weight = module.weight.detach()
-                if weight.ndim >= 2 and min(weight.shape[-2:]) > 1:
-                    module.weight_nz = tn.npu_format_cast(weight, acl_format)
-                    converted += 1
-                continue
-            scheme = getattr(module, "quant_scheme_name", None)
-            if scheme is not None:
-                # W8A8 量化线性：int8 权重转置 + NZ、尺度展开、激活尺度预计算。
-                self.prepare_quant_linear(module, scheme)
-                converted += 1
-                continue
-            if isinstance(module, LinearBase):
-                # 按模块名后缀打用途标签，供 linear_for_role 的 selective 分派；
-                # 未开 decode_roles 时统一 generic（= 落后端默认路径）。
-                module.linear_role = (
-                    _LINEAR_ROLE_BY_SUFFIX.get(name.rsplit(".", 1)[-1], "generic")
-                    if decode_roles else "generic"
-                )
-                weight = module.weight.data
-                if (weight.dtype != torch.float32 and weight.ndim >= 2
-                        and min(weight.shape[-2:]) > 1):
-                    module.weight.data = tn.npu_format_cast(weight, acl_format)
-                    converted += 1
-        return converted
-
-    def optimize_block_draft_weights(self, draft_model, target_lm_head) -> int:
-        tn = _torch_npu()
-        acl_format = _acl_format_nz()
-        converted = 0
-        fused = getattr(draft_model, "_fused_kv_weight", None)
-        if fused is not None and fused.ndim == 2:
-            draft_model._fused_kv_weight = tn.npu_format_cast(fused, acl_format)
-            converted += 1
-        markov = getattr(draft_model, "markov_head", None)
-        if markov is not None:
-            markov.markov_w2.weight_nz = tn.npu_format_cast(
-                markov.markov_w2.weight, acl_format)
-            converted += 1
-        lm_weight = getattr(target_lm_head, "weight_nz", None)
-        if draft_model.lm_head_weight is not target_lm_head.weight:
-            draft_model.lm_head_weight_nz = tn.npu_format_cast(
-                draft_model.lm_head_weight, acl_format)
-            converted += 1
-        elif lm_weight is not None:
-            draft_model.lm_head_weight_nz = lm_weight
-        return converted
 
     # ---- MoE（Qwen3-30B-A3B）算子 ----
     # 对齐 vLLM-Ascend _310p/fused_moe：gating_top_k_softmax（fp16 ND，单次 ≤1024
     # token 分块）→ mor_init_routing_v2 → grouped_matmul + swiglu → token_unpermute。
     _MOE_GATING_MAX_TOKENS = 1024
 
-    def _require_moe_ops(self):
-        if getattr(self, "_moe_ops_ok", False):
-            return
-        tn = _torch_npu()
-        required = (
-            "npu_moe_gating_top_k_softmax",
-            "npu_moe_init_routing_v2",
-            "npu_grouped_matmul",
-            "npu_moe_token_unpermute",
-        )
-        missing = [op for op in required if not hasattr(tn, op)]
-        if missing:
-            raise RuntimeError(
-                "ascend310p MoE requires torch_npu ops: " + ", ".join(missing)
-                + " (upgrade torch_npu/CANN)."
-            )
-        self._moe_ops_ok = True
 
-    def moe_router(self, router_logits, top_k: int, renormalize: bool):
-        self._require_moe_ops()
-        tn = _torch_npu()
-        # npu_moe_gating_top_k_softmax 仅支持 fp16 + ND（gate 输出可能是 NZ）。
-        logits = router_logits.to(torch.float16).contiguous()
-        if logits.shape[0] > self._MOE_GATING_MAX_TOKENS:
-            chunks = logits.split(self._MOE_GATING_MAX_TOKENS, dim=0)
-            results = [tn.npu_moe_gating_top_k_softmax(c, k=top_k) for c in chunks]
-            topk_weights = torch.cat([r[0] for r in results], dim=0)
-            topk_ids = torch.cat([r[1] for r in results], dim=0)
-        else:
-            topk_weights, topk_ids, _ = tn.npu_moe_gating_top_k_softmax(logits, k=top_k)
-        if renormalize:
-            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-        return topk_weights.to(router_logits.dtype), topk_ids.to(torch.int32)
 
-    def fused_moe(self, hidden_states, w13_weight, w2_weight, topk_weights, topk_ids,
-                  w13_scale=None, w2_scale=None):
-        self._require_moe_ops()
-        if w13_scale is not None:
-            return self._fused_moe_w8a8(
-                hidden_states, w13_weight, w2_weight, topk_weights, topk_ids,
-                w13_scale, w2_scale,
-            )
-        tn = _torch_npu()
-        hidden_states = hidden_states.contiguous()
-        num_tokens = hidden_states.shape[0]
-        num_experts = w13_weight.shape[0]
-        top_k = topk_ids.shape[-1]
-        topk_weights = topk_weights.to(hidden_states.dtype)
-        topk_ids = topk_ids.to(torch.int32)
-        # 专家权重已在 optimize_moe_weights 里预转置为 [E, H, N] + NZ，故 gmm 不再转置。
-        sorted_hs, expanded_row_idx, expert_tokens, _ = tn.npu_moe_init_routing_v2(
-            hidden_states,
-            topk_ids,
-            active_num=num_tokens * top_k,
-            expert_num=num_experts,
-            drop_pad_mode=0,
-            active_expert_range=[0, num_experts],
-            quant_mode=-1,
-            row_idx_type=0,
-        )
-        group_list = expert_tokens.to(torch.int64)
-        gate_up = tn.npu_grouped_matmul(
-            x=[sorted_hs], weight=[w13_weight], split_item=2,
-            group_list_type=0, group_type=0, group_list=group_list)[0]
-        gate_up = tn.npu_swiglu(gate_up)
-        projected = tn.npu_grouped_matmul(
-            x=[gate_up], weight=[w2_weight], split_item=2,
-            group_list_type=0, group_type=0, group_list=group_list)[0]
-        return tn.npu_moe_token_unpermute(
-            permuted_tokens=projected,
-            sorted_indices=expanded_row_idx.abs(),
-            probs=topk_weights,
-        )
 
-    def _fused_moe_w8a8(self, hidden_states, w13_weight, w2_weight,
-                        topk_weights, topk_ids, w13_scale, w2_scale):
-        """W8A8_DYNAMIC 专家前向：量化 grouped matmul + dequant（pertoken 激活量化）。"""
-        tn = _torch_npu()
-        if not hasattr(tn, "npu_quant_grouped_matmul_dequant"):
-            raise RuntimeError(
-                "W8A8 MoE requires torch_npu.npu_quant_grouped_matmul_dequant "
-                "(upgrade torch_npu/CANN)."
-            )
-        hidden_states = hidden_states.contiguous()
-        num_tokens = hidden_states.shape[0]
-        num_experts = w13_weight.shape[0]
-        top_k = topk_ids.shape[-1]
-        topk_weights = topk_weights.to(hidden_states.dtype)
-        topk_ids = topk_ids.to(torch.int32)
-        sorted_hs, expanded_row_idx, expert_tokens, _ = tn.npu_moe_init_routing_v2(
-            hidden_states,
-            topk_ids,
-            active_num=num_tokens * top_k,
-            expert_num=num_experts,
-            drop_pad_mode=0,
-            active_expert_range=[0, num_experts],
-            quant_mode=-1,
-            row_idx_type=0,
-        )
-        # init_routing / swiglu 可能输出 FRACTAL_NZ 内部格式；分组量化矩阵乘
-        # （内部 lower 到 QuantBatchMatmulV3）要求激活为 ND——否则 token 数 >1
-        # 时 tiling 直接 aicore 异常（507015）。已是 ND 时为元数据操作。
-        sorted_hs = tn.npu_format_cast(sorted_hs, _acl_format_nd())
-        group_list = expert_tokens.to(torch.int64)
-        gate_up = tn.npu_quant_grouped_matmul_dequant(
-            x=sorted_hs, quantized_weight=w13_weight, weight_scale=w13_scale,
-            group_list=group_list, quant_mode="pertoken")
-        gate_up = tn.npu_swiglu(gate_up)
-        gate_up = tn.npu_format_cast(gate_up, _acl_format_nd())
-        projected = tn.npu_quant_grouped_matmul_dequant(
-            x=gate_up, quantized_weight=w2_weight, weight_scale=w2_scale,
-            group_list=group_list, quant_mode="pertoken")
-        return tn.npu_moe_token_unpermute(
-            permuted_tokens=projected,
-            sorted_indices=expanded_row_idx.abs(),
-            probs=topk_weights,
-        )
 
-    def optimize_moe_weights(self, model) -> int:
-        """专家权重的 310P 后处理：fp16 = transpose+NZ；W8A8 = NZ 权重 + 尺度展平。"""
-        tn = _torch_npu()
-        acl_format = _acl_format_nz()
-        converted = 0
-        for module in model.modules():
-            if not getattr(module, "is_moe_experts", False):
-                continue
-            if getattr(module, "quantized", False):
-                module.w13_weight.data = tn.npu_format_cast(module.w13_weight.data, acl_format)
-                module.w2_weight.data = tn.npu_format_cast(module.w2_weight.data, acl_format)
-                module.w13_weight_scale.data = module.w13_weight_scale.data.reshape(
-                    module.w13_weight_scale.shape[0], -1)
-                module.w2_weight_scale.data = module.w2_weight_scale.data.reshape(
-                    module.w2_weight_scale.shape[0], -1)
-                module.w13_weight_offset.data = module.w13_weight_offset.data.reshape(
-                    module.w13_weight_offset.shape[0], -1)
-                module.w2_weight_offset.data = module.w2_weight_offset.data.reshape(
-                    module.w2_weight_offset.shape[0], -1)
-            else:
-                w13 = module.w13_weight.data.transpose(1, 2).contiguous()
-                module.w13_weight.data = tn.npu_format_cast(w13, acl_format)
-                w2 = module.w2_weight.data.transpose(1, 2).contiguous()
-                module.w2_weight.data = tn.npu_format_cast(w2, acl_format)
-            converted += 2
-        return converted
 
     # ---- W8A8 int8 量化（对齐 vLLM-Ascend 310P w8a8_static / w8a8_dynamic）----
-    def prepare_quant_linear(self, module, scheme: str) -> None:
-        tn = _torch_npu()
-        acl_format = _acl_format_nz()
-        if scheme == "W8A8":
-            expanding = module.weight.data.shape[1]
-            module.aclnn_input_scale = module.input_scale.data.repeat(expanding)
-            module.aclnn_input_scale_reciprocal = 1.0 / module.aclnn_input_scale
-            module.aclnn_input_offset = module.input_offset.data.repeat(expanding).to(
-                module.aclnn_input_scale.dtype)
-            module.weight.data = tn.npu_format_cast(
-                module.weight.data, acl_format).transpose(0, 1)
-            module.weight_scale.data = module.weight_scale.data.flatten()
-            module.weight_offset.data = module.weight_offset.data.flatten()
-            # npu_quant_matmul 的 int64 尺度必须由 npu_trans_quant_param 生成；
-            # 直接位拼 float32 会引入偏差（长上下文会退化成重复 token）。
-            module.aclnn_deq_scale = tn.npu_trans_quant_param(
-                module.deq_scale.data.to(torch.float32))
-        else:
-            module.weight.data = tn.npu_format_cast(
-                module.weight.data, acl_format).transpose(0, 1)
-            module.weight_scale.data = module.weight_scale.data.flatten()
-            module.weight_offset.data = module.weight_offset.data.flatten()
 
-    def quant_linear_static(self, x, weight, deq_scale, quant_bias,
-                            input_scale, input_scale_reciprocal, input_offset,
-                            out_dtype, bias):
-        tn = _torch_npu()
-        # 前置融合算子（rms_norm/add_rms_norm 等）可能输出 FRACTAL_NZ 内部格式，
-        # 而 npu_quant_matmul 的 x1 必须是 ND——否则图捕获/多批解码时
-        # QuantBatchMatmulV3 tiling 直接 aicore 异常（507015，异步不可恢复）。
-        # 已是 ND 时 npu_format_cast 为元数据操作。
-        x = tn.npu_format_cast(x, _acl_format_nd())
-        if x.dtype != torch.int8:
-            x = tn.npu_quantize(
-                x.contiguous(), input_scale_reciprocal, input_offset,
-                torch.qint8, -1, False)
-            # npu_quantize 的输出格式在图捕获期可能被判为 NZ 内部格式，而
-            # npu_quant_matmul 的 x1 必须 ND（QuantBatchMatmulV3 tiling 拒绝）。
-            x = tn.npu_format_cast(x, _acl_format_nd())
-        return tn.npu_quant_matmul(
-            x, weight, deq_scale, bias=quant_bias, output_dtype=out_dtype)
 
-    def quant_linear_dynamic(self, x, weight, weight_scale, out_dtype, bias):
-        tn = _torch_npu()
-        # 同上：动态量化路径的激活同样须为 ND。
-        x = tn.npu_format_cast(x, _acl_format_nd())
-        quantized_x, pertoken_scale = tn.npu_dynamic_quant(x.contiguous())
-        quantized_x = tn.npu_format_cast(quantized_x, _acl_format_nd())
-        squeeze = False
-        if pertoken_scale.dim() == 2:
-            squeeze = True
-            quantized_x = quantized_x.squeeze(dim=1)
-            pertoken_scale = pertoken_scale.squeeze(dim=1)
-        out = tn.npu_quant_matmul(
-            quantized_x, weight, weight_scale,
-            pertoken_scale=pertoken_scale, bias=bias, output_dtype=out_dtype)
-        if squeeze:
-            out = out.unsqueeze(dim=1)
-        return out
 
-    def _dflash_noncausal_mask(self, query_tokens: int, max_seq_len: int, device):
-        cache = self._dflash_mask
-        key = (query_tokens, max_seq_len, str(device), self._splitfuse_v2 is not None)
-        if _is_capturing() or self._graph_context():
-            self._dflash_mask_pinned.add(key)
-        mask = _lru_get(cache, key)
-        if mask is not None:
-            return mask
-        if self._splitfuse_v2 is not None:
-            mask = torch.zeros(
-                (_COMPRESSED_MASK_SEQ_LEN, _COMPRESSED_MASK_SEQ_LEN),
-                dtype=torch.float16,
-                device=device,
-            )
-        else:
-            mask_nd = torch.zeros(
-                (query_tokens, max_seq_len), dtype=torch.float16, device=device
-            )
-            mask = self._nd_to_nz_spec(mask_nd)
-        _lru_put(cache, key, mask, _DFLASH_MASK_CACHE_BYTES,
-                 pinned=self._dflash_mask_pinned)
-        return mask
 
-    def dflash_legacy_page_limit(self, page_size, causal, window):
-        if not causal and window is None and self._splitfuse_v2 is not None:
-            return None
-        # Conservative bound for the legacy 310P kernel. The validated window
-        # is independent of the model's positional limit and the size of its KV pool.
-        return min(4096, 65536 // page_size)
 
-    def prepare_dflash_paged_window(
-        self, block_tables, lengths, rows, page_size, pad_block, causal, window,
-        device, buffers=None, *, graph_pages=None,
-    ):
-        # Keep the first partial page and mask its expired keys per query row.
-        # The query's RoPE positions still refer to the original logical sequence.
-        limit = self.dflash_legacy_page_limit(page_size, causal, window)
-        starts = (torch.zeros_like(lengths) if window is None else
-                  (lengths - rows - window + 1).clamp_min(0) // page_size)
-        rel_lengths = lengths - starts * page_size
-        needed = (int(rel_lengths.max()) + page_size - 1) // page_size
-        width_pages = needed if graph_pages is None else min(graph_pages, block_tables.size(1))
-        if graph_pages is not None and window is not None:
-            width_pages = min(width_pages, (window + rows + 2 * page_size - 3) // page_size)
-        if (not 0 < needed <= width_pages <= limit
-                or bool((lengths < rows).any())
-                or bool((lengths > block_tables.size(1) * page_size).any())):
-            raise ValueError(
-                f"Invalid legacy DFlash metadata: need {needed} pages, "
-                f"table width {width_pages}, limit {limit}, query rows {rows}"
-            )
-        cols = torch.arange(width_pages, device="cpu") + starts[:, None]
-        valid_pages = (cols < block_tables.size(1)) & (
-            (cols - starts[:, None]) * page_size < rel_lengths[:, None])
-        table = block_tables.gather(1, cols.clamp_max(block_tables.size(1) - 1))
-        table = table.masked_fill(~valid_pages, pad_block).to(torch.int32)
-        width = width_pages * page_size
-        static_mask = not causal and window is None
-        mask_cache = getattr(self, "_draft_window_mask_keys", None)
-        if mask_cache is None:
-            mask_cache = self._draft_window_mask_keys = {}
-        if static_mask:
-            mask = (buffers[2] if buffers is not None else
-                    self._dflash_noncausal_mask(lengths.numel() * rows, width, device))
-        else:
-            # 滑窗/因果 draft mask 只取决于相对长度；稳态上下文下相对长度仅按
-            # page 周期重复。缓存已 cast 到设备 NZ 的模板，免去每轮 CPU 重建 +
-            # H2D + npu_format_cast（310P 实测占 round host 元数据大头）。
-            mask_key = (causal, window, width, rows, tuple(rel_lengths.tolist()))
-            cached = mask_cache.get(id(buffers[2])) if buffers is not None else None
-            same_mask = cached is not None and cached[0]() is buffers[2] and cached[1] == mask_key
-            if same_mask:
-                mask = buffers[2]
-            else:
-                templates = getattr(self, "_dflash_legacy_mask_templates", None)
-                if templates is None:
-                    templates = self._dflash_legacy_mask_templates = {}
-                mask = templates.get(mask_key)
-                if mask is None:
-                    from flashengine.speculative.draft_ring import legacy_window_mask_nz
-                    mask = self._cast_legacy_mask(
-                        legacy_window_mask_nz(rel_lengths, rows, width, causal, window), device)
-                    if len(templates) >= 64:
-                        templates.clear()
-                    templates[mask_key] = mask
-        rel_lengths = rel_lengths.to(torch.int32)
-        if buffers is None:
-            return table.to(device), rel_lengths.to(device), (
-                mask if static_mask else mask.clone())
-        tables_npu, lengths_npu, mask_npu = buffers
-        tables_npu.copy_(table)
-        lengths_npu.copy_(rel_lengths)
-        if not static_mask and not same_mask:
-            mask_npu.copy_(mask)
-        if not static_mask:
-            import weakref
-            # Drop dead graph buffers rather than retaining a growing id map.
-            for key in [key for key, (ref, _) in mask_cache.items() if ref() is None]:
-                mask_cache.pop(key, None)
-            mask_cache[id(mask_npu)] = (weakref.ref(mask_npu), mask_key)
-        return buffers
 
-    def dflash_paged_attention(
-        self,
-        q,
-        k_cache,
-        v_cache,
-        block_tables,
-        context_lens,
-        rows: int,
-        scale: float,
-        max_seq_len: int,
-        mask=None,
-    ):
-        if not self.supports_dflash_paged:
-            raise RuntimeError("310P DFlash paged attention requires SplitFuse")
-        num_reqs = context_lens.numel()
-        qlens = getattr(self, "_dflash_qlens", None)
-        if qlens is None:
-            self._dflash_qlens = {}
-            qlens = self._dflash_qlens
-        qkey = (num_reqs, rows)
-        qlens_cpu = qlens.get(qkey)
-        if qlens_cpu is None:
-            qlens_cpu = torch.full(
-                (num_reqs,), rows, dtype=torch.int32, device="cpu", pin_memory=_PIN_MEMORY
-            )
-            qlens[qkey] = qlens_cpu
-        if block_tables.dtype != torch.int32 or context_lens.dtype != torch.int32:
-            raise TypeError(
-                "310P DFlash graph metadata must be preallocated as int32 "
-                f"(block_tables={block_tables.dtype}, context_lens={context_lens.dtype})"
-            )
-        if not block_tables.is_contiguous() or not context_lens.is_contiguous():
-            raise ValueError("310P DFlash graph metadata must be contiguous")
-        use_v2 = mask is None and self._splitfuse_v2 is not None
-        if mask is None:
-            mask = self._dflash_noncausal_mask(q.shape[0], max_seq_len, q.device)
-        return self._splitfuse_attention(q, k_cache, v_cache, block_tables,
-                                         context_lens, qlens_cpu, scale, mask, use_v2)
 
-    def _splitfuse_attention(self, q, k_cache, v_cache, tables, lengths, qlens,
-                             scale, mask, compressed):
-        tokens, heads, dim = q.shape
-        out = self._get_decode_out(tokens, heads, dim, q.dtype, q.device)
-        args = dict(query=q, key_cache=k_cache, value_cache=v_cache, mask=mask,
-                    block_table=tables, seq_len=qlens, context_lens=lengths,
-                    num_kv_heads=k_cache.shape[1] * 16 // dim, num_heads=heads,
-                    scale_value=scale, out=out)
-        if compressed:
-            self._splitfuse_v2(**args, mask_type=_MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION)
-        else:
-            self._splitfuse_legacy(**args)
-        return out
-
-        if _prof:
-            print(
-                "[FlashEngine] Ascend backend init breakdown: "
-                f"torch_npu={(_t1 - _t0) * 1000:.1f}ms "
-                f"setup_runtime={(_t2 - _t1) * 1000:.1f}ms "
-                f"total={(time.perf_counter() - _t0) * 1000:.1f}ms",
-                flush=True,
-            )
 
     def _setup_runtime(self):
         _prof = os.environ.get("FLASHENGINE_STARTUP_PROFILE", "0") == "1"
@@ -1194,11 +597,6 @@ class Ascend310PBackend(BackendBase):
             return "the runtime lacks paged-attention SplitFuse"
         return None
 
-    def dense_noncausal_attention(self, q, k, v, mask, scale: float):
-        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
-        scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
-        probs = torch.softmax(scores.float(), dim=-1).to(q.dtype)
-        return torch.matmul(probs, v)
 
     @contextmanager
     def graph_ctx(self, graph, pool=None):
@@ -1272,365 +670,27 @@ class Ascend310PBackend(BackendBase):
             slot_indices=slots,
         )
 
-    def prefill_attention(self, q, k, v, context, scale):
-        seq_lens = context.host_seq_lens_q
-        if seq_lens is None:
-            seq_lens = (context.cu_seqlens_q[1:] - context.cu_seqlens_q[:-1]).to(
-                device="cpu", dtype=torch.int32
-            )
-        seq_lens = seq_lens.to(device="cpu", dtype=torch.int32).contiguous()
-        real_tokens = q.shape[0]
-        num_heads, head_dim = q.shape[-2], q.shape[-1]
-        num_kv_heads = k.shape[-2]
-        aligned = (real_tokens + 15) // 16 * 16
-        if aligned != real_tokens:
-            pad = aligned - real_tokens
-            q_a = torch.zeros((aligned, num_heads, head_dim), dtype=q.dtype, device=q.device)
-            k_a = torch.zeros((aligned, num_kv_heads, head_dim), dtype=k.dtype, device=k.device)
-            v_a = torch.zeros((aligned, num_kv_heads, head_dim), dtype=v.dtype, device=v.device)
-            q_a[:real_tokens].copy_(q)
-            k_a[:real_tokens].copy_(k)
-            v_a[:real_tokens].copy_(v)
-            q, k, v = q_a, k_a, v_a
-            seq_lens = seq_lens.clone()
-            seq_lens[-1] += pad
 
-        flash_op = os.getenv("FLASHENGINE_310P_FLASH_OP", "auto").lower()
-        if flash_op not in {"auto", "v3", "legacy"}:
-            raise ValueError(
-                "FLASHENGINE_310P_FLASH_OP must be auto/v3/legacy, got " + flash_op)
-        out = torch.empty((q.shape[0], num_heads, head_dim), dtype=q.dtype, device=q.device)
-        if flash_op == "v3" or (flash_op == "auto" and self._compressed_mask_supported):
-            self._flash_v3(q, k, v, seq_lens, scale, num_heads, num_kv_heads, out)
-        else:
-            self._flash_legacy(q, k, v, seq_lens, context, scale, num_heads, num_kv_heads, out)
-        return out[:real_tokens]
 
-    def _forward_meta(self, context, kind, build):
-        scratch = context.attn_scratch
-        if scratch is None:
-            scratch = context.attn_scratch = {}
-        item = scratch.get(kind)
-        if item is None:
-            item = scratch[kind] = build()
-        return item
 
-    def verify_policy(self, config):
-        from flashengine.speculative.graph_policy import ascend_graph_page_budget
-        block = config.spec_is_block_draft
-        # Auto 优先使用多 query SplitFuse-v2 验证（TP>1 同样适用：TP 只切 KV
-        # head，各 rank 共享 request 级 block table/context lens，避免 per-query
-        # PA 在长上下文下把 KV 重复读 16 份）。运行时没有 SplitFuse-v2、或显式
-        # 指定 FLASHENGINE_310P_VERIFY_ATTENTION=pa 时，才回退逐 query PA。
-        multi = block and self.supports_spec_multiquery_verify
-        pages = (ascend_graph_page_budget(
-            config.max_model_len, config.kvcache_block_size, legacy=not multi,
-            override=os.getenv("FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT"))
-            if block else None)
-        return VerifyAttentionPolicy(
-            kernel="splitfuse" if multi else "pa",
-            per_query=not multi, device_expand=block and not multi,
-            graph_pages=pages, compact_eager_tables=True,
-            pad_cumulative=block,
-        )
 
-    def verify_attention(self, q, k_cache, v_cache, context, scale):
-        if context.spec_verify_kernel == "splitfuse":
-            return self._spec_verify_splitfuse(q, k_cache, v_cache, context, scale)
-        # Legacy PA consumes one full-history causal length and page table
-        # per query. Expansion is prepared once per round by the runner.
-        return self._run_paged_attention(
-            q, k_cache, v_cache, context.block_tables,
-            context.context_lens.contiguous(), scale)
 
-    def _spec_verify_splitfuse(self, q, k_cache, v_cache, context, scale):
-        # Target Verify is causal and uses full history, never the draft ring.
-        # CPU qlengths are fixed per graph bucket; dynamic KV lengths and
-        # block tables are device tensors with stable graph addresses.
-        rows = context.spec_verify_rows
-        lengths = context.context_lens
-        tables = context.block_tables
-        batch = lengths.numel()
-        if (rows <= 0 or batch * rows != q.shape[0] or tables.shape[0] != batch
-                or lengths.dtype != torch.int32 or tables.dtype != torch.int32
-                or not lengths.is_contiguous() or not tables.is_contiguous()):
-            raise ValueError("Invalid fixed-width 310P target verify metadata")
-        cache = getattr(self, "_spec_verify_qlens", None)
-        if cache is None:
-            cache = self._spec_verify_qlens = {}
-        key = (batch, rows)
-        if key not in cache:
-            cache[key] = torch.full((batch,), rows, dtype=torch.int32, device="cpu")
-        return self._splitfuse_attention(
-            q, k_cache, v_cache, tables, lengths, cache[key], scale,
-            self._compressed_splitfuse_mask(q.device), True)
 
-    def paged_context_attention(self, q, k_cache, v_cache, context, scale):
-        cl = context.context_lens
-        bt = context.block_tables
-        if (cl is not None and bt is not None
-                and cl.shape[0] == q.shape[0] and bt.shape[0] == q.shape[0]):
-            if cl.dtype != torch.int32:
-                cl = cl.to(dtype=torch.int32)
-            return self._run_paged_attention(q, k_cache, v_cache, bt, cl.contiguous(), scale)
-        if self.supports_splitfuse:
-            context.splitfuse_used = True
-            return self._run_splitfuse(q, k_cache, v_cache, context, scale)
-        block_table, context_lens = self._forward_meta(
-            context, "expanded_pa_meta",
-            lambda: self._build_expanded_pa_meta(context, q))
-        return self._run_paged_attention(q, k_cache, v_cache, block_table, context_lens, scale)
 
-    def _build_expanded_pa_meta(self, context, q):
-        bt = context.block_tables
-        n = bt.shape[0]
-        qlens = context.cu_seqlens_q[1:] - context.cu_seqlens_q[:-1]
-        if q.shape[0] % n or not bool(torch.all(qlens == qlens[0]).item()):
-            raise RuntimeError(
-                "310P variable-length paged prefill requires "
-                "_npu_paged_attention_splitfuse(_v2)"
-            )
-        rows = int(qlens[0].item())
-        seq_ids, j = self._paged_expand_ids(n, rows, q.device)
-        kv_lens = (context.cu_seqlens_k[1:] - context.cu_seqlens_k[:-1]).to(dtype=torch.int32)
-        context_lens = (kv_lens[seq_ids] - rows + j + 1).to(torch.int32).clamp_min_(1).contiguous()
-        return bt.index_select(0, seq_ids).contiguous(), context_lens
 
-    def _run_splitfuse(self, q, k_cache, v_cache, context, scale):
-        qlens, lengths, tables = self._forward_meta(
-            context, "splitfuse_meta",
-            lambda: self._build_splitfuse_meta(context, q.device))
-        compressed = self._splitfuse_v2 is not None
-        mask = (self._compressed_splitfuse_mask(q.device) if compressed else
-                self._forward_meta(context, "splitfuse_legacy_mask",
-                    lambda: self._build_splitfuse_legacy_mask(qlens, lengths)))
-        return self._splitfuse_attention(q, k_cache, v_cache, tables, lengths,
-                                         qlens, scale, mask, compressed)
 
-    def _build_splitfuse_meta(self, context, device):
-        qlens = (context.cu_seqlens_q[1:] - context.cu_seqlens_q[:-1]).to(
-            device="cpu", dtype=torch.int32
-        ).contiguous()
-        context_lens = (context.cu_seqlens_k[1:] - context.cu_seqlens_k[:-1]).to(
-            device=device, dtype=torch.int32, non_blocking=True
-        ).contiguous()
-        tables = context.block_tables
-        if self._splitfuse_v2 is None:
-            # The scheduler reserves the entire prompt, but only the pages up
-            # to this prefill chunk's end are addressable by the legacy kernel.
-            width = (context.max_seqlen_k + context.block_size - 1) // context.block_size
-            tables = tables[:, :width]
-        return qlens, context_lens, tables.to(dtype=torch.int32).contiguous()
 
-    def _build_splitfuse_legacy_mask(self, qlens, context_lens):
-        qlens_list = qlens.tolist()
-        context_lens_list = context_lens.to(device="cpu").tolist()
-        positions = torch.tensor([
-            pos
-            for qlen, context_len in zip(qlens_list, context_lens_list)
-            for pos in range(context_len - qlen, context_len)
-        ], dtype=torch.int32, device="cpu")
-        width = _bucket_mask_len(max(context_lens_list))
-        from flashengine.speculative.draft_ring import legacy_mask_nz
-        return self._cast_legacy_mask(legacy_mask_nz(positions, width), context_lens.device)
 
-    def _cast_legacy_mask(self, mask, device):
-        if torch.device(device).type == "cpu":
-            return mask.to(device)
-        return _torch_npu().npu_format_cast(mask.to(device), _acl_format_nz())
 
-    def _paged_expand_ids(self, n, rows, device):
-        cache = getattr(self, '_pa_expand', None)
-        if cache is None:
-            self._pa_expand = {}
-            cache = self._pa_expand
-        key = (n, rows, str(device))
-        hit = cache.get(key)
-        if hit is None:
-            seq_ids = torch.arange(n, device=device, dtype=torch.int64).repeat_interleave(rows)
-            j = torch.arange(rows, device=device, dtype=torch.int32).repeat(n)
-            hit = (seq_ids, j)
-            cache[key] = hit
-        return hit
 
-    def decode_attention(self, q, k_cache, v_cache, context, scale):
-        out = self._run_paged_attention(
-            q, k_cache, v_cache, context.block_tables, context.context_lens, scale,
-        )
-        return out.unsqueeze(1)
 
-    def _run_paged_attention(self, q, k_cache, v_cache, block_table, context_lens, scale):
-        tn = _torch_npu()
-        bs, num_heads, head_dim = q.shape
-        hidden = k_cache.shape[1] * 16
-        num_kv_heads = hidden // head_dim
-        out = self._get_decode_out(bs, num_heads, head_dim, q.dtype, q.device)
-        from flashengine.backends.ascend310p.aclgraph_attn import (
-            capture_paged_attention,
-            is_attn_capturing,
-            supports_pa_graph_update,
-        )
-        if is_attn_capturing() and supports_pa_graph_update():
-            capture_paged_attention(
-                query=q,
-                key_cache=k_cache,
-                value_cache=v_cache,
-                num_kv_heads=num_kv_heads,
-                num_heads=num_heads,
-                scale=scale,
-                block_table=block_table,
-                context_lens=context_lens,
-                out=out,
-            )
-            return out
-        tn._npu_paged_attention(
-            query=q,
-            key_cache=k_cache,
-            value_cache=v_cache,
-            num_kv_heads=num_kv_heads,
-            num_heads=num_heads,
-            scale_value=scale,
-            block_table=block_table,
-            context_lens=context_lens,
-            out=out,
-        )
-        return out
 
-    def _get_decode_out(self, bs, num_heads, head_dim, dtype, device):
-        from flashengine.utils.context import get_context
-        context = get_context()
-        if context.is_prefill:
-            # prefill 不参与 decode 图捕获：所有层共用一张最大预算缓冲。
-            # 输出被 o_proj 消费后才进入下一层，流顺序保证不会提前覆盖。
-            key = (num_heads, head_dim, dtype, str(device))
-            rows = max(int(bs), self._prefill_out_rows)
-            buf = self._prefill_out.get(key)
-            if buf is None or buf.shape[0] < rows:
-                old = buf
-                buf = torch.empty((rows, num_heads, head_dim),
-                                  dtype=dtype, device=device)
-                self._prefill_out[key] = buf
-                if old is not None:
-                    # 极端情况下扩容：旧缓冲可能仍在 in-flight，保活到同步点。
-                    self._prefill_out_retired.append(old)
-            return buf[:bs]
 
-        # decode：每个图桶/并发数一张固定缓冲，地址会被 NPUGraph 捕获，
-        # 因此只增不减，绝不淘汰。桶数由 max_num_seqs 决定，天然有界。
-        key = (bs, num_heads, head_dim, dtype, str(device))
-        buf = self._decode_out.get(key)
-        if buf is None:
-            buf = torch.empty((bs, num_heads, head_dim), dtype=dtype, device=device)
-            self._decode_out[key] = buf
-        return buf
 
-    def _causal_mask_nz(self, max_seq_len, device):
-        seq_len = _bucket_mask_len(max_seq_len)
-        if _is_capturing() or self._graph_context():
-            self._nz_mask_pinned.add(seq_len)
-        cached = _lru_get(self._nz_mask, seq_len)
-        if cached is not None:
-            return cached
-        tn = _torch_npu()
-        aligned = (seq_len + 15) // 16 * 16
-        mask_nd = torch.zeros((aligned, aligned), dtype=torch.float16, device=device)
-        upper = torch.triu(
-            torch.ones((seq_len, seq_len), dtype=torch.bool, device=device),
-            diagonal=1,
-        )
-        mask_nd[:seq_len, :seq_len].masked_fill_(upper, float("-inf"))
-        mask = mask_nd.reshape(1, aligned, aligned // 16, 16).permute(0, 2, 1, 3).contiguous()
-        mask = tn.npu_format_cast(mask, _acl_format_nz())
-        _lru_put(self._nz_mask, seq_len, mask, _MASK_CACHE_BYTES,
-                 pinned=self._nz_mask_pinned)
-        return mask
 
-    def _graph_context(self) -> bool:
-        from flashengine.utils.context import get_context
-        return bool(get_context().use_cuda_graph)
 
-    def _causal_mask_nd(self, max_seq_len, device):
-        seq_len = _bucket_mask_len(max_seq_len)
-        if _is_capturing() or self._graph_context():
-            self._nd_mask_pinned.add(seq_len)
-        cached = _lru_get(self._nd_mask, seq_len)
-        if cached is not None:
-            return cached
-        mask = torch.zeros((seq_len, seq_len), dtype=torch.float16, device=device)
-        upper = torch.triu(
-            torch.ones((seq_len, seq_len), dtype=torch.bool, device=device),
-            diagonal=1,
-        )
-        mask.masked_fill_(upper, float("-inf"))
-        _lru_put(self._nd_mask, seq_len, mask, _MASK_CACHE_BYTES,
-                 pinned=self._nd_mask_pinned)
-        return mask
 
-    def _compressed_splitfuse_mask(self, device):
-        key = str(device)
-        cached = self._splitfuse_mask.get(key)
-        if cached is None:
-            cached = torch.triu(
-                torch.ones(
-                    (_COMPRESSED_MASK_SEQ_LEN, _COMPRESSED_MASK_SEQ_LEN),
-                    dtype=torch.float16,
-                    device=device,
-                ),
-                diagonal=1,
-            ).mul_(_PAGED_ATTENTION_COMPRESSED_MASK_VALUE)
-            self._splitfuse_mask[key] = cached
-        return cached
 
-    @staticmethod
-    def _nd_to_nz_spec(mask):
-        rows, cols = mask.shape
-        rows_aligned = (rows + 15) // 16 * 16
-        cols_aligned = (cols + 15) // 16 * 16
-        padded = torch.zeros(
-            (1, rows_aligned, cols_aligned), dtype=mask.dtype, device=mask.device
-        )
-        padded[0, :rows, :cols].copy_(mask)
-        nz = padded.reshape(1, rows_aligned, cols_aligned // 16, 16)
-        nz = nz.permute(0, 2, 1, 3).contiguous()
-        return _torch_npu().npu_format_cast(nz, _acl_format_nz())
-
-    def _flash_legacy(self, q, k, v, seq_lens, context, scale, num_heads, num_kv_heads, out):
-        tn = _torch_npu()
-        max_seq_len = max(
-            int(context.max_context_len or 0),
-            int(context.max_seqlen_k or 0),
-            int(seq_lens.max().item()),
-        )
-        tn._npu_flash_attention(
-            query=q,
-            key=k,
-            value=v,
-            mask=self._causal_mask_nz(max_seq_len, q.device),
-            seq_len=seq_lens,
-            scale_value=scale,
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            out=out,
-        )
-
-    def _flash_v3(self, q, k, v, seq_lens, scale, num_heads, num_kv_heads, out):
-        if not self._compressed_mask_supported:
-            raise RuntimeError(
-                "FLASHENGINE_310P_FLASH_OP=v3 requires "
-                "_npu_flash_attention_v3 and _npu_paged_attention_splitfuse_v2"
-            )
-        _torch_npu()._npu_flash_attention_v3(
-            query=q,
-            key=k,
-            value=v,
-            mask=self._causal_mask_nz(_COMPRESSED_MASK_SEQ_LEN, q.device),
-            seq_len=seq_lens,
-            scale_value=scale,
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            mask_type=_MASK_TYPE_NORM_COMPRESS_SELF_ATTENTION,
-            out=out,
-        )
 
     @staticmethod
     def rms_norm(x, weight, eps):

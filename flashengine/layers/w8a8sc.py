@@ -8,7 +8,7 @@ from math import ceil
 import torch
 from torch import nn
 
-from flashengine.backends.ascend import _acl_format_nd, _torch_npu
+from flashengine.backends.ascend310p.common import _acl_format_nd, _torch_npu
 
 
 class W8A8SCLinear(nn.Module):

@@ -78,8 +78,8 @@ class LegacySplitFuseMetadataTests(unittest.TestCase):
 
     def test_prefill_mask_matches_selected_causal_rows_and_nz_padding(self):
         npu = SimpleNamespace(npu_format_cast=lambda tensor, _: tensor)
-        with patch('flashengine.backends.ascend._torch_npu', return_value=npu), \
-                patch('flashengine.backends.ascend._acl_format_nz', return_value=29):
+        with patch('flashengine.backends.ascend310p.common._torch_npu', return_value=npu), \
+                patch('flashengine.backends.ascend310p.common._acl_format_nz', return_value=29):
             mask = self.backend._build_splitfuse_legacy_mask(
                 torch.tensor([3, 2]), torch.tensor([1030, 21]))
         rows = mask.permute(0, 2, 1, 3).reshape(16, 2048)
