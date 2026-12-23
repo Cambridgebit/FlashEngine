@@ -18,6 +18,11 @@ from urllib.parse import urlsplit
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from flashengine.config_schema import (
+    ENGINE_DEFAULTS as _ENGINE_DEFAULTS,
+    GREEDY_BACKENDS,
+    LINEAR_BACKENDS,
+)
 from flashengine.engine.observer import EngineObserver
 from flashengine.lora import LoRARequest
 from flashengine.protocol import (
@@ -58,7 +63,7 @@ _default_reserve = 512
 # ---- OpenAI 工具调用 / 结构化输出 ----
 _tool_protocol = "auto"          # --tool-protocol：auto = 按 chat template 探测
 _resolved_protocol = "hermes"    # 启动时解析一次的协议名，请求路径只读
-_enable_path_constraints = True  # --no-path-constraints 关闭（工具请求退化为只解析）
+_enable_path_constraints = bool(_ENGINE_DEFAULTS["enable_path_constraints"])
 _max_tools = 64                  # --max-tools：单请求 tools 数量上限
 # 协议标记之外的 special token 文本（解码时剥掉，例如 <|im_end|> / </s>）。工具调用
 # 标记本身（<function>、<tool_call>…）必须保留给协议解析，不能一起剥。
@@ -639,52 +644,9 @@ def _log_done(st, ct, reason, output=""):
 
 def _roll_auto_context(st):
     old_seq = st.seq
-    max_len = engine.config.max_model_len
-    reserve = min(max(_default_reserve, 1), max_len - 1)
-    prompt_cap = max(1, max_len - reserve)
-    prompt_ids = old_seq.token_ids[-prompt_cap:]
-    if not prompt_ids:
+    new_seq = engine.roll_context(old_seq, reserve=_default_reserve)
+    if new_seq is None:
         return False
-    segment_max = max_len - len(prompt_ids)
-    if segment_max < 1:
-        return False
-
-    new_seq = Sequence(prompt_ids, SamplingParams(
-        temperature=old_seq.temperature,
-        max_tokens=segment_max,
-        top_p=old_seq.top_p,
-        top_k=old_seq.top_k,
-        ignore_eos=old_seq.ignore_eos,
-    ), lora_id=old_seq.lora_id)
-    new_seq.prefix_cache_hit_blocks = old_seq.prefix_cache_hit_blocks
-    new_seq.prefill_query_tokens = old_seq.prefill_query_tokens
-    new_seq.prefill_splitfuse_used = old_seq.prefill_splitfuse_used
-    new_seq.prefill_prefix_recomputed = old_seq.prefill_prefix_recomputed
-    # 禁词约束：滚动上下文换了新序列，但自动机状态必须接着上一段，否则跨段禁词会漏检。
-    new_seq.constraint_base_state = getattr(old_seq, "constraint_state", 0)
-    new_seq.constraint_state = new_seq.constraint_base_state
-    new_seq.constraint_committed = 0
-    # 结构化约束同样要跨段续写：窗口截断时语法可能还没到接受态，状态必须接着上一段，
-    # 否则续写的 JSON/工具调用会从语法起点重新开始，掩码与已生成文本对不上。
-    path_constraint = getattr(old_seq, "path_constraint", None)
-    if path_constraint is not None:
-        new_seq.path_constraint = path_constraint
-        new_seq.path_state = getattr(old_seq, "path_state",
-                                     path_constraint.initial_state())
-        new_seq.path_committed = 0
-
-    scheduler = engine.scheduler
-    # old_seq 已在 step 的 postprocess/commit 中完成资源回收与状态释放，
-    # 这里只清理调度队列并登记新序列。
-    try:
-        scheduler.running.remove(old_seq)
-    except ValueError:
-        pass
-    try:
-        scheduler.waiting.remove(old_seq)
-    except ValueError:
-        pass
-    scheduler.add(new_seq)
     _active.pop(old_seq.seq_id, None)
     st.seq = new_seq
     st.n_seen = 0
@@ -2345,28 +2307,25 @@ def _build_parser():
                         help="从该环境变量读取 API key（优先于 --api-key 之外的空值），"
                              "避免密钥出现在命令行与进程表里")
     parser.add_argument("--kv-blocks", type=int, default=None, help="固定可分配 KV 页数，默认按显存预算计算")
-    parser.add_argument("--decode-linear-backend", choices=("selective", "functional"),
+    parser.add_argument("--decode-linear-backend", choices=LINEAR_BACKENDS,
                         default=None,
                         help="单 token FP16 Linear 的候选与对照开关（仅 ascend310p 生效；"
                              "不指定则沿用 LITEQ_DECODE_LINEAR_BACKEND 或后端默认 functional）")
-    parser.add_argument("--greedy-backend", choices=("npu", "cpu"), default=None,
+    parser.add_argument("--greedy-backend", choices=GREEDY_BACKENDS, default=None,
                         help="greedy 归约位置（仅 ascend310p 生效；不指定则沿用 "
                              "LITEQ_GREEDY_BACKEND 或后端默认 npu）")
-    parser.add_argument("--fp16-only", action="store_true",
-                        help="FP16 专用守卫：拒绝量化检查点并把计算参数固定为 FP16")
-    parser.add_argument("--recurrent-snapshot-stride", type=int, default=1,
-                        help="每 stride 个 KV 块存一份 GDN 状态快照（默认 1=每个块边界）；"
-                             "小页(16)建议 8，否则 256 MiB 只装 5 份、前缀复用基本失效")
-    parser.add_argument(
-        "--dflash-max-spec-context", type=int, default=0,
-        help="块草稿（DFlash/DSpark）的启用上限：序列长度到此值后只跑主模型单 token 解码；"
-             "0 = 不启用（默认）")
     # 多 LoRA：可重复传入；请求体的 model 字段填适配器名即可路由到对应适配器。
     parser.add_argument("--reserve-output", type=int, default=512)
     parser.add_argument("--tool-protocol", default="auto", choices=("auto",) + PROTOCOLS,
                         help="模型原生工具调用协议；auto = 按 chat template 探测（默认）")
-    parser.add_argument("--no-path-constraints", action="store_true",
-                        help="关闭约束解码（默认开启）：工具/JSON 请求退化为「不约束、只解析」")
+    path_group = parser.add_mutually_exclusive_group()
+    path_group.add_argument("--enable-path-constraints", action="store_true",
+                            dest="enable_path_constraints",
+                            help="开启结构化约束解码（工具/JSON Schema）")
+    path_group.add_argument("--no-path-constraints", action="store_false",
+                            dest="enable_path_constraints",
+                            help="关闭约束解码：工具/JSON 请求退化为「不约束、只解析」")
+    parser.set_defaults(enable_path_constraints=_ENGINE_DEFAULTS["enable_path_constraints"])
     parser.add_argument("--max-tools", type=int, default=64,
                         help="单个请求的 tools 数量上限，默认 64")
     parser.add_argument("--asr-max-tokens", type=int, default=256,
@@ -2430,7 +2389,7 @@ def main(argv=None):
     _default_reserve = max(1, args.reserve_output)
     TPS_INTERVAL = max(0.0, args.stats_interval)
     _tool_protocol = args.tool_protocol
-    _enable_path_constraints = not args.no_path_constraints
+    _enable_path_constraints = args.enable_path_constraints
     _max_tools = max(1, args.max_tools)
     _ui_enabled = not args.no_ui
     _ui_html_path = args.webui or None

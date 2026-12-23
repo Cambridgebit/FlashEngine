@@ -2,6 +2,8 @@
 import argparse
 import json
 
+from flashengine.config_schema import BACKENDS, DTYPES, ENGINE_DEFAULTS as _D
+
 
 def parse_banned_words(value):
     from flashengine.constraints import normalize_banned_words
@@ -14,39 +16,58 @@ def parse_banned_words(value):
 def add_engine_arguments(parser, *, server=False):
     parser.add_argument("--config", help="RuntimeSettings JSON file")
     parser.add_argument("--model", dest="model_override", help="Model directory (alternative to positional model)")
-    parser.add_argument("--backend", default="auto", choices=("auto", "cuda", "corex", "ascend310p"))
-    parser.add_argument("--eager", action="store_true")
-    parser.add_argument("--dtype", "--precision", choices=("float16", "bfloat16"))
-    parser.add_argument("--max-model-len", type=int, default=4096)
-    parser.add_argument("--max-num-seqs", type=int, default=8)
-    parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
-    parser.add_argument("--disable-chunked-prefill", action="store_true")
-    parser.add_argument("--max-num-partial-prefills", type=int, default=1)
-    parser.add_argument("--block-size", type=int, default=None if server else 256)
-    parser.add_argument("--gpu-mem-util", type=float, default=0.9)
+    parser.add_argument("--backend", default=_D["backend"], choices=BACKENDS)
+    parser.add_argument("--eager", action="store_true", default=_D["enforce_eager"])
+    parser.add_argument("--dtype", "--precision", choices=DTYPES)
+    parser.add_argument("--max-model-len", type=int, default=_D["max_model_len"])
+    parser.add_argument("--max-num-seqs", type=int, default=_D["max_num_seqs"])
+    parser.add_argument("--max-num-batched-tokens", type=int, default=_D["max_num_batched_tokens"])
+    parser.add_argument("--disable-chunked-prefill", action="store_true",
+                        default=not _D["enable_chunked_prefill"])
+    parser.add_argument("--max-num-partial-prefills", type=int,
+                        default=_D["max_num_partial_prefills"])
+    parser.add_argument("--block-size", type=int,
+                        default=None if server else _D["kvcache_block_size"])
+    parser.add_argument("--gpu-mem-util", type=float, default=_D["gpu_memory_utilization"])
     prefix = parser.add_mutually_exclusive_group()
     prefix.add_argument("--no-prefix-cache", action="store_true", dest="no_prefix_cache")
     prefix.add_argument("--prefix-cache", action="store_false", dest="no_prefix_cache")
-    parser.set_defaults(no_prefix_cache=False)
-    parser.add_argument("--recurrent-prefix-cache-mb", type=int, default=256)
-    parser.add_argument("--spec-model", default="")
-    parser.add_argument("--spec-num-tokens", type=int, default=3)
-    parser.add_argument("--draft-window-size", type=int, default=0)
+    parser.set_defaults(no_prefix_cache=not _D["enable_prefix_cache"])
+    parser.add_argument("--recurrent-prefix-cache-mb", type=int,
+                        default=_D["recurrent_prefix_cache_bytes"] // 2**20)
+    parser.add_argument("--spec-model", default=_D["spec_model"])
+    parser.add_argument("--spec-num-tokens", type=int, default=_D["spec_num_tokens"])
+    parser.add_argument("--draft-window-size", type=int, default=_D["draft_window_size"])
     parser.add_argument("--lora-module", action="append", default=[], metavar="NAME=PATH")
-    parser.add_argument("--max-loras", type=int, default=8)
-    parser.add_argument("--max-lora-rank", type=int, default=16)
+    parser.add_argument("--max-loras", type=int, default=_D["max_loras"])
+    parser.add_argument("--max-lora-rank", type=int, default=_D["max_lora_rank"])
     parser.add_argument("--no-think", action="store_true")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--top-k", type=int, default=0)
-    parser.add_argument("--enable-constraints", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--enable-constraints", action=argparse.BooleanOptionalAction,
+                        default=_D["enable_constraints"])
     parser.add_argument("--banned-words", type=parse_banned_words, metavar="JSON")
-    parser.add_argument("--constraint-ignore-spaces", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--constraint-ignore-spaces", action=argparse.BooleanOptionalAction,
+                        default=_D["constraint_ignore_spaces"])
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--tensor-parallel-size", "--tp", type=int, default=1)
+    parser.add_argument("--tensor-parallel-size", "--tp", type=int,
+                        default=_D["tensor_parallel_size"])
     parser.add_argument("--device-ids", type=lambda s: tuple(int(x) for x in s.split(",")), default=())
-    for flag, default in (("memory-budget-mib", 0), ("device-reserve-mib", 0),
-                          ("memory-workspace-mib", 0), ("graph-reserve-mib", 256)):
+    parser.add_argument("--fp16-only", action="store_true", default=_D["fp16_only"],
+                        help="FP16 专用守卫：拒绝量化检查点并把计算参数固定为 FP16")
+    parser.add_argument("--recurrent-snapshot-stride", type=int,
+                        default=_D["recurrent_snapshot_stride"],
+                        help="每 stride 个 KV 块存一份 GDN 状态快照")
+    parser.add_argument("--dflash-max-spec-context", type=int,
+                        default=_D["dflash_max_spec_context"],
+                        help="块草稿启用上限（0=不启用；达到后只跑主模型单 token 解码）")
+    for flag, default in (
+        ("memory-budget-mib", _D["memory_budget_bytes"] // 2**20),
+        ("device-reserve-mib", _D["device_memory_reserve_bytes"] // 2**20),
+        ("memory-workspace-mib", _D["memory_workspace_bytes"] // 2**20),
+        ("graph-reserve-mib", _D["graph_memory_reserve_bytes"] // 2**20),
+    ):
         parser.add_argument("--" + flag, type=int, default=default)
 
 
@@ -62,6 +83,9 @@ def engine_kwargs(args):
         recurrent_prefix_cache_bytes=args.recurrent_prefix_cache_mb * 2**20,
         draft_window_size=args.draft_window_size,
         spec_model=args.spec_model, spec_num_tokens=args.spec_num_tokens,
+        dflash_max_spec_context=args.dflash_max_spec_context,
+        recurrent_snapshot_stride=args.recurrent_snapshot_stride,
+        fp16_only=args.fp16_only,
         enable_constraints=args.enable_constraints,
         constraint_ignore_spaces=args.constraint_ignore_spaces,
         device_ids=args.device_ids or tuple(range(args.device, args.device + args.tensor_parallel_size)), memory_budget_bytes=args.memory_budget_mib * 2**20,
@@ -107,12 +131,15 @@ def parse_args(parser, argv=None):
             "enable_chunked_prefill": "disable_chunked_prefill",
             "enable_prefix_cache": "no_prefix_cache",
             "enable_thinking": "no_think", "web_ui": "no_ui",
-            "enable_path_constraints": "no_path_constraints",
         }
         defaults = {aliases.get(k, k): v for k, v in data.items()
-                    if k not in inverted and k not in ("model", "device_ids")}
+                    if k not in inverted and k not in ("model", "device_ids",
+                                                       "lora_modules")}
         defaults.update({dest: not data[key] for key, dest in inverted.items()})
         defaults["model"] = cfg.model
+        if cfg.lora_modules:
+            defaults["lora_module"] = [
+                f"{name}={path}" for name, path in cfg.lora_modules]
         defaults["device"] = cfg.device_ids[0] if cfg.device_ids else 0
         defaults["device_ids"] = tuple(cfg.device_ids)
         defaults["dtype"] = None if cfg.precision == "auto" else cfg.precision

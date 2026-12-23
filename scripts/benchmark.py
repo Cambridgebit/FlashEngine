@@ -196,6 +196,8 @@ def main(argv=None):
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--ignore-eos", action="store_true",
+                        help="忽略 EOS，固定生成到 max_tokens（纯解码性能口径）")
     # 多 LoRA：可重复传入 NAME=PATH；请求按轮转分配适配器（0=基座也参与的话用 base）。
     add_engine_arguments(parser)
     parser.add_argument("--output", help="Append long-context measurements to a JSONL file")
@@ -242,7 +244,8 @@ def main(argv=None):
           f"x repeats={args.num_repeats} | mode={spec} | prefix_cache={pcache} | "
           f"chunked_prefill={chunked} | "
           f"max_tokens={args.max_tokens} | temp={args.temperature:g} | "
-          f"top_p={args.top_p:g} | top_k={args.top_k} | thinking={thinking}{lora_desc} | "
+          f"top_p={args.top_p:g} | top_k={args.top_k} | thinking={thinking} | "
+          f"ignore_eos={'on' if args.ignore_eos else 'off'}{lora_desc} | "
           f"protocol=vllm-bench-serve-compatible\n",
           flush=True)
 
@@ -255,6 +258,7 @@ def main(argv=None):
             max_tokens=args.max_tokens,
             top_p=args.top_p,
             top_k=args.top_k,
+            ignore_eos=args.ignore_eos,
         )
 
         def chat(q):

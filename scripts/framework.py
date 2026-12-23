@@ -39,7 +39,7 @@ def add_settings(parser):
     parser.add_argument("--backend", default=None, choices=list(BACKENDS),
                         help="cuda/corex/ascend310p；auto 为运行时探测")
     parser.add_argument("--precision", default=None, choices=list(PRECISIONS),
-                        help="计算精度；auto 跟随模型 config（float16/bfloat16/float32）")
+                        help="计算精度；auto 跟随模型 config（float16/bfloat16）")
     parser.add_argument("--quantization", default=None, choices=list(QUANTIZATIONS),
                         help="检查点量化方式的声明值（实际以检查点元数据为准）")
     parser.add_argument("--fp16-only", action=argparse.BooleanOptionalAction, default=None,
@@ -128,6 +128,8 @@ def server_arguments(settings):
         "--block-size", str(settings.kvcache_block_size),
         "--spec-model", settings.spec_model,
         "--spec-num-tokens", str(settings.spec_num_tokens),
+        "--dflash-max-spec-context", str(settings.dflash_max_spec_context),
+        "--recurrent-snapshot-stride", str(settings.recurrent_snapshot_stride),
         "--decode-linear-backend", settings.decode_linear_backend,
         "--greedy-backend", settings.greedy_backend,
         "--temperature", str(settings.temperature),
@@ -160,10 +162,9 @@ def server_arguments(settings):
         arguments += [flag, str(getattr(settings, field) // (1024 * 1024))]
     if settings.fp16_only:
         arguments.append("--fp16-only")
-    # 服务端默认开启结构化约束解码（--no-path-constraints 才关）；统一设置默认关闭，
-    # 因此只有设置里显式打开时才让服务端保持默认，否则显式传关闭开关。
-    if not settings.enable_path_constraints:
-        arguments.append("--no-path-constraints")
+    # 服务端与统一配置共用 Config 默认值，因此显式透传开关，避免两处默认再次分叉。
+    arguments.append("--enable-path-constraints" if settings.enable_path_constraints
+                     else "--no-path-constraints")
     for enabled, flag in ((settings.enforce_eager, "--eager"),
                           (not settings.enable_chunked_prefill, "--disable-chunked-prefill"),
                           (not settings.enable_thinking, "--no-think"),
@@ -192,6 +193,8 @@ def benchmark_arguments(settings, args):
         "--block-size", str(settings.kvcache_block_size),
         "--spec-model", settings.spec_model,
         "--spec-num-tokens", str(settings.spec_num_tokens),
+        "--dflash-max-spec-context", str(settings.dflash_max_spec_context),
+        "--recurrent-snapshot-stride", str(settings.recurrent_snapshot_stride),
         "--temperature", str(settings.temperature),
         "--top-p", str(settings.top_p),
         "--top-k", str(settings.top_k),

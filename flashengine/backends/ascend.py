@@ -365,14 +365,13 @@ class Ascend310PBackend(BackendBase):
             self._splitfuse_v2 is not None or self._splitfuse_legacy is not None
         )
         verify_mode = os.getenv("FLASHENGINE_310P_VERIFY_ATTENTION", "auto").lower()
-        if verify_mode not in ("auto", "splitfuse", "pa", "splitkv", "legacy_grouped"):
-            raise ValueError("FLASHENGINE_310P_VERIFY_ATTENTION must be auto/splitfuse/pa/splitkv/legacy_grouped")
+        if verify_mode not in ("auto", "splitfuse", "pa"):
+            raise ValueError("FLASHENGINE_310P_VERIFY_ATTENTION must be auto/splitfuse/pa")
         if verify_mode == "splitfuse" and self._splitfuse_v2 is None:
             raise RuntimeError("Multi-query verify requires SplitFuse v2")
         self.spec_verify_attention = verify_mode
         self.supports_spec_multiquery_verify = (
-            verify_mode == "splitkv" or
-            (verify_mode != "pa" and self._splitfuse_v2 is not None))
+            verify_mode != "pa" and self._splitfuse_v2 is not None)
         dflash_paged_flag = os.getenv(
             "FLASHENGINE_310P_DFLASH_PAGED", "auto").strip().lower()
         if dflash_paged_flag not in {"auto", "1", "true", "on", "0", "false", "off"}:
@@ -396,6 +395,10 @@ class Ascend310PBackend(BackendBase):
             and hasattr(tn, "_npu_paged_attention_splitfuse_v2")
         )
         requested_flash = os.getenv("FLASHENGINE_310P_FLASH_OP", "auto").lower()
+        if requested_flash not in ("auto", "v3", "legacy"):
+            raise ValueError(
+                "FLASHENGINE_310P_FLASH_OP must be auto/v3/legacy, got "
+                + requested_flash)
         selected_flash = (
             "v3" if requested_flash == "auto" and self._compressed_mask_supported
             else "legacy" if requested_flash == "auto"
@@ -1293,16 +1296,12 @@ class Ascend310PBackend(BackendBase):
             seq_lens[-1] += pad
 
         flash_op = os.getenv("FLASHENGINE_310P_FLASH_OP", "auto").lower()
-        if flash_op not in {"auto", "v3", "atb_v2", "v2", "legacy"}:
+        if flash_op not in {"auto", "v3", "legacy"}:
             raise ValueError(
-                "FLASHENGINE_310P_FLASH_OP must be auto/v3/atb_v2/v2/legacy, got "
-                + flash_op
-            )
+                "FLASHENGINE_310P_FLASH_OP must be auto/v3/legacy, got " + flash_op)
         out = torch.empty((q.shape[0], num_heads, head_dim), dtype=q.dtype, device=q.device)
         if flash_op == "v3" or (flash_op == "auto" and self._compressed_mask_supported):
             self._flash_v3(q, k, v, seq_lens, scale, num_heads, num_kv_heads, out)
-        elif flash_op in {"atb_v2", "v2"}:
-            self._flash_v2(q, k, v, seq_lens, scale, num_heads, num_kv_heads, out)
         else:
             self._flash_legacy(q, k, v, seq_lens, context, scale, num_heads, num_kv_heads, out)
         return out[:real_tokens]
@@ -1319,27 +1318,6 @@ class Ascend310PBackend(BackendBase):
     def verify_policy(self, config):
         from flashengine.speculative.graph_policy import ascend_graph_page_budget
         block = config.spec_is_block_draft
-        if self.spec_verify_attention == "legacy_grouped":
-            if (self._splitfuse_legacy is None or self._splitfuse_v2 is not None
-                    or self.name != "ascend310p" or config.tensor_parallel_size != 1
-                    or config.max_num_seqs != 1 or config.spec_method != "dflash"
-                    or config.spec_num_tokens != 15 or config.enforce_eager
-                    or getattr(config, "enable_path_constraints", False)
-                    or getattr(config, "enable_constraints", False)
-                    or getattr(config, "enable_lora", False)
-                    or getattr(config, "lora_modules", None)):
-                raise ValueError("legacy_grouped requires legacy-only 310P, TP1, single-sequence DFlash k=15, graph and no constraints/LoRA")
-            pages = ascend_graph_page_budget(
-                config.max_model_len, config.kvcache_block_size, legacy=True,
-                override=os.getenv("FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT"))
-            if pages * config.kvcache_block_size > 65536:
-                raise ValueError("legacy_grouped requires target span <= 65536 tokens")
-            return VerifyAttentionPolicy(kernel="legacy_grouped", per_query=False,
-                                         graph_pages=pages, pad_cumulative=True)
-        splitkv = getattr(self, "spec_verify_attention", "auto") == "splitkv"
-        if splitkv and getattr(config, "spec_model", None) and not block:
-            raise ValueError("310P Split-KV currently requires DFlash/DSpark")
-        splitkv = splitkv and block
         # Auto 优先使用多 query SplitFuse-v2 验证（TP>1 同样适用：TP 只切 KV
         # head，各 rank 共享 request 级 block table/context lens，避免 per-query
         # PA 在长上下文下把 KV 重复读 16 份）。运行时没有 SplitFuse-v2、或显式
@@ -1350,22 +1328,13 @@ class Ascend310PBackend(BackendBase):
             override=os.getenv("FLASHENGINE_310P_SPEC_GRAPH_MAX_CONTEXT"))
             if block else None)
         return VerifyAttentionPolicy(
-            kernel="splitkv" if splitkv else ("splitfuse" if multi else "pa"),
+            kernel="splitfuse" if multi else "pa",
             per_query=not multi, device_expand=block and not multi,
             graph_pages=pages, compact_eager_tables=True,
             pad_cumulative=block,
         )
 
     def verify_attention(self, q, k_cache, v_cache, context, scale):
-        if context.spec_verify_kernel == "legacy_grouped":
-            if not context.spec_verify_graph or q.shape[0] != 16:
-                raise RuntimeError("legacy_grouped requires true 16-row graph verification")
-            table, lengths, qlens, mask = self._legacy_grouped_verify_buffers
-            return self._splitfuse_attention(
-                q, k_cache, v_cache, table, lengths, qlens, scale, mask, False)
-        if context.spec_verify_kernel == "splitkv":
-            from .ascend310p.splitkv import attention
-            return attention(q, k_cache, v_cache, context, scale)
         if context.spec_verify_kernel == "splitfuse":
             return self._spec_verify_splitfuse(q, k_cache, v_cache, context, scale)
         # Legacy PA consumes one full-history causal length and page table
@@ -1373,43 +1342,6 @@ class Ascend310PBackend(BackendBase):
         return self._run_paged_attention(
             q, k_cache, v_cache, context.block_tables,
             context.context_lens.contiguous(), scale)
-
-    def prepare_legacy_grouped_verify(self, pages, block_size, pad_block, device, seq=None):
-        from flashengine.speculative.draft_ring import (
-            extend_legacy_window_mask_nz, legacy_window_mask_nz,
-        )
-        total = 16 if seq is None else len(seq) + 15
-        used = (total + block_size - 1) // block_size
-        if not 0 < used <= pages or (seq is not None and len(seq.block_table) < used):
-            raise RuntimeError("legacy_grouped cannot represent the complete target KV history")
-        span = (pages * block_size + 1023) // 1024 * 1024
-        host = torch.full((1, pages), pad_block, dtype=torch.int32, device="cpu")
-        if seq is not None:
-            host[0, :used] = torch.tensor(seq.block_table[:used], dtype=torch.int32, device="cpu")
-        lengths = torch.tensor([total], dtype=torch.int32, device="cpu")
-        buffers = getattr(self, "_legacy_grouped_verify_buffers", None)
-        host_mask = getattr(self, "_legacy_grouped_verify_host_mask", None)
-        prev_total = getattr(self, "_legacy_grouped_verify_mask_total", None)
-        prev_span = getattr(self, "_legacy_grouped_verify_mask_span", None)
-        if host_mask is None or prev_total is None or prev_span != span:
-            host_mask = legacy_window_mask_nz(lengths, 16, span, True, None)
-        elif prev_total != total and not extend_legacy_window_mask_nz(
-                host_mask, prev_total, total):
-            host_mask = legacy_window_mask_nz(lengths, 16, span, True, None)
-        self._legacy_grouped_verify_host_mask = host_mask
-        self._legacy_grouped_verify_mask_total = total
-        self._legacy_grouped_verify_mask_span = span
-        if buffers is None:
-            qlens = torch.tensor([16], dtype=torch.int32, device="cpu")
-            self._legacy_grouped_verify_buffers = (
-                host.to(device), lengths.to(device), qlens,
-                self._cast_legacy_mask(host_mask, device),
-            )
-        else:
-            table, context_lens, _, nz = buffers
-            table.copy_(host)
-            context_lens.copy_(lengths)
-            nz.copy_(host_mask)
 
     def _spec_verify_splitfuse(self, q, k_cache, v_cache, context, scale):
         # Target Verify is causal and uses full history, never the draft ring.
@@ -1697,30 +1629,6 @@ class Ascend310PBackend(BackendBase):
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             mask_type=_MASK_TYPE_NORM_COMPRESS_SELF_ATTENTION,
-            out=out,
-        )
-
-    def _flash_v2(self, q, k, v, seq_lens, scale, num_heads, num_kv_heads, out):
-        tn = _torch_npu()
-        atb = getattr(tn, "atb", None)
-        flash_v2 = getattr(atb, "_npu_flash_attention_v2", None) if atb is not None else None
-        if flash_v2 is None:
-            raise RuntimeError(
-                "FLASHENGINE_310P_FLASH_OP=atb_v2 but torch_npu.atb._npu_flash_attention_v2 missing"
-            )
-        mask_len = max(int(seq_lens.max().item()), 1)
-        try:
-            mask = self._causal_mask_nz(mask_len, q.device)
-        except Exception:
-            mask = self._causal_mask_nd(mask_len, q.device)
-        flash_v2(
-            q, k, v, seq_lens.tolist(),
-            mask=mask,
-            kernel_type=0,
-            mask_type=1,
-            scale_value=scale,
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
             out=out,
         )
 

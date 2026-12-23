@@ -46,7 +46,7 @@
 #   * CANN 环境变量脚本路径硬编码为容器内 /usr/local/Ascend/ascend-toolkit/set_env.sh；
 #     新容器 CANN 安装位置不同时需修改脚本中的 source 路径（不是环境变量参数）。
 #   * 启动参数按 Ascend 310P + Qwen3-8B + DFlash(k15) 配置：--backend ascend310p、
-#     --dtype float16、FLASHENGINE_310P_VERIFY_ATTENTION=legacy_grouped、
+#     --dtype float16、FLASHENGINE_310P_VERIFY_ATTENTION=auto、
 #     SPEC_TOKENS=15（8B 默认）、SPEC_CTX=40960（8B 默认）等；换硬件或换模型时需调整。
 #   * SPEC_TOKENS / SPEC_CTX 的默认值按 MODEL 路径是否包含 "Qwen3-8B" 自动选择
 #     （匹配 8B：15/40960；否则退回 7/0）。若目标机模型目录改名不含该子串，必须显式
@@ -176,7 +176,7 @@ nohup bash ${RUNNER} > ${LOG} 2>&1 &"
     printf -v app_q '%q' "$APPDIR"
     printf -v log_q '%q' "$LOG"
     printf -v args_q '%q ' \
-      FE_DIAG_REQUIRE_PREFIX_CACHE=1 FLASHENGINE_310P_VERIFY_ATTENTION=legacy_grouped \
+      FE_DIAG_REQUIRE_PREFIX_CACHE=1 FLASHENGINE_310P_VERIFY_ATTENTION=auto \
       HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "FLASHENGINE_VLLM_GEMM=$GEMM" \
       FLASHENGINE_PIN_MEMORY=0 OMP_NUM_THREADS=6 "FLASHENGINE_GDN_MM=$GDN_MM" FLASHENGINE_GDN_SCAN=1 \
       "$PY" -Bu -m scripts.openai_server "$MODEL" --spec-model "$SPEC" \

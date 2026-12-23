@@ -22,25 +22,22 @@ import os
 from pathlib import Path
 import warnings
 
-from flashengine.constraints import (DEFAULT_BANNED_WORDS, normalize_banned_words,
-                                     resolve_constraint_words)
+from flashengine.config_schema import (
+    BACKENDS, DTYPES, ENGINE_DEFAULTS, GREEDY_BACKENDS, LINEAR_BACKENDS,
+    EngineConfigFields,
+)
+from flashengine.constraints import normalize_banned_words, resolve_constraint_words
 
-# 取值域：与主项目 backends / support_matrix / Config 保持一致。
-BACKENDS = ("auto", "cuda", "corex", "ascend310p")
-# auto = 不显式指定 dtype（跟随 hf config，即主项目默认行为）。
-PRECISIONS = ("auto", "float16", "bfloat16", "float32")
+_D = ENGINE_DEFAULTS
+_ENGINE_FIELD_NAMES = frozenset(f.name for f in fields(EngineConfigFields))
+
+# 取值域：与 Config/后端保持一致。
+PRECISIONS = ("auto",) + DTYPES
 QUANTIZATIONS = ("none", "w8a8", "quark_w8a8")
-LINEAR_BACKENDS = ("functional", "selective")
-GREEDY_BACKENDS = ("npu", "cpu")
 PA_GRAPH_UPDATES = ("auto", "0", "1")
 
 # precision → Config.dtype；auto 表示不传 dtype，让 Config/后端决定。
-PRECISION_DTYPES = {
-    "auto": None,
-    "float16": "float16",
-    "bfloat16": "bfloat16",
-    "float32": "float32",
-}
+PRECISION_DTYPES = {"auto": None, **{name: name for name in DTYPES}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,50 +48,51 @@ class RuntimeSettings:
     命令行覆盖一律走 :meth:`load` 的 overrides。
     """
 
-    # ---- 引擎字段（映射 flashengine.config.Config）----
+    # ---- 引擎字段（默认值统一来自 config_schema.ENGINE_DEFAULTS / Config）----
     model: str = ""
-    backend: str = "auto"
+    backend: str = _D["backend"]
     precision: str = "auto"
     quantization: str = "none"
-    fp16_only: bool = False
-    max_model_len: int = 4096
-    max_num_seqs: int = 8
-    max_num_batched_tokens: int = 16384
-    max_num_partial_prefills: int = 1
-    enable_chunked_prefill: bool = True
-    enable_prefix_cache: bool = True
-    enable_constraints: bool = False
-    banned_words: tuple[str, ...] = DEFAULT_BANNED_WORDS
-    constraint_ignore_spaces: bool = False
-    # 结构化约束（工具调用 / JSON Schema）默认关闭：开启会关掉图内采样，纯性能场景不需要。
-    # 由 framework 起的 server 会把它翻译成 --no-path-constraints（关闭）/ 不传（开启）。
-    enable_path_constraints: bool = False
+    fp16_only: bool = _D["fp16_only"]
+    max_model_len: int = _D["max_model_len"]
+    max_num_seqs: int = _D["max_num_seqs"]
+    max_num_batched_tokens: int = _D["max_num_batched_tokens"]
+    max_num_partial_prefills: int = _D["max_num_partial_prefills"]
+    enable_chunked_prefill: bool = _D["enable_chunked_prefill"]
+    enable_prefix_cache: bool = _D["enable_prefix_cache"]
+    enable_constraints: bool = _D["enable_constraints"]
+    banned_words: tuple[str, ...] = _D["banned_words"]
+    constraint_ignore_spaces: bool = _D["constraint_ignore_spaces"]
+    enable_path_constraints: bool = _D["enable_path_constraints"]
     # 工具调用协议与 tools 数量上限（只属于 HTTP 服务，不进引擎构造器）。
     tool_protocol: str = "auto"
     max_tools: int = 64
-    gpu_memory_utilization: float = 0.9
-    kvcache_block_size: int = 256
-    num_kvcache_blocks: int = -1
-    enforce_eager: bool = False
-    spec_model: str = ""
-    spec_num_tokens: int = 4
-    # 块草稿的停用阈值（0 = 不启用）：序列达到该长度后只跑主模型单 token 解码。
-    dflash_max_spec_context: int = 0
-    draft_window_size: int = 0
-    tensor_parallel_size: int = 1
-    device_ids: tuple[int, ...] = ()
-    max_pending_requests: int = 1024
-    recurrent_prefix_cache_bytes: int = 256 * 1024 * 1024
-    recurrent_snapshot_stride: int = 1
-    hccl_port: int = 0
-    shm_name: str = ""
-    memory_budget_bytes: int = 0
-    device_memory_reserve_bytes: int = 0
-    memory_workspace_bytes: int = 0
-    graph_memory_reserve_bytes: int = 256 * 1024 * 1024
+    gpu_memory_utilization: float = _D["gpu_memory_utilization"]
+    kvcache_block_size: int = _D["kvcache_block_size"]
+    num_kvcache_blocks: int = _D["num_kvcache_blocks"]
+    enforce_eager: bool = _D["enforce_eager"]
+    spec_model: str = _D["spec_model"]
+    spec_num_tokens: int = _D["spec_num_tokens"]
+    dflash_max_spec_context: int = _D["dflash_max_spec_context"]
+    draft_window_size: int = _D["draft_window_size"]
+    tensor_parallel_size: int = _D["tensor_parallel_size"]
+    device_ids: tuple[int, ...] = _D["device_ids"]
+    max_pending_requests: int = _D["max_pending_requests"]
+    recurrent_prefix_cache_bytes: int = _D["recurrent_prefix_cache_bytes"]
+    recurrent_snapshot_stride: int = _D["recurrent_snapshot_stride"]
+    hccl_port: int = _D["hccl_port"]
+    shm_name: str = _D["shm_name"]
+    memory_budget_bytes: int = _D["memory_budget_bytes"]
+    device_memory_reserve_bytes: int = _D["device_memory_reserve_bytes"]
+    memory_workspace_bytes: int = _D["memory_workspace_bytes"]
+    graph_memory_reserve_bytes: int = _D["graph_memory_reserve_bytes"]
+    enable_lora: bool = _D["enable_lora"]
+    max_loras: int = _D["max_loras"]
+    max_lora_rank: int = _D["max_lora_rank"]
+    lora_modules: tuple[tuple[str, str], ...] = _D["lora_modules"]
     # 310P 专属算子选择；非 ascend310p 后端由后端自身忽略。
-    decode_linear_backend: str = "functional"
-    greedy_backend: str = "npu"
+    decode_linear_backend: str = _D["decode_linear_backend"]
+    greedy_backend: str = _D["greedy_backend"]
     cpu_threads: int = 4
     pa_graph_update: str = "auto"
     # ---- 服务字段（只属于 HTTP/离线入口，不进引擎构造器）----
@@ -122,7 +120,8 @@ class RuntimeSettings:
         for name in ("max_model_len", "max_num_seqs", "max_num_batched_tokens",
                      "max_num_partial_prefills", "kvcache_block_size", "cpu_threads",
                      "spec_num_tokens", "port", "max_tokens", "reserve_output",
-                     "tensor_parallel_size", "max_pending_requests", "max_tools"):
+                     "tensor_parallel_size", "max_pending_requests", "max_tools",
+                     "max_loras", "max_lora_rank"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"配置 {name} 必须为正整数")
@@ -140,7 +139,7 @@ class RuntimeSettings:
             raise ValueError("top_k 必须为非负整数")
         for name in ("fp16_only", "enable_chunked_prefill", "enable_prefix_cache",
                      "enforce_eager", "enable_thinking", "web_ui", "enable_constraints",
-                     "constraint_ignore_spaces", "enable_path_constraints"):
+                     "constraint_ignore_spaces", "enable_path_constraints", "enable_lora"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"配置 {name} 必须是 JSON 布尔值")
         # frozen dataclass：归一化后的词库经 object.__setattr__ 回写。
@@ -228,6 +227,14 @@ class RuntimeSettings:
             if not isinstance(raw, (list, tuple)) or any(type(i) is not int for i in raw):
                 raise ValueError("device_ids 必须是整数数组")
             values["device_ids"] = tuple(raw)
+        if "lora_modules" in values:
+            raw = values["lora_modules"]
+            if (not isinstance(raw, (list, tuple)) or any(
+                    not isinstance(item, (list, tuple)) or len(item) != 2
+                    or any(not isinstance(x, str) or not x for x in item)
+                    for item in raw)):
+                raise ValueError("lora_modules 必须是 [name, path] 数组")
+            values["lora_modules"] = tuple((item[0], item[1]) for item in raw)
         if isinstance(values.get("pa_graph_update"), bool):
             values["pa_graph_update"] = "1" if values["pa_graph_update"] else "0"
         return cls(**values)
@@ -265,19 +272,11 @@ class RuntimeSettings:
         ``dtype``（auto 表示不指定）；量化方式不传参——它以检查点元数据为准，
         :func:`create_engine` 只做一致性告警。
         """
-        names = (
-            "model", "backend", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
-            "max_num_partial_prefills", "enable_chunked_prefill", "enable_prefix_cache",
-            "gpu_memory_utilization", "kvcache_block_size", "enforce_eager", "spec_model",
-            "spec_num_tokens", "tensor_parallel_size", "max_pending_requests",
-            "recurrent_prefix_cache_bytes", "recurrent_snapshot_stride", "hccl_port",
-            "shm_name", "memory_budget_bytes", "dflash_max_spec_context", "draft_window_size",
-            "device_memory_reserve_bytes", "memory_workspace_bytes",
-            "graph_memory_reserve_bytes", "fp16_only", "decode_linear_backend",
-            "greedy_backend", "enable_constraints", "banned_words",
-            "constraint_ignore_spaces", "enable_path_constraints",
+        engine_names = tuple(
+            name for name in self.__dataclass_fields__
+            if name in _ENGINE_FIELD_NAMES and name != "num_kvcache_blocks"
         )
-        kwargs = {name: getattr(self, name) for name in names}
+        kwargs = {name: getattr(self, name) for name in engine_names}
         kwargs["device_ids"] = tuple(self.device_ids)
         dtype = PRECISION_DTYPES[self.precision]
         if dtype is not None:

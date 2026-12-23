@@ -16,7 +16,7 @@
 # 常用环境变量（均可用前缀覆盖）：
 #   TP=2                        # 1 或 2（默认 2）
 #   SPEC_ON=1                   # 1=DFlash 投机，0=无投机
-#   VERIFY_ATTENTION=auto       # auto|splitfuse|pa|splitkv|legacy_grouped
+#   VERIFY_ATTENTION=auto       # auto|splitfuse|pa
 #   PREFIX_CACHE=1              # 0/1
 #   SPEC_TOKENS=15
 #   CTX_LADDER=                 # 例 "4096,8192" -> FLASHENGINE_DFLASH_CTX_LADDER

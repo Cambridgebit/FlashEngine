@@ -43,7 +43,6 @@ _GDN_SCAN_GROUP = int(os.environ.get("FLASHENGINE_GDN_SCAN_GROUP", "128") or 128
 # GDN 内部小矩阵乘的数据精度：fp32（历史默认，310P 上 128×128 的 fp32 乘法无 cube 加速）
 # 或 fp16（操作数降到 fp16、累加仍在 fp32，纯速度换精度）。溢出风险由 l2norm/decay<=1 约束。
 _GDN_MM_HALF = os.environ.get("FLASHENGINE_GDN_MM", "fp32").lower() == "fp16"
-_GDN_STATE_DTYPE = torch.float16 if _GDN_MM_HALF else torch.float32
 # 前向替换求解 (I-A)X=I 的分块大小：每层把 64 次串行小算子折叠为
 # block 内 16 次（4 个对角块并行）加少量块间矩阵乘，减少 310P 上
 # 逐行小 kernel 的发射/编译开销。设 0 回退原始 64 行循环。
@@ -165,6 +164,38 @@ def _gdn_gating(a: torch.Tensor, b: torch.Tensor, A_log: torch.Tensor,
     g = neg_exp_a * F.softplus(a.float() + dt_bias)
     beta = torch.sigmoid(b)
     return g, beta
+
+
+def _gdn_split_heads(x: torch.Tensor, num_k_heads: int, num_v_heads: int,
+                     head_k_dim: int, head_v_dim: int):
+    q, k, v = x.split((num_k_heads * head_k_dim, num_k_heads * head_k_dim,
+                       num_v_heads * head_v_dim), dim=-1)
+    return (q.reshape(-1, num_k_heads, head_k_dim),
+            k.reshape(-1, num_k_heads, head_k_dim),
+            v.reshape(-1, num_v_heads, head_v_dim))
+
+
+def _gdn_expand_gqa(q: torch.Tensor, k: torch.Tensor, ratio: int):
+    if ratio <= 1:
+        return q, k
+    return (q.repeat_interleave(ratio, dim=1),
+            k.repeat_interleave(ratio, dim=1))
+
+
+def _gdn_norm_qk(q: torch.Tensor, k: torch.Tensor, scale: float):
+    return _l2norm(q).float() * scale, _l2norm(k).float()
+
+
+def _gdn_recurrent_step(state: torch.Tensor, q: torch.Tensor, k: torch.Tensor,
+                        v: torch.Tensor, g_exp: torch.Tensor,
+                        beta: torch.Tensor):
+    """单步 gated delta rule；支持批量或逐行前导维。"""
+    state = state * g_exp.unsqueeze(-1).unsqueeze(-1)
+    kv_mem = (state * k.unsqueeze(-1)).sum(dim=-2)
+    delta = (v - kv_mem) * beta.unsqueeze(-1)
+    state = state.add_(k.unsqueeze(-1) * delta.unsqueeze(-2))
+    out = (state * q.unsqueeze(-1)).sum(dim=-2)
+    return state, out
 
 
 def _gdn_solve_lower_recursive(attn: torch.Tensor) -> torch.Tensor:
@@ -778,14 +809,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
             # 拆 q/k/v（conv 后）并按头展开
             qkv_i = conv_out.squeeze(0).transpose(0, 1)  # [L, conv_dim]
-            q, k, v = qkv_i.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
-            q = q.view(seq_len, self.num_k_heads, self.head_k_dim)
-            k = k.view(seq_len, self.num_k_heads, self.head_k_dim)
-            v = v.view(seq_len, self.num_v_heads, self.head_v_dim)
-            if self.gqa_ratio > 1:
-                # k 头按 GQA 组展开到 v 头数（transformers L500-502）
-                q = q.repeat_interleave(self.gqa_ratio, dim=1)
-                k = k.repeat_interleave(self.gqa_ratio, dim=1)
+            q, k, v = _gdn_split_heads(
+                qkv_i, self.num_k_heads, self.num_v_heads,
+                self.head_k_dim, self.head_v_dim)
+            q, k = _gdn_expand_gqa(q, k, self.gqa_ratio)
 
             g, beta = _gdn_gating(a[s0:s1], b[s0:s1], self.A_log, self._gdn_dt_bias,
                                   neg_exp_a=self._gdn_neg_exp_a)
@@ -793,8 +820,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 t_prof = _gdn_prof_end("gdn_split_gating", t_prof)
             fused = getattr(self.backend, "supports_fused_gdn_prefill", False)
             if fused:
-                q = (_l2norm(q).float() * self.head_k_dim ** -0.5).contiguous()
-                k = _l2norm(k).float().contiguous()
+                q, k = _gdn_norm_qk(q, k, self.head_k_dim ** -0.5)
+                q = q.contiguous()
+                k = k.contiguous()
             checkpoints = (ctx.gdn_prefix_checkpoints[i]
                            if ctx.gdn_prefix_checkpoints is not None else ())
             # 对齐的快照可在同一次 chunk rule 中截取。超长序列保留原有分段以限制工作区。
@@ -872,20 +900,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             conv_out = self._act(self.backend.gdn_causal_conv1d(window, conv_w)[:, :, 0])
             self._write_decode_state(self.conv_cache, idx, window[:, :, 1:], host_slots)
 
-        q, k, v = conv_out.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
-        q = q.view(n, self.num_k_heads, self.head_k_dim)
-        k = k.view(n, self.num_k_heads, self.head_k_dim)
-        v = v.view(n, self.num_v_heads, self.head_v_dim)
-        if self.gqa_ratio > 1:
-            q = q.repeat_interleave(self.gqa_ratio, dim=1)
-            k = k.repeat_interleave(self.gqa_ratio, dim=1)
+        q, k, v = _gdn_split_heads(
+            conv_out, self.num_k_heads, self.num_v_heads,
+            self.head_k_dim, self.head_v_dim)
+        q, k = _gdn_expand_gqa(q, k, self.gqa_ratio)
 
         g, beta = _gdn_gating(a, b, self.A_log, self._gdn_dt_bias,
                               neg_exp_a=self._gdn_neg_exp_a)  # [n, H]（g fp32）
         # q/k 逐头 L2 归一化（输入 dtype 内）→ fp32；q 另乘 1/sqrt(head_k)
         #（transformers torch_recurrent_gated_delta_rule L343-353 同序）
-        q = _l2norm(q).float() * self.head_k_dim ** -0.5
-        k = _l2norm(k).float()
+        q, k = _gdn_norm_qk(q, k, self.head_k_dim ** -0.5)
         if getattr(self.backend, "supports_fused_gdn", False):
             return self.backend.gdn_recurrent(q, k, v, g, beta, self.ssm_cache,
                                               slots, initial=has_initial)
@@ -904,12 +928,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # 单步递归（transformers torch_recurrent_gated_delta_rule 循环体 L364-375 逐行移植，
         # 全批向量化；q 已含 1/sqrt(K) 缩放）：
         #   S̃ = exp(g)·S；kv_mem = kᵀS̃；S = S̃ + k⊗(beta·(v − kv_mem))；o = Sᵀq
-        state = state * g.exp().unsqueeze(-1).unsqueeze(-1)
-        kv_mem = (state * k.unsqueeze(-1)).sum(dim=-2)
-        delta = (v - kv_mem) * beta.unsqueeze(-1)
-        # 就地 rank-1 更新（state 为本层新张量；与 out-of-place 位等，省一次分配）
-        state = state.add_(k.unsqueeze(-1) * delta.unsqueeze(-2))
-        out = (state * q.unsqueeze(-1)).sum(dim=-2)  # [n, H, V]
+        state, out = _gdn_recurrent_step(state, q, k, v, g.exp(), beta)
         self._write_decode_state(self.ssm_cache, idx, state, host_slots)
         return out.to(mixed_qkv.dtype)
 
@@ -977,13 +996,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 [x_ext[0, :, j + 1:j + 1 + state_len] for j in range(seg)])
             self.conv_cache[base_l[i]:base_l[i] + seg] = conv_states.to(self.conv_cache.dtype)
             # ---- 拆 q/k/v 并按头展开（与 prefill 同构）----
-            q, k, v = conv_out.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
-            q = q.view(seg, self.num_k_heads, self.head_k_dim)
-            k = k.view(seg, self.num_k_heads, self.head_k_dim)
-            v = v.view(seg, self.num_v_heads, self.head_v_dim)
+            q, k, v = _gdn_split_heads(
+                conv_out, self.num_k_heads, self.num_v_heads,
+                self.head_k_dim, self.head_v_dim)
             # L2 归一化逐头独立，先在 key 头上算再展开 GQA，删去一半 head 上的归约与逐元素 kernel。
-            q = _l2norm(q)
-            k = _l2norm(k)
+            q, k = _gdn_norm_qk(q, k, self.head_k_dim ** -0.5)
             if self.gqa_ratio > 1:
                 q = q.unsqueeze(2).expand(
                     seg, self.num_k_heads, self.gqa_ratio, self.head_k_dim
@@ -993,9 +1010,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 ).reshape(seg, self.num_v_heads, self.head_k_dim)
             g, beta = _gdn_gating(a[s0:s1], b[s0:s1], self.A_log, self._gdn_dt_bias,
                                   neg_exp_a=self._gdn_neg_exp_a)
-            # ---- 逐行递归（单步公式 = _forward_decode 循环体，fp32）----
-            q = q.float() * self.head_k_dim ** -0.5  # [seg, H, K]
-            k = k.float()
+            # ---- 逐行递归（与 _forward_decode 共用单步公式）----
             beta = beta.float()  # 循环内 beta[j] 直接与 fp32 delta 相乘，避免逐行 Cast
             v = v.float().contiguous()  # 去掉 QKV 跨步切片，避免逐行 Sub 走 StridedSlice
             # g 的 exp 整段一次（逐行 g[j].exp() 与 g.exp()[j] 位等，省 seg-1 次小算子）
@@ -1003,14 +1018,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             state = ssm_carry[i]  # [H, K, V] fp32（读槽①已 gather）
             outs = []
             for j in range(seg):
-                sg = state * g_exp[j].unsqueeze(-1).unsqueeze(-1)
-                kv_mem = (sg * k[j].unsqueeze(-1)).sum(dim=-2)
-                delta = (v[j] - kv_mem) * beta[j].unsqueeze(-1)
-                # 就地 rank-1 更新（sg 为本行新张量；与 out-of-place 位等，省一次分配）
-                state = sg.add_(k[j].unsqueeze(-1) * delta.unsqueeze(-2))
+                state, out = _gdn_recurrent_step(
+                    state, q[j], k[j], v[j], g_exp[j], beta[j])
                 # 逐行直写验证槽：省掉 stack(seg×2MB) 与整段切片写的二次搬运
                 self.ssm_cache[base_l[i] + j] = state
-                outs.append((state * q[j].unsqueeze(-1)).sum(dim=-2))
+                outs.append(out)
                 if self.ssm_cache.dtype != torch.float32:
                     # 单步 decode 每 token 都经状态池 dtype 舍入后再读回；
                     # fp16/bf16 状态池下 verify 逐行也必须保持同一舍入，避免 base↔spec 漂移。
@@ -1026,17 +1038,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         assert ctx.gdn_row_bases == tuple(base + i * rows for i in range(batch))
         conv_out = self.backend.gdn_conv(mixed_qkv, self.conv1d.weight, self.conv_cache,
                                          ctx.gdn_carry_slots, rows=rows, base=base)
-        q, k, v = conv_out.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
-        q = q.reshape(-1, self.num_k_heads, self.head_k_dim)
-        k = k.reshape(-1, self.num_k_heads, self.head_k_dim)
-        v = v.reshape(-1, self.num_v_heads, self.head_v_dim)
-        if self.gqa_ratio > 1:
-            q = q.repeat_interleave(self.gqa_ratio, dim=1)
-            k = k.repeat_interleave(self.gqa_ratio, dim=1)
+        q, k, v = _gdn_split_heads(
+            conv_out, self.num_k_heads, self.num_v_heads,
+            self.head_k_dim, self.head_v_dim)
+        q, k = _gdn_expand_gqa(q, k, self.gqa_ratio)
         g, beta = _gdn_gating(a, b, self.A_log, self._gdn_dt_bias,
                               neg_exp_a=self._gdn_neg_exp_a)
-        q = _l2norm(q).float() * self.head_k_dim ** -0.5
-        k = _l2norm(k).float()
+        q, k = _gdn_norm_qk(q, k, self.head_k_dim ** -0.5)
         return self.backend.gdn_recurrent(q, k, v, g, beta, self.ssm_cache,
                                           ctx.gdn_carry_slots, rows=rows, base=base)
 

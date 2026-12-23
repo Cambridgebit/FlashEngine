@@ -15,7 +15,7 @@ class VerifyPolicySelectionTests(unittest.TestCase):
         backend.spec_verify_attention = mode
         # 与 Ascend310PBackend.__init__ 中的能力位保持一致。
         backend.supports_spec_multiquery_verify = (
-            mode == "splitkv" or (mode != "pa" and backend._splitfuse_v2 is not None))
+            mode != "pa" and backend._splitfuse_v2 is not None)
         return backend
 
     def _config(self, tp=1, **overrides):
@@ -78,32 +78,6 @@ class VerifyPolicySelectionTests(unittest.TestCase):
                 self.assertEqual(policy.kernel, "splitfuse")
                 self.assertFalse(policy.per_query)
                 self.assertFalse(policy.device_expand)
-
-    def test_tp2_splitkv_uses_splitkv_multiquery(self):
-        policy = self._backend("splitkv").verify_policy(self._config(tp=2))
-        self.assertEqual(policy.kernel, "splitkv")
-        self.assertFalse(policy.per_query)
-        self.assertFalse(policy.device_expand)
-
-    def test_legacy_grouped_still_rejected_for_tp2(self):
-        backend = self._backend("legacy_grouped", v2=False)
-        with self.assertRaisesRegex(ValueError, "legacy_grouped requires"):
-            backend.verify_policy(self._config(tp=2))
-
-    def test_legacy_grouped_rejects_lora(self):
-        backend = self._backend("legacy_grouped", v2=False)
-        for kwargs in ({"enable_lora": True},
-                       {"lora_modules": (("adapter", "/tmp/adapter"),)}):
-            with self.subTest(kwargs=kwargs):
-                with self.assertRaisesRegex(ValueError, "legacy_grouped requires"):
-                    backend.verify_policy(self._config(tp=1, **kwargs))
-
-    def test_legacy_grouped_unchanged_for_tp1(self):
-        backend = self._backend("legacy_grouped", v2=False)
-        policy = backend.verify_policy(self._config(tp=1))
-        self.assertEqual(policy.kernel, "legacy_grouped")
-        self.assertFalse(policy.per_query)
-        self.assertTrue(policy.pad_cumulative)
 
 
 if __name__ == "__main__":

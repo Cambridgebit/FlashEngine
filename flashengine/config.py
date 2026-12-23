@@ -13,7 +13,10 @@ ensure_npu_device_before_transformers()
 from transformers import AutoConfig
 
 from flashengine.backends import detect_backend, get_backend, validate_backend_identity
-from flashengine.constraints import DEFAULT_BANNED_WORDS, normalize_banned_words, resolve_constraint_words
+from flashengine.config_schema import (
+    BACKENDS, DTYPES, GREEDY_BACKENDS, LINEAR_BACKENDS, EngineConfigFields,
+)
+from flashengine.constraints import normalize_banned_words, resolve_constraint_words
 from flashengine.models.registry import resolve_target_model
 from flashengine.precision import require_unquantized_checkpoint
 from flashengine.speculative.registry import load_draft_config, resolve_spec_method
@@ -68,71 +71,8 @@ def collect_eos_token_ids(model_dir: str, hf_config, tokenizer_eos: int | None =
 
 
 @dataclass(slots=True)
-class Config:
-    model: str
-    max_num_batched_tokens: int = 16384
-    max_num_seqs: int = 512
-    max_model_len: int = 4096
-    enable_chunked_prefill: bool = True
-    max_num_partial_prefills: int = 1
-    gpu_memory_utilization: float = 0.9
-    memory_budget_bytes: int = 0
-    device_memory_reserve_bytes: int = 0
-    memory_workspace_bytes: int = 0
-    graph_memory_reserve_bytes: int = 256 * 1024 * 1024
-    device_ids: tuple[int, ...] = ()
-    max_pending_requests: int = 1024
-    tensor_parallel_size: int = 1
-    enforce_eager: bool = False
-    backend: str = "auto"
-    dtype: str | None = None
-    # ---- 统一 FP16 发布入口（默认关闭，保持主项目既有行为）----
-    # fp16_only：拒绝量化/反量化检查点 + 计算类型固定 FP16 + 启动参数审计。
-    fp16_only: bool = False
-    # 310P 单行 decode 的线性算子：functional（默认）/ selective（QKV/O/Down 走 npu_linear）。
-    decode_linear_backend: str = "functional"
-    # 图外 greedy 归约位置：npu（设备 argmax，默认）/ cpu（FP16 logits 读回）。
-    greedy_backend: str = "npu"
-    hccl_port: int = 0
-    shm_name: str = ""
-    hf_config: AutoConfig | None = None
-    eos: int = -1
-    # 检查点声明的全部结束符（Qwen3-ASR 为 {151643, 151645}）：命中任一即结束。
-    eos_ids: tuple[int, ...] = ()
-    kvcache_block_size: int = 256
-    num_kvcache_blocks: int = -1
-    enable_prefix_cache: bool = True
-    recurrent_prefix_cache_bytes: int = 256 * 1024 * 1024
-    # GDN 前缀快照的块步长：每 stride 个 KV 块存一份状态快照。1 = 每个块边界。
-    # Qwen3.5 每份快照约 49 MiB（24 层 conv+ssm），小页（16）时逐块存会
-    # 让 256 MiB 预算只装 5 份、前缀复用实际退化成 0——故默认 1、可按后端调大。
-    recurrent_snapshot_stride: int = 1
-    # ---- 多 LoRA（1 个基座 + N 个适配器同时在线，按请求路由）----
-    # 权重栈常驻显存：每个被命中的 Linear 子分片占 max_loras × (r×in + out×r)。
-    enable_lora: bool = False
-    max_loras: int = 8
-    max_lora_rank: int = 16
-    # ((name, adapter_path), ...)：启动即注册，slot 按顺序分配 1..max_loras。
-    lora_modules: tuple[tuple[str, str], ...] = ()
-    # 禁词约束：编译成词表掩码，在采样之前生效，因此与随机采样、投机解码并存。
-    enable_constraints: bool = False
-    banned_words: tuple[str, ...] = DEFAULT_BANNED_WORDS
-    # 忽略空白匹配可堵住"航 空"式绕过，但会把模型逼到劣质 token（实测乱码），默认关闭。
-    constraint_ignore_spaces: bool = False
-    # 结构化约束（JSON Schema / 工具调用语法）：采样前按语法状态给 logits 落掩码。
-    # 掩码要回主机算，因此开启时关闭图内采样（graph_sample），其余路径不变。
-    enable_path_constraints: bool = False
-    spec_model: str = ""
-    spec_num_tokens: int = 4
-    # 块草稿（DFlash/DSpark）的上下文阈值：序列长度到该值后本序列停用草稿，只跑
-    # 主模型单 token 解码。长上下文里草稿每轮要把整段上下文扫一遍（草稿行 + k+1 行
-    # verify），而接受长度 E 反而下降，两者交叉点随草稿宽度变化（实测 8B k=15 约
-    # 10–12K；9B k=7 在 32K 内仍是草稿占优）。0 = 不启用。
-    dflash_max_spec_context: int = 0
-    draft_window_size: int = 0
-    spec_aux_layers: tuple[int, ...] = ()
-    spec_method: str = ""
-    draft_config: AutoConfig | None = None
+class Config(EngineConfigFields):
+    # 运行期派生字段（字段/defaults 统一定义在 EngineConfigFields）
     target_adapter: Any = field(default=None, init=False, repr=False)
     spec_adapter: Any = field(default=None, init=False, repr=False)
     model_config: AutoConfig | None = field(default=None, init=False, repr=False)
@@ -187,9 +127,9 @@ class Config:
             raise ValueError("max_pending_requests 必须为正数")
         if not 0 <= self.hccl_port <= 65535:
             raise ValueError("hccl_port 必须在 [0, 65535] 内")
-        if self.decode_linear_backend not in ("functional", "selective"):
+        if self.decode_linear_backend not in LINEAR_BACKENDS:
             raise ValueError("decode_linear_backend 仅支持 functional/selective")
-        if self.greedy_backend not in ("npu", "cpu"):
+        if self.greedy_backend not in GREEDY_BACKENDS:
             raise ValueError("greedy_backend 仅支持 npu/cpu")
         # Validate the backend before mutating the process environment.
         requested_backend = detect_backend() if self.backend == "auto" else self.backend
@@ -250,7 +190,7 @@ class Config:
                 raise ValueError("fp16_only 要求 dtype 为 float16 或不指定（跟随统一入口）")
             self.model_config.dtype = torch.float16
         if self.dtype is not None:
-            if self.dtype not in ("float16", "bfloat16"):
+            if self.dtype not in DTYPES:
                 raise ValueError("dtype 仅支持 float16/bfloat16")
             requested = getattr(torch, self.dtype)
             forced = self.backend_impl.default_dtype

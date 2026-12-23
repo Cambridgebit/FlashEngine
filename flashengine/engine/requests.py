@@ -2,6 +2,7 @@
 
 import math
 from flashengine.engine.sequence import Sequence, SequenceStatus
+from flashengine.sampling_params import SamplingParams
 
 
 class RequestCapacityError(RuntimeError):
@@ -87,6 +88,40 @@ class EngineRequests:
         if constraint is not None:
             seq.path_constraint = constraint
             seq.path_state = constraint.initial_state()
+            seq.path_committed = 0
+        self.scheduler.add(seq)
+        return seq
+
+    def roll_context(self, request, reserve: int = 512):
+        """为已完成的 auto-continue 序列切出新尾部窗口并登记到调度器。"""
+        max_len = int(self.config.max_model_len)
+        reserve = min(max(int(reserve or 1), 1), max(max_len - 1, 1))
+        prompt_cap = max(1, max_len - reserve)
+        prompt_ids = list(request.token_ids[-prompt_cap:])
+        if not prompt_ids:
+            return None
+        segment_max = max_len - len(prompt_ids)
+        if segment_max < 1:
+            return None
+        seq = Sequence(prompt_ids, SamplingParams(
+            temperature=request.temperature,
+            max_tokens=segment_max,
+            top_p=request.top_p,
+            top_k=request.top_k,
+            ignore_eos=request.ignore_eos,
+        ), lora_id=request.lora_id)
+        seq.prefix_cache_hit_blocks = request.prefix_cache_hit_blocks
+        seq.prefill_query_tokens = request.prefill_query_tokens
+        seq.prefill_splitfuse_used = request.prefill_splitfuse_used
+        seq.prefill_prefix_recomputed = request.prefill_prefix_recomputed
+        seq.constraint_base_state = getattr(request, "constraint_state", 0)
+        seq.constraint_state = seq.constraint_base_state
+        seq.constraint_committed = 0
+        path_constraint = getattr(request, "path_constraint", None)
+        if path_constraint is not None:
+            seq.path_constraint = path_constraint
+            seq.path_state = getattr(
+                request, "path_state", path_constraint.initial_state())
             seq.path_committed = 0
         self.scheduler.add(seq)
         return seq
