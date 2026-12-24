@@ -65,6 +65,9 @@ class BackendBase(ABC):
     supports_fused_qwen35_norm = False
     supports_device_state_commit = False
     supports_greedy_graph_variants = False
+    # Capture-time sampler on this backend only supports unfiltered
+    # (top_p=1, top_k<=0/full vocab) sampling; filtered requests fall back eager.
+    spec_graph_sampling_no_filter = False
     supports_dflash_dense_varlen = False
     supports_async_prefix_snapshots = False
     supports_native_decode_graph = False

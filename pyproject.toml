@@ -21,7 +21,7 @@ ascend = ["torch-npu"]
 flashengine = "flashengine.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["flashengine*", "scripts*"]
+include = ["flashengine*", "scripts*", "vllm*"]
 
 [tool.setuptools.package-data]
 scripts = ["*.html"]

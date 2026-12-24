@@ -19,6 +19,34 @@ class SpecGraphMixin:
     def _df_query_rows(self) -> int:
         return self.draft_model.query_rows(self.config.spec_num_tokens)
 
+    def _spec_uniform_buffer(self, kind: str, bs: int, rows: int | None = None):
+        """Fixed device uniform buffer captured by graph sampling.
+
+        Returns (host, device) views; host is refreshed before every replay.
+        """
+        cache = self.__dict__.setdefault("_spec_uniform_buffers", {})
+        key = (kind, bs)
+        item = cache.get(key)
+        if item is None:
+            if rows is None:
+                rows = bs * (self.config.spec_num_tokens if kind == "draft"
+                             else self.config.spec_num_tokens + 1)
+            host = torch.empty((rows, 1), dtype=torch.float32, device="cpu")
+            host.fill_(0.5)
+            dev = host.to(self.device)
+            item = (host, dev)
+            cache[key] = item
+        return item
+
+    def _refresh_spec_uniforms(self, bucket: int) -> None:
+        cache = getattr(self, "_spec_uniform_buffers", None)
+        if not cache:
+            return
+        for (_, bs), (host, dev) in cache.items():
+            if bs == bucket:
+                host.uniform_()
+                dev.copy_(host, non_blocking=True)
+
     def _df_new_events(self, graph=False):
         if not self._df_profile_enabled or not self.backend.supports_graph_timing:
             return None
@@ -250,7 +278,7 @@ class SpecGraphMixin:
         slots = g['df_ctx_slots'][:bs * rows]
         self.draft_model.project_context_kv(aux, pos, slots)
 
-    def _df_draft_block_graph(self, bs: int, use_cuda_graph: bool):
+    def _df_draft_block_graph(self, bs: int, use_cuda_graph: bool, seqs=None):
         g = self._sg
         blob = self._sblob
         k = self.config.spec_num_tokens
@@ -278,20 +306,48 @@ class SpecGraphMixin:
             sample_from_anchor=self._df_sample_from_anchor(),
             paged_windows=(self._df_paged_graph_buffers.get(bs) if use_cuda_graph
                            else self._df_paged_windows))
-        ids = self.draft_model.sample_proposals(
-            logits,
-            g['chain_tokens'][:bs],
-            k,
-            g['chain_temps'][:bs],
-            g['chain_topps'][:bs],
-            g['chain_topks'][:bs],
-            lambda values, temps, topps, topks: self._sg_sample(
-                values, temps, topps, topks, use_cuda_graph
-            ),
-        )
+        no_filter = self._spec_no_filter_arg(seqs)
+        greedy_draft = (self.backend.spec_graph_sampling_no_filter
+                        and os.getenv("FLASHENGINE_DFLASH_SAMPLE_DRAFT", "0") != "1")
+        if greedy_draft:
+            # Deterministic draft proposals + target-sample match is exact
+            # speculative sampling for q = delta_argmax and avoids the draft
+            # CDF pass entirely (also keeps its acceptance at non-greedy T).
+            ids = logits.argmax(dim=-1).view(g['chain_tokens'][:bs].numel(), k)
+        else:
+            prev_uniform = self.sampler.uniform_override
+            if (self._capturing_spec_graph and self.graph_sample
+                    and not self._spec_capture_greedy):
+                self.sampler.uniform_override = self._spec_uniform_buffer(
+                    "draft", bs, rows=logits.shape[0])[1]
+            try:
+                ids = self.draft_model.sample_proposals(
+                    logits,
+                    g['chain_tokens'][:bs],
+                    k,
+                    g['chain_temps'][:bs],
+                    g['chain_topps'][:bs],
+                    g['chain_topks'][:bs],
+                    lambda values, temps, topps, topks: self._sg_sample(
+                        values, temps, topps, topks, use_cuda_graph, no_filter=no_filter
+                    ),
+                )
+            finally:
+                self.sampler.uniform_override = prev_uniform
         if self.draft_model.reduced_vocab:
             ids = self.draft_model.map_to_target_ids(ids)
         g['drafted_ids'][:k, :bs] = ids.t()
+
+    def _spec_no_filter_arg(self, seqs):
+        if not self.backend.spec_graph_sampling_no_filter:
+            return None
+        if self._capturing_spec_graph:
+            return True
+        if seqs is None:
+            return None
+        vocab = self.config.model_config.vocab_size
+        return all(seq.top_p >= 1.0 and (seq.top_k <= 0 or seq.top_k >= vocab)
+                   for seq in seqs)
 
     def _prepare_spec_lora(self, bs: int):
         """把该桶的静态路由掩码绑定成当前 LoRA 上下文（捕获与回放共用）。"""
@@ -560,11 +616,13 @@ class SpecGraphMixin:
 
     def _replay_spec_graph(self, bucket: int):
         self._spec_graph_active = bucket
-        self._push_spec_meta()
         width = int(self._df_ctx_width or 0)
         narrow = width > 0 and (bucket, width) in self.spec_graphs
         key = (bucket, width) if narrow else bucket
         greedy = self._spec_batch_greedy and key in self.spec_greedy_graphs
+        if not greedy:
+            self._refresh_spec_uniforms(bucket)
+        self._push_spec_meta()
         graphs = self.spec_greedy_graphs if greedy else self.spec_graphs
         graph = graphs[key]
         graph.replay()
@@ -701,13 +759,16 @@ class SpecGraphMixin:
                 (table_rows, self._df_target_graph_pages), pad_block, dtype=torch.int32)
         return buffers
 
-    def _sg_sample(self, logits, temps, topps, topks, use_cuda_graph: bool):
+    def _sg_sample(self, logits, temps, topps, topks, use_cuda_graph: bool, no_filter=None):
         # 图内分支保留主项目的 greedy 图变体标记（_spec_capture_greedy）；
         # 图外分支用整批 greedy 判定（与 _spec_batch_greedy 同值）。
         if ((use_cuda_graph and (self._spec_capture_greedy or not self.graph_sample))
                 or (not use_cuda_graph and self._spec_batch_greedy)):
             return logits.argmax(dim=-1)
-        return self.sampler.forward_native(logits, temps, topps, topks)
+        if (no_filter is None and self.backend.spec_graph_sampling_no_filter
+                and self._capturing_spec_graph):
+            no_filter = True
+        return self.sampler.forward_native(logits, temps, topps, topks, no_filter=no_filter)
 
     def _sg_scatter(self, bs: int):
         g = self._sg
@@ -759,9 +820,17 @@ class SpecGraphMixin:
                         block_size=self.block_size)
             seed, logits = self.draft_model.forward_decode(
                 g['chain_pos'][i][:bs], seed, g['drafted_ids'][i - 1][:bs])
-            ids = self._sg_sample(
-                logits, g['chain_temps'][:bs], g['chain_topps'][:bs], g['chain_topks'][:bs],
-                use_cuda_graph)
+            prev_uniform = self.sampler.uniform_override
+            if (self._capturing_spec_graph and self.graph_sample
+                    and not self._spec_capture_greedy):
+                self.sampler.uniform_override = self._spec_uniform_buffer(
+                    "chain", bs, rows=logits.shape[0])[1]
+            try:
+                ids = self._sg_sample(
+                    logits, g['chain_temps'][:bs], g['chain_topps'][:bs], g['chain_topks'][:bs],
+                    use_cuda_graph)
+            finally:
+                self.sampler.uniform_override = prev_uniform
             g['drafted_ids'][i][:bs] = self.draft_model.map_to_target_ids(ids)
 
     def _spec_constraint_rows(self, bs: int):
@@ -837,9 +906,22 @@ class SpecGraphMixin:
         sample = self._sg_sample
         if not greedy and self._verify_sampler == "flashinfer":
             sample = lambda logits, t, p, k, graph: self.sampler.forward_verify_native(logits,t,p,k)
-        g['v_token_ids'][:bs * rows] = sample(
-            logits, g['v_temps'][:bs * rows], g['v_topps'][:bs * rows], g['v_topks'][:bs * rows],
-            use_cuda_graph)
+        no_filter = self._spec_no_filter_arg(seqs)
+        prev_uniform = self.sampler.uniform_override
+        if (self._capturing_spec_graph and self.graph_sample and not greedy):
+            self.sampler.uniform_override = self._spec_uniform_buffer(
+                "verify", bs, rows=bs * rows)[1]
+        try:
+            if self.backend.spec_graph_sampling_no_filter:
+                g['v_token_ids'][:bs * rows] = sample(
+                    logits, g['v_temps'][:bs * rows], g['v_topps'][:bs * rows],
+                    g['v_topks'][:bs * rows], use_cuda_graph, no_filter=no_filter)
+            else:
+                g['v_token_ids'][:bs * rows] = sample(
+                    logits, g['v_temps'][:bs * rows], g['v_topps'][:bs * rows],
+                    g['v_topks'][:bs * rows], use_cuda_graph)
+        finally:
+            self.sampler.uniform_override = prev_uniform
 
     def _sg_acceptance(self, bs: int):
         g = self._sg
@@ -885,9 +967,17 @@ class SpecGraphMixin:
         h_m = h.view(bs, rows, -1).gather(
             1, m_idx[:, None, None].expand(bs, 1, h.size(-1))).squeeze(1)
         logits = self.backend.linear(self.draft_model.norm(h_m), self.draft_model.lm_head.weight)
-        ids = self._sg_sample(
-            logits, g['chain_temps'][:bs], g['chain_topps'][:bs], g['chain_topks'][:bs],
-            use_cuda_graph)
+        prev_uniform = self.sampler.uniform_override
+        if (self._capturing_spec_graph and self.graph_sample
+                and not self._spec_capture_greedy):
+            self.sampler.uniform_override = self._spec_uniform_buffer(
+                "refill", bs, rows=logits.shape[0])[1]
+        try:
+            ids = self._sg_sample(
+                logits, g['chain_temps'][:bs], g['chain_topps'][:bs], g['chain_topks'][:bs],
+                use_cuda_graph)
+        finally:
+            self.sampler.uniform_override = prev_uniform
         g['drafted_ids'][0][:bs] = self.draft_model.map_to_target_ids(ids)
         g['carry_seed'][:bs] = h_m
         g['commit_buf'][:bs, rows + 1] = g['drafted_ids'][0][:bs]
@@ -904,7 +994,7 @@ class SpecGraphMixin:
             self._df_phase_mark(1)
             self._df_append_context_graph(bs)
             self._df_phase_mark(2)
-            self._df_draft_block_graph(bs, use_cuda_graph)
+            self._df_draft_block_graph(bs, use_cuda_graph, seqs)
             self._df_phase_mark(3)
         else:
             self._sg_draft_chain(bs, use_cuda_graph)

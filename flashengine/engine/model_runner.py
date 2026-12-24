@@ -522,6 +522,7 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
                     max_block_columns=self._pin_W,
                     warmup_iters=self.backend.graph_warmup_iters(),
                     state_runtime=self.state_runtime,
+                    sampler=self.sampler,
                 )
                 self.graph_runner = self.backend.create_decode_graph_executor(graph_plan)
                 if self.graph_runner is not None:
@@ -1312,9 +1313,23 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
             return gv['temperatures'][:n], gv['top_ps'][:n], gv['top_ks'][:n]
         with torch.inference_mode():
             off = blob.offset('topks')
-            return (blob.f32[:n].to(self.device, non_blocking=True),
-                    blob.f32[M:M + n].to(self.device, non_blocking=True),
-                    blob.i64[off:off + n].to(self.device, non_blocking=True))
+            bufs = getattr(self, "_sample_dev_buffers", None)
+            if bufs is None:
+                bufs = (
+                    torch.empty(M, dtype=torch.float32, device=self.device),
+                    torch.empty(M, dtype=torch.float32, device=self.device),
+                    torch.empty(M, dtype=torch.int64, device=self.device),
+                )
+                self._sample_dev_buffers = bufs
+            temps, top_ps, top_ks = bufs
+            key = (n, tuple(temps_v[:n].tolist()), tuple(topps_v[:n].tolist()),
+                   tuple(topks_v[:n].tolist()))
+            if key != getattr(self, "_sample_dev_key", None):
+                temps[:n].copy_(blob.f32[:n], non_blocking=True)
+                top_ps[:n].copy_(blob.f32[M:M + n], non_blocking=True)
+                top_ks[:n].copy_(blob.i64[off:off + n], non_blocking=True)
+                self._sample_dev_key = key
+            return temps[:n], top_ps[:n], top_ks[:n]
 
     def _model_forward(
         self,
@@ -1537,7 +1552,12 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
             return self.backend.greedy_tokens(logits)
         sample = (prepared if prepared is not None
                   else self.prepare_sample(seqs, is_prefill))
-        return self.sampler(logits, *sample).tolist()
+        vocab = self.config.model_config.vocab_size
+        no_filter = all(seq.top_p >= 1.0 and (seq.top_k <= 0 or seq.top_k >= vocab)
+                        for seq in seqs)
+        nongreedy = all(seq.temperature > 1e-10 for seq in seqs)
+        return self.sampler(logits, *sample, no_filter=no_filter,
+                            nongreedy=nongreedy).tolist()
 
     @torch.inference_mode()
     def run_prefill_spec(self, seqs: list[Sequence]) -> list[int]:
@@ -1562,6 +1582,17 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         set_active_mask(self.lora.fill_mask(expanded))
 
 
+    def _spec_sampling_compatible(self, seqs: list[Sequence]) -> bool:
+        if self._spec_batch_greedy:
+            return True
+        if not self.graph_sample:
+            return False
+        if not getattr(self.backend, "spec_graph_sampling_no_filter", False):
+            return True
+        vocab = self.config.model_config.vocab_size
+        return all(seq.top_p >= 1.0 and (seq.top_k <= 0 or seq.top_k >= vocab)
+                   for seq in seqs)
+
     @torch.inference_mode()
     def spec_round(self, seqs: list[Sequence]) -> list[list[int]]:
         self._spec_batch_greedy = all(seq.temperature <= 1e-10 for seq in seqs)
@@ -1569,7 +1600,7 @@ class ModelRunner(SpecGraphMixin, SpecDraftMixin):
         constrained = any(
             getattr(seq, "path_constraint", None) is not None for seq in seqs)
         try:
-            sampling_compatible = self.graph_sample or self._spec_batch_greedy
+            sampling_compatible = self._spec_sampling_compatible(seqs)
             if constrained:
                 self.spec_graph_stats["constrained_rounds"] += 1
                 bucket = self._bucket_for_spec(len(seqs)) if self.spec_path_graphs else None

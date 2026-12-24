@@ -38,6 +38,7 @@
 | [FLASHINFER.md](FLASHINFER.md) | CUDA FlashInfer 适配与精度边界 |
 | [CUDA_GRAPH_SAMPLER.md](CUDA_GRAPH_SAMPLER.md) | 图内采样与设备 RNG |
 | [PYTHON_MEMORY_TRITON.md](PYTHON_MEMORY_TRITON.md) | 显存预算、卸载、Triton Python 入口 |
+| [VLLM_COMPAT.md](VLLM_COMPAT.md) | 不改 Triton vllm_backend 代码的 vLLM 兼容层与部署方式 |
 | [NATIVE_DEPLOYMENT.md](NATIVE_DEPLOYMENT.md) | 独立 C++ 仓（candidate）的入口与门禁 |
 
 ## 第四层：实测与台账（解释「跑出了什么数字」）

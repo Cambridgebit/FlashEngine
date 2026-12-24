@@ -36,7 +36,9 @@ class Ascend310PBackend(
     supports_w8a8 = True
     device_name = "npu"
     default_dtype = torch.float16
-    graph_sample_default = False
+    graph_sample_default = True
+    supports_greedy_graph_variants = True
+    spec_graph_sampling_no_filter = True
     spec_graph_try_default = True
     # 310P graph pool can invalidate paged-attention buffers across buckets.
     share_spec_graph_pool = False

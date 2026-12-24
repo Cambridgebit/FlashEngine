@@ -35,6 +35,19 @@ class DecodeGraphEntry:
     host_block_tables_np: object | None = None
     logits: torch.Tensor | None = None
     greedy_token_ids: torch.Tensor | None = None
+    sampling_graph: object | None = None
+    sampling_ids: torch.Tensor | None = None
+    sample_temps: torch.Tensor | None = None
+    sample_topps: torch.Tensor | None = None
+    sample_topks: torch.Tensor | None = None
+    sample_uniform: torch.Tensor | None = None
+    host_sample_temps: torch.Tensor | None = None
+    host_sample_topps: torch.Tensor | None = None
+    host_sample_topks: torch.Tensor | None = None
+    host_sample_uniform: torch.Tensor | None = None
+    host_sample_temps_np: object | None = None
+    host_sample_topps_np: object | None = None
+    host_sample_topks_np: object | None = None
     # LoRA：每行的 0/1 路由掩码 [graph_bs, max_loras*rank]，图内静态 buffer，
     # 回放前整块 copy_（掩码在主机侧算好：图内绝不能出现整数比较）。
     lora_mask: torch.Tensor | None = None
@@ -53,6 +66,14 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         self.config = plan.config
         self.device = plan.device
         self.block_size = plan.block_size
+        self.sampler = getattr(plan, "sampler", None)
+        self._vocab_size = int(plan.config.model_config.vocab_size)
+        self.capture_sampling = bool(
+            self.sampler is not None
+            and not plan.config.enable_constraints
+            and not plan.config.enable_path_constraints
+            and plan.config.tensor_parallel_size == 1
+        )
         # greedy 归约在图外（LITEQ_GREEDY_BACKEND=cpu）时，图内 argmax 无人使用，
         # 改为图内只出 logits，省一次图内归约。
         self.capture_greedy = (capture_greedy and not plan.config.enable_constraints
@@ -94,6 +115,9 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             # 图内外数值对比（捕获自检 + 每桶前两次真实输入）
             "numeric_checks": 0,
             "numeric_failures": 0,
+            "sampling_capture_success": 0,
+            "sampling_capture_failure": 0,
+            "sampling_replays": 0,
         }
     @property
     def capture_sizes(self) -> tuple[int, ...]:
@@ -135,6 +159,7 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         self.stats["bucket_hits"] = {}
         self.stats["numeric_checks"] = 0
         self.stats["numeric_failures"] = 0
+        self.stats["sampling_replays"] = 0
     def _resolve_compare_logits(self):
         """惰性取 compare_logits；模块不可用时返回 None（守卫关闭=主项目原行为）。"""
         if not self._compare_resolved:
@@ -207,6 +232,24 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         entry.host_slot_mapping_np = entry.host_slot_mapping.numpy()
         entry.host_context_lens_np = entry.host_context_lens.numpy()
         entry.host_block_tables_np = entry.host_block_tables.numpy()
+        if self.capture_sampling:
+            entry.sample_temps = torch.ones((graph_bs,), dtype=torch.float32, device=self.device)
+            entry.sample_topps = torch.ones((graph_bs,), dtype=torch.float32, device=self.device)
+            entry.sample_topks = torch.full(
+                (graph_bs,), self._vocab_size, dtype=torch.int64, device=self.device)
+            entry.sample_uniform = torch.full(
+                (graph_bs, 1), 0.5, dtype=torch.float32, device=self.device)
+            entry.host_sample_temps = torch.empty(
+                (graph_bs,), dtype=torch.float32, device="cpu", pin_memory=_PIN_MEMORY)
+            entry.host_sample_topps = torch.empty(
+                (graph_bs,), dtype=torch.float32, device="cpu", pin_memory=_PIN_MEMORY)
+            entry.host_sample_topks = torch.empty(
+                (graph_bs,), dtype=torch.int64, device="cpu", pin_memory=_PIN_MEMORY)
+            entry.host_sample_uniform = torch.empty(
+                (graph_bs, 1), dtype=torch.float32, device="cpu", pin_memory=_PIN_MEMORY)
+            entry.host_sample_temps_np = entry.host_sample_temps.numpy()
+            entry.host_sample_topps_np = entry.host_sample_topps.numpy()
+            entry.host_sample_topks_np = entry.host_sample_topks.numpy()
         if self.lora_manager is not None:
             lora_cols = int(self.lora_manager.cols)
             dtype = self.lora_manager.dtype
@@ -258,6 +301,18 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             table = seq.block_table
             cols = min(len(table), self.max_block_cols)
             block_tables[row, :cols] = table[:cols]
+        if entry.sample_temps is not None:
+            temps = entry.host_sample_temps_np
+            topps = entry.host_sample_topps_np
+            topks = entry.host_sample_topks_np
+            temps.fill(1.0)
+            topps.fill(1.0)
+            topks.fill(self._vocab_size)
+            for row, seq in enumerate(seqs):
+                temps[row] = seq.temperature
+                topps[row] = seq.top_p
+                topks[row] = seq.top_k if seq.top_k > 0 else self._vocab_size
+            entry.host_sample_uniform.uniform_()
     def _copy_into_static(self, entry: DecodeGraphEntry):
         entry.input_ids.copy_(entry.host_input_ids, non_blocking=True)
         entry.positions.copy_(entry.host_positions, non_blocking=True)
@@ -266,6 +321,11 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
         entry.block_tables.copy_(entry.host_block_tables, non_blocking=True)
         if entry.lora_mask is not None:
             entry.lora_mask.copy_(entry.host_lora_mask, non_blocking=True)
+        if entry.sample_temps is not None:
+            entry.sample_temps.copy_(entry.host_sample_temps, non_blocking=True)
+            entry.sample_topps.copy_(entry.host_sample_topps, non_blocking=True)
+            entry.sample_topks.copy_(entry.host_sample_topks, non_blocking=True)
+            entry.sample_uniform.copy_(entry.host_sample_uniform, non_blocking=True)
     def _forward(self, entry: DecodeGraphEntry):
         self._bind(entry)
         hidden_states = self.model(entry.input_ids, entry.positions)
@@ -344,6 +404,8 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             entry.greedy_token_ids = greedy_token_ids
             self.entries[graph_bs] = entry
             self.stats["capture_success"] += 1
+            if self.capture_sampling and not self._pa_update_ok:
+                self._capture_sampling_graph(entry, graph_kwargs)
             if self.graph_pool is None:
                 self.graph_pool = self._try_get_pool(graph)
         except Exception as exc:
@@ -364,6 +426,42 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             )
             traceback.print_exc()
             reset_context()
+    @torch.inference_mode()
+    def _capture_sampling_graph(self, entry: DecodeGraphEntry, graph_kwargs):
+        prev_uniform = self.sampler.uniform_override
+        self.sampler.uniform_override = entry.sample_uniform
+        try:
+            for _ in range(max(1, self.warmup_iters)):
+                self.sampler(
+                    entry.logits, entry.sample_temps, entry.sample_topps,
+                    entry.sample_topks, no_filter=True, nongreedy=True)
+            torch.npu.synchronize()
+            graph = self._npu.NPUGraph()
+            with self._npu.graph(graph, **graph_kwargs):
+                logits = self._forward(entry)
+                sampled = self.sampler(
+                    logits, entry.sample_temps, entry.sample_topps,
+                    entry.sample_topks, no_filter=True, nongreedy=True)
+            torch.npu.synchronize()
+            entry.sampling_graph = graph
+            entry.sampling_ids = sampled
+            self.stats["sampling_capture_success"] += 1
+        except Exception as exc:
+            entry.sampling_graph = None
+            entry.sampling_ids = None
+            self.stats["sampling_capture_failure"] += 1
+            print(
+                f"[FlashEngine] NPU sampling graph bucket {entry.graph_bs} "
+                f"unavailable; using logits graph: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            try:
+                torch.npu.synchronize()
+            except Exception:
+                pass
+        finally:
+            self.sampler.uniform_override = prev_uniform
+
     def _try_get_pool(self, graph):
         try:
             pool_fn = getattr(graph, "pool", None)
@@ -412,6 +510,23 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
             entry.attn_captures = None
             self.stats["fallback"] += 1
             return None
+        all_greedy = all(seq.temperature <= 1e-10 for seq in seqs)
+        needs_numeric_guard = self._numeric_guard_safe and entry.validated_steps < 2
+        use_sampling = (
+            entry.sampling_graph is not None
+            and not needs_numeric_guard
+            and not all_greedy
+            and all(seq.top_p >= 1.0
+                    and (seq.top_k <= 0 or seq.top_k >= self._vocab_size)
+                    for seq in seqs)
+        )
+        if use_sampling:
+            entry.sampling_graph.replay()
+            self.stats["replay"] += 1
+            self.stats["sampling_replays"] += 1
+            self.stats["bucket_hits"][graph_bs] = (
+                self.stats["bucket_hits"].get(graph_bs, 0) + 1)
+            return entry.sampling_ids[:real_bs], True
         entry.graph.replay()
         if self._numeric_guard_safe and entry.validated_steps < 2:
             # 每桶前两次「真实输入」再复核一次：捕获自检只覆盖 dummy 元数据，
@@ -439,6 +554,6 @@ class NPUGraphDecodeRunner(DecodeGraphExecutor):
                 return None
         self.stats["replay"] += 1
         self.stats["bucket_hits"][graph_bs] = self.stats["bucket_hits"].get(graph_bs, 0) + 1
-        if self.capture_greedy and all(seq.temperature <= 1e-10 for seq in seqs):
+        if self.capture_greedy and all_greedy:
             return entry.greedy_token_ids[:real_bs], True
         return entry.logits[:real_bs], False

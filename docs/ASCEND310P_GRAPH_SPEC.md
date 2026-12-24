@@ -172,11 +172,12 @@ RuntimeError: Only dense CPU tensors can be pinned
 
 ### 4.3 图内采样
 
-310P 默认 `graph_sample=False`，含义是随机采样不进入图，而不是完全禁用图：
+310P 默认 `graph_sample=True`，但图内采样范围受采样参数约束：
 
-- `temperature=0`：LM head 与 `argmax` 均在图内；
-- 非 greedy：图返回 logits，使用 native sampler；
-- spec 非 greedy：整轮 spec 图不会把语义静默改成 greedy，而是自动回退 eager spec round。
+- `temperature=0`：decode/spec 图桶额外捕获 `argmax` greedy 变体，LM head 与归约在图内；
+- 非 greedy 且无过滤（`top_p=1` 且 `top_k<=0` 或覆盖全词表）：decode 捕获 `model+lm_head+sampler` 采样图，spec 整轮图内用固定设备 uniform 缓冲做 inverse-CDF 采样（回放前由 host 刷新，capture 流内不做 H2D memcpy）；
+- 非 greedy 且带 `top_p`/`top_k` 过滤：decode 图返回 logits 走 native sampler，spec 自动回退 eager spec round，保持语义正确；
+- DFlash 非 greedy 图内 draft 采用 argmax 提案 + target sample match（确定性草稿 q=delta 的精确投机采样）。
 
 ### 4.4 图捕获失败
 

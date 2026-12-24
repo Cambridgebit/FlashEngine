@@ -221,6 +221,7 @@ class Ascend310PAttentionMixin:
             kernel="splitfuse" if multi else "pa",
             per_query=not multi, device_expand=block and not multi,
             graph_pages=pages, compact_eager_tables=True,
+            greedy_buckets=block,
             pad_cumulative=block,
         )
     def verify_attention(self, q, k_cache, v_cache, context, scale):
